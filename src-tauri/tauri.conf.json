@@ -23,7 +23,8 @@
         "center": true,
         "resizable": true,
         "visible": false,
-        "decorations": true
+        "decorations": false,
+        "shadow": true
       },
       {
         "label": "overlay-draft",

@@ -16,10 +16,10 @@ export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
   opacity: 0.86,
   ocrHotkey: "F8",
   toggleSideHotkey: "F6",
-  augments: { x: 0.15, y: 0.18, w: 0.57, h: 0.115, enabled: true },
-  death: { x: 0.34, y: 0.035, w: 0.32, h: 0.055, enabled: true },
-  build: { x: 0.75, y: 0.18, w: 0.22, h: 0.44, enabled: true },
-  players: { x: 0.75, y: 0.65, w: 0.22, h: 0.28, enabled: true },
+  augments: { x: 0.215, y: 0.165, w: 0.57, h: 0.096, enabled: true },
+  death: { x: 0.369, y: 0.032, w: 0.262, h: 0.048, enabled: true },
+  build: { x: 0.768, y: 0.18, w: 0.216, h: 0.42, enabled: true },
+  players: { x: 0.768, y: 0.62, w: 0.216, h: 0.253, enabled: true },
   draft: { x: 0.04, y: 0.1, w: 0.92, h: 0.8, enabled: true },
 };
 

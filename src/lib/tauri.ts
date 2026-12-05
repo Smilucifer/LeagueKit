@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -20,4 +21,24 @@ export async function safeListen<T>(
     return () => {};
   }
   return listen<T>(event, (e) => handler(e.payload));
+}
+
+export async function minimizeMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().minimize();
+}
+
+export async function toggleMaximizeMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().toggleMaximize();
+}
+
+export async function closeMainWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().close();
+}
+
+export async function startMainWindowDrag(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await getCurrentWindow().startDragging();
 }

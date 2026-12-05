@@ -44,31 +44,33 @@ impl Default for OverlayLayoutConfig {
             ocr_hotkey: "F8".to_string(),
             toggle_side_hotkey: "F6".to_string(),
             augments: OverlayBox {
-                x: 0.15,
-                y: 0.18,
+                // Horizontally centered 1094x104 on 1920x1080 (0.215 + 0.57/2 = 0.500),
+                // positioned ~10px directly above the 3 centered native augment cards.
+                x: 0.215,
+                y: 0.165,
                 w: 0.57,
-                h: 0.115,
+                h: 0.096,
                 enabled: true,
             },
             death: OverlayBox {
-                x: 0.34,
-                y: 0.035,
-                w: 0.32,
-                h: 0.055,
+                x: 0.369,
+                y: 0.032,
+                w: 0.262,
+                h: 0.048,
                 enabled: true,
             },
             build: OverlayBox {
-                x: 0.75,
+                x: 0.768,
                 y: 0.18,
-                w: 0.22,
-                h: 0.44,
+                w: 0.216,
+                h: 0.42,
                 enabled: true,
             },
             players: OverlayBox {
-                x: 0.75,
-                y: 0.65,
-                w: 0.22,
-                h: 0.28,
+                x: 0.768,
+                y: 0.62,
+                w: 0.216,
+                h: 0.253,
                 enabled: true,
             },
             draft: OverlayBox {
@@ -140,10 +142,20 @@ pub fn load_layout_config() -> OverlayLayoutConfig {
     let Some(path) = config_file_path() else {
         return OverlayLayoutConfig::default();
     };
-    std::fs::read_to_string(path)
+    let mut cfg = std::fs::read_to_string(&path)
         .ok()
         .and_then(|txt| serde_json::from_str::<OverlayLayoutConfig>(&txt).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    // Auto-migrate legacy off-center default augments box (x=0.15) to centered 16:9 alignment (x=0.215)
+    if (cfg.augments.x - 0.15).abs() < 0.002 && (cfg.augments.w - 0.57).abs() < 0.002 {
+        let def = OverlayLayoutConfig::default();
+        cfg.augments.x = def.augments.x;
+        cfg.augments.y = def.augments.y;
+        cfg.augments.h = def.augments.h;
+        let _ = save_layout_config(&cfg);
+    }
+    cfg
 }
 
 pub fn save_layout_config(cfg: &OverlayLayoutConfig) -> Result<(), String> {

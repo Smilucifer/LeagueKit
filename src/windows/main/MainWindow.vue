@@ -4,11 +4,15 @@ import {
   Activity,
   Users,
   SlidersHorizontal,
-  PanelLeftClose,
-  PanelLeftOpen,
+  PanelLeft,
   RefreshCw,
   ShieldAlert,
 } from "lucide-vue-next";
+import {
+  closeMainWindow,
+  minimizeMainWindow,
+  toggleMaximizeMainWindow,
+} from "@/lib/tauri";
 import { useAppStore, type MainTab } from "@/stores/app";
 import MatchHistoryView from "./MatchHistoryView.vue";
 import OngoingGameView from "./OngoingGameView.vue";
@@ -21,6 +25,10 @@ const navItems: { id: MainTab; label: string; badge?: string }[] = [
   { id: "ongoing-game", label: "本局对局", badge: "5×2" },
   { id: "settings", label: "覆盖层与设置" },
 ];
+
+const activeTitle = computed(() => {
+  return navItems.find((i) => i.id === store.activeTab)?.label ?? "LeagueKit";
+});
 
 const phaseLabel = computed(() => {
   const map: Record<string, string> = {
@@ -48,70 +56,153 @@ function selectTab(tab: MainTab) {
 
 <template>
   <div
-    class="grid h-screen w-screen overflow-hidden transition-[grid-template-columns] duration-200"
+    class="mac-shell grid h-screen w-screen overflow-hidden transition-[grid-template-columns] duration-200 ease-out"
     :style="{
-      gridTemplateColumns: store.sidebarCollapsed ? '60px minmax(0,1fr)' : '192px minmax(0,1fr)',
+      gridTemplateColumns: store.sidebarCollapsed ? '72px minmax(0,1fr)' : '212px minmax(0,1fr)',
     }"
   >
-    <!-- LeagueAkari Collapsible Sidebar -->
-    <aside
-      class="relative flex flex-col border-r border-white/8 bg-[#0c0f15]/85 px-2 py-3 backdrop-blur-xl"
-    >
+    <!-- macOS Vibrancy Sidebar with Integrated Traffic Lights -->
+    <aside class="mac-sidebar flex flex-col">
+      <!-- Unified Top Drag Strip inside Sidebar -->
       <div
-        class="mb-3 flex h-9 items-center gap-2.5 px-1.5"
-        :class="store.sidebarCollapsed ? 'justify-center px-0' : ''"
+        data-tauri-drag-region
+        class="flex h-12 shrink-0 items-center px-3.5"
+        :class="store.sidebarCollapsed ? 'justify-center px-2' : 'justify-between'"
       >
-        <div
-          class="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-[#63e2b7]/45 bg-gradient-to-br from-[#63e2b7]/20 to-[#38d9e8]/15"
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-            <path
-              d="M12 2L20 6.8V17.2L12 22L4 17.2V6.8L12 2Z"
-              stroke="#63E2B7"
-              stroke-width="2"
-            />
-            <circle cx="12" cy="12" r="3" fill="#E5C07B" />
-          </svg>
+        <!-- macOS Traffic Light Window Controls -->
+        <div class="group flex items-center gap-2" @mousedown.stop>
+          <button
+            type="button"
+            title="隐藏到托盘"
+            class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#e0443e]/60 bg-[#ff5f57] transition-transform active:scale-90"
+            @click="closeMainWindow"
+          >
+            <svg
+              class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100"
+              viewBox="0 0 8 8"
+              fill="none"
+            >
+              <path d="M1.8 1.8L6.2 6.2M6.2 1.8L1.8 6.2" stroke="rgba(77,0,0,0.78)" stroke-width="1.25" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            title="最小化"
+            class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#dea123]/60 bg-[#febc2e] transition-transform active:scale-90"
+            @click="minimizeMainWindow"
+          >
+            <svg
+              class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100"
+              viewBox="0 0 8 8"
+              fill="none"
+            >
+              <path d="M1.6 4H6.4" stroke="rgba(110,66,0,0.82)" stroke-width="1.25" stroke-linecap="round" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            title="最大化 / 还原"
+            class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#1aab29]/60 bg-[#28c840] transition-transform active:scale-90"
+            @click="toggleMaximizeMainWindow"
+          >
+            <svg
+              class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100"
+              viewBox="0 0 8 8"
+              fill="none"
+            >
+              <path d="M2 5.8V2.6H5.2M6 2.2V5.4H2.8" stroke="rgba(0,75,14,0.8)" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
         </div>
-        <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
-          <div class="truncate text-sm font-bold tracking-wide text-[#f2f5f9]">LeagueKit</div>
-          <div class="text-[9px] tracking-[0.14em] text-[#6c788b]">HEX × AKARI v2</div>
+
+        <button
+          v-if="!store.sidebarCollapsed"
+          type="button"
+          title="收起侧栏"
+          class="grid h-7 w-7 cursor-pointer place-items-center rounded-lg text-[#8c96a8] transition-colors hover:bg-white/[0.07] hover:text-white"
+          @mousedown.stop
+          @click="store.sidebarCollapsed = true"
+        >
+          <PanelLeft class="h-4 w-4" />
+        </button>
+      </div>
+
+      <!-- Brand Identity -->
+      <div class="px-3 pb-3 pt-1">
+        <div
+          class="flex items-center gap-2.5 px-1.5"
+          :class="store.sidebarCollapsed ? 'flex-col gap-2 px-0' : ''"
+        >
+          <div
+            class="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] border border-white/12 bg-gradient-to-b from-[#253042] to-[#171d29] shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_4px_10px_rgba(0,0,0,0.35)]"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2L20 6.8V17.2L12 22L4 17.2V6.8L12 2Z" stroke="#5EEAD4" stroke-width="2" />
+              <circle cx="12" cy="12" r="3" fill="#F5C97A" />
+            </svg>
+          </div>
+          <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
+            <div class="flex items-center gap-1.5">
+              <span class="truncate text-[13.5px] font-semibold tracking-tight text-white">LeagueKit</span>
+              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[9px] font-medium text-[#9aa5b8]">v2</span>
+            </div>
+            <div class="mt-0.5 text-[10px] text-[#6d788b]">KIWI &amp; Rift Companion</div>
+          </div>
+          <button
+            v-else
+            type="button"
+            title="展开侧栏"
+            class="grid h-7 w-7 cursor-pointer place-items-center rounded-lg text-[#8c96a8] transition-colors hover:bg-white/[0.07] hover:text-white"
+            @click="store.sidebarCollapsed = false"
+          >
+            <PanelLeft class="h-4 w-4" />
+          </button>
         </div>
       </div>
 
+      <!-- Sidebar Section Label -->
       <div
         v-if="!store.sidebarCollapsed"
-        class="px-2.5 pb-1 pt-2 text-[10px] tracking-[0.12em] text-[#6c788b]"
+        class="px-4 pb-1.5 pt-1 text-[10.5px] font-semibold tracking-[0.04em] text-[#6b7689]"
       >
-        核心工作台
+        工作台
       </div>
 
-      <nav class="flex flex-col gap-1">
+      <!-- macOS Finder / Settings Style Navigation -->
+      <nav class="flex flex-col gap-0.5 px-2.5">
         <button
           v-for="item in navItems"
           :key="item.id"
           type="button"
-          class="relative flex h-9.5 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-[12.5px] font-medium transition-colors"
+          class="group flex h-9 cursor-pointer items-center gap-2.5 rounded-[9px] px-2.5 text-[12.5px] font-medium transition-all duration-150"
           :class="[
             store.sidebarCollapsed ? 'justify-center px-0' : '',
             store.activeTab === item.id
-              ? 'bg-[#63e2b7]/12 text-[#63e2b7] shadow-[inset_0_0_0_1px_rgba(99,226,183,0.24)]'
-              : 'text-[#a9b5c6] hover:bg-white/5 hover:text-[#f2f5f9]',
+              ? 'bg-white/[0.1] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]'
+              : 'text-[#a3aec0] hover:bg-white/[0.05] hover:text-white',
           ]"
           :title="item.label"
           @click="selectTab(item.id)"
         >
-          <span
-            v-if="store.activeTab === item.id"
-            class="absolute -left-2 bottom-2 top-2 w-[3px] rounded-r bg-[#63e2b7] shadow-[0_0_10px_rgba(99,226,183,0.75)]"
+          <Activity
+            v-if="item.id === 'match-history'"
+            class="h-4 w-4 shrink-0 transition-colors"
+            :class="store.activeTab === item.id ? 'text-[#5eead4]' : 'text-[#7b869a] group-hover:text-[#c7d0de]'"
           />
-          <Activity v-if="item.id === 'match-history'" class="h-4 w-4 shrink-0" />
-          <Users v-else-if="item.id === 'ongoing-game'" class="h-4 w-4 shrink-0" />
-          <SlidersHorizontal v-else class="h-4 w-4 shrink-0" />
+          <Users
+            v-else-if="item.id === 'ongoing-game'"
+            class="h-4 w-4 shrink-0 transition-colors"
+            :class="store.activeTab === item.id ? 'text-[#38bdf8]' : 'text-[#7b869a] group-hover:text-[#c7d0de]'"
+          />
+          <SlidersHorizontal
+            v-else
+            class="h-4 w-4 shrink-0 transition-colors"
+            :class="store.activeTab === item.id ? 'text-[#f5c97a]' : 'text-[#7b869a] group-hover:text-[#c7d0de]'"
+          />
           <span v-if="!store.sidebarCollapsed" class="truncate">{{ item.label }}</span>
           <span
             v-if="!store.sidebarCollapsed && item.badge"
-            class="num ml-auto rounded-full border border-[#e5c07b]/35 bg-[#e5c07b]/14 px-1.5 py-0.5 text-[9.5px] text-[#e5c07b]"
+            class="num ml-auto rounded-md bg-white/[0.07] px-1.5 py-0.5 text-[9.5px] font-medium text-[#b8c2d2]"
           >
             {{ item.badge }}
           </span>
@@ -120,127 +211,131 @@ function selectTab(tab: MainTab) {
 
       <div class="flex-1" />
 
-      <!-- Bottom Connection Status + Collapse Handle -->
-      <div class="flex flex-col gap-2 border-t border-white/8 pt-2.5">
+      <!-- Bottom Live LCU Status Pill -->
+      <div class="p-2.5">
         <div
-          class="flex items-center gap-2 rounded-lg border border-white/8 bg-white/[0.03] p-2"
-          :class="store.sidebarCollapsed ? 'justify-center p-1.5' : ''"
+          class="flex items-center gap-2.5 rounded-[10px] border border-white/[0.06] bg-black/25 px-2.5 py-2"
+          :class="store.sidebarCollapsed ? 'justify-center px-0' : ''"
           :title="phaseLabel"
         >
           <span
-            class="h-2.5 w-2.5 shrink-0 rounded-full"
+            class="h-2 w-2 shrink-0 rounded-full"
             :class="
               store.connection.connected
-                ? 'bg-[#4ade80] shadow-[0_0_8px_rgba(74,222,128,0.7)]'
-                : 'bg-[#6c788b]'
+                ? 'bg-[#30d158] shadow-[0_0_8px_rgba(48,209,88,0.65)]'
+                : 'bg-[#636c7e]'
             "
           />
           <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
-            <div class="truncate text-[11.5px] font-semibold text-[#f2f5f9]">
-              {{ store.connection.connected ? "LCU 已连接" : "等待客户端" }}
+            <div class="truncate text-[11.5px] font-medium text-[#f2f5fa]">
+              {{
+                store.connection.summoner
+                  ? store.connection.summoner.gameName
+                  : store.connection.connected
+                    ? "LCU 已连接"
+                    : "等待客户端"
+              }}
             </div>
             <div
-              class="truncate text-[10px]"
-              :class="store.connection.connected ? 'text-[#4ade80]' : 'text-[#6c788b]'"
+              class="mt-0.5 truncate text-[10px]"
+              :class="store.connection.connected ? 'text-[#30d158]' : 'text-[#707b8f]'"
             >
               {{ phaseLabel }}
             </div>
           </div>
         </div>
-
-        <button
-          type="button"
-          class="flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-white/8 bg-white/[0.04] text-[11px] font-semibold text-[#a9b5c6] transition-colors hover:border-[#63e2b7]/45 hover:text-[#63e2b7]"
-          :title="store.sidebarCollapsed ? '展开侧栏 (192px)' : '收起侧栏 (60px)'"
-          @click="store.sidebarCollapsed = !store.sidebarCollapsed"
-        >
-          <PanelLeftOpen v-if="store.sidebarCollapsed" class="h-3.5 w-3.5" />
-          <PanelLeftClose v-else class="h-3.5 w-3.5" />
-          <span v-if="!store.sidebarCollapsed">收起侧栏</span>
-        </button>
       </div>
     </aside>
 
-    <!-- Main Right Area -->
+    <!-- Main Right Canvas with Unified Seamless Titlebar -->
     <div class="flex min-w-0 flex-col overflow-hidden">
-      <!-- Context Titlebar -->
       <header
-        class="flex h-11.5 shrink-0 items-center justify-between gap-3 border-b border-white/8 bg-[#0d1118]/80 px-4 backdrop-blur-md"
+        data-tauri-drag-region
+        class="mac-titlebar flex h-12 shrink-0 items-center justify-between gap-3 px-5"
+        @dblclick="toggleMaximizeMainWindow"
       >
-        <div class="flex min-w-0 items-center gap-2">
+        <!-- Left: View Title & Unified Status Pills -->
+        <div data-tauri-drag-region class="flex min-w-0 items-center gap-2.5">
+          <h1 data-tauri-drag-region class="text-[13.5px] font-semibold tracking-tight text-white">
+            {{ activeTitle }}
+          </h1>
+          <span class="h-3.5 w-px bg-white/10" />
+
           <span
-            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold"
+            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
             :class="
               store.connection.connected
-                ? 'border-[#63e2b7]/40 bg-[#63e2b7]/12 text-[#63e2b7]'
-                : 'border-white/12 bg-white/[0.04] text-[#a9b5c6]'
+                ? 'border-[#30d158]/30 bg-[#30d158]/10 text-[#6ee7b7]'
+                : 'border-white/[0.08] bg-white/[0.04] text-[#9aa5b8]'
             "
           >
             <span
               class="h-1.5 w-1.5 rounded-full"
-              :class="store.connection.connected ? 'bg-[#63e2b7]' : 'bg-[#6c788b]'"
+              :class="store.connection.connected ? 'bg-[#30d158]' : 'bg-[#707b8f]'"
             />
             {{ phaseLabel }}
           </span>
 
           <span
             v-if="store.connection.connected"
-            class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+            class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
             :class="
               store.connection.transport === 'websocket'
-                ? 'border-[#63e2b7]/35 bg-[#63e2b7]/12 text-[#63e2b7]'
-                : 'border-[#fbbf24]/35 bg-[#fbbf24]/12 text-[#fbbf24]'
+                ? 'border-[#5eead4]/25 bg-[#5eead4]/10 text-[#5eead4]'
+                : 'border-[#ffd60a]/25 bg-[#ffd60a]/10 text-[#ffd60a]'
             "
           >
-            {{ store.connection.transport === "websocket" ? "LCU WS 事件驱动" : "HTTP 轮询降级" }}
+            {{ store.connection.transport === "websocket" ? "LCU WS" : "HTTP 降级" }}
           </span>
 
           <span
             v-if="store.connection.connected"
-            class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+            class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
             :class="
               store.connection.sgpReady
-                ? 'border-[#38d9e8]/35 bg-[#38d9e8]/12 text-[#38d9e8]'
-                : 'border-[#fbbf24]/35 bg-[#fbbf24]/12 text-[#fbbf24]'
+                ? 'border-[#38bdf8]/25 bg-[#38bdf8]/10 text-[#7dd3fc]'
+                : 'border-[#ffd60a]/25 bg-[#ffd60a]/10 text-[#ffd60a]'
             "
           >
-            {{ store.connection.sgpReady ? "SGP 主通道就绪" : "LCU 降级口径" }}
+            {{ store.connection.sgpReady ? "SGP 就绪" : "LCU 口径" }}
           </span>
 
           <span
             v-if="store.windowMode && store.windowMode.found && !store.windowMode.overlayCompatible"
-            class="inline-flex items-center gap-1 rounded-full border border-[#fb7185]/45 bg-[#fb7185]/14 px-2.5 py-0.5 text-[10.5px] font-semibold text-[#fb7185]"
+            class="inline-flex items-center gap-1 rounded-full border border-[#ff453a]/35 bg-[#ff453a]/12 px-2.5 py-0.5 text-[10.5px] font-medium text-[#ff6961]"
           >
             <ShieldAlert class="h-3 w-3" />
-            游戏当前为全屏独占，悬浮窗将不可见
+            全屏独占 · 悬浮窗不可见
           </span>
         </div>
 
-        <div class="flex items-center gap-2">
+        <!-- Right: Subtle macOS Toolbar Actions -->
+        <div class="flex items-center gap-2" @mousedown.stop>
           <span
             v-if="!store.inTauri"
-            class="rounded-md border border-[#fbbf24]/35 bg-[#fbbf24]/10 px-2 py-1 text-[10.5px] text-[#fbbf24]"
+            class="rounded-full border border-[#ffd60a]/25 bg-[#ffd60a]/10 px-2.5 py-0.5 text-[10.5px] text-[#ffd60a]"
           >
-            浏览器预览态（无原生 Win32/LCU）
+            浏览器预览
           </span>
           <span
-            class="num rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#a9b5c6]"
+            class="num rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#a8b2c3]"
           >
-            OCR 热键 <b class="text-[#38d9e8]">{{ store.layout.ocrHotkey }}</b>
+            OCR <b class="ml-0.5 text-[#7dd3fc]">{{ store.layout.ocrHotkey }}</b>
           </span>
           <button
             type="button"
-            class="inline-flex h-7.5 cursor-pointer items-center gap-1.5 rounded-md border border-white/10 bg-white/[0.04] px-2.5 text-[11px] text-[#a9b5c6] transition-colors hover:border-[#63e2b7]/45 hover:text-[#f2f5f9]"
+            title="刷新客户端状态"
+            class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 text-[11px] font-medium text-[#d5dce8] transition-colors hover:bg-white/[0.1] hover:text-white active:scale-[0.98]"
             @click="store.refreshConnection"
           >
             <RefreshCw class="h-3 w-3" />
-            刷新状态
+            刷新
           </button>
         </div>
       </header>
 
-      <!-- Active View -->
-      <main class="min-h-0 flex-1 overflow-y-auto p-4">
+      <!-- Scrollable View Canvas -->
+      <main class="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <MatchHistoryView v-if="store.activeTab === 'match-history'" />
         <OngoingGameView v-else-if="store.activeTab === 'ongoing-game'" />
         <SettingsView v-else />

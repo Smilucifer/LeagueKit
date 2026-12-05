@@ -3,7 +3,8 @@ pub mod ws;
 use base64::Engine;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -233,6 +234,26 @@ pub fn default_lockfile_candidates() -> Vec<PathBuf> {
     ]
 }
 
+/// Read an actively-written Windows log or lockfile with full sharing (READ|WRITE|DELETE)
+/// and lossy UTF-8 decoding (WeGame logs often contain GBK Chinese install paths).
+pub(crate) fn read_file_shared_lossy(path: &Path) -> Option<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4)
+        opts.share_mode(0x1 | 0x2 | 0x4);
+    }
+    let mut file = opts.open(path).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn discover_from_lockfile() -> Option<LcuCredentials> {
     let mut candidates = Vec::new();
     if let Some(dir) = detect_install_dir_from_process() {
@@ -240,7 +261,7 @@ fn discover_from_lockfile() -> Option<LcuCredentials> {
     }
     candidates.extend(default_lockfile_candidates());
     for path in candidates {
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Some(content) = read_file_shared_lossy(&path) {
             if let Some((port, token)) = parse_lockfile_content(&content) {
                 return Some(LcuCredentials {
                     port,
@@ -254,24 +275,34 @@ fn discover_from_lockfile() -> Option<LcuCredentials> {
     None
 }
 
-fn is_league_client_running() -> bool {
+/// Collect live PIDs of (LeagueClient.exe, LeagueClientUx.exe).
+/// Works even when WeGame launches LoL elevated as Administrator (unlike reading CommandLine).
+fn running_league_pids() -> (Vec<u32>, Vec<u32>) {
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing(),
     );
-    sys.processes().values().any(|p| {
-        let name = p.name().to_string_lossy().to_ascii_lowercase();
-        name == "leagueclientux.exe" || name == "leagueclientux" || name == "leagueclient.exe"
-    })
+    let mut app_pids = Vec::new();
+    let mut ux_pids = Vec::new();
+    for (pid, proc) in sys.processes() {
+        let name = proc.name().to_string_lossy().to_ascii_lowercase();
+        if name == "leagueclient.exe" || name == "leagueclient" {
+            app_pids.push(pid.as_u32());
+        } else if name == "leagueclientux.exe" || name == "leagueclientux" {
+            ux_pids.push(pid.as_u32());
+        }
+    }
+    (app_pids, ux_pids)
 }
 
 /// Extract the latest (port, token) pair from a LeagueClientUx log file.
 /// Supports both CLI flags (--app-port= / --remoting-auth-token=) and embedded LCU URLs (https://riot:<token>@127.0.0.1:<port>).
 pub fn parse_ux_log_credentials(content: &str) -> Option<(u16, String)> {
-    let mut last_port: Option<u16> = None;
-    let mut last_token: Option<String> = None;
+    let mut url_pair: Option<(u16, String)> = None;
+    let mut flag_port: Option<u16> = None;
+    let mut flag_token: Option<String> = None;
 
     for line in content.lines() {
         if let Some(idx) = line.find("https://riot:") {
@@ -285,97 +316,156 @@ pub fn parse_ux_log_credentials(content: &str) -> Option<(u16, String)> {
                     .collect();
                 if let Ok(port) = port_digits.parse::<u16>() {
                     if port > 0 && !token.is_empty() {
-                        last_port = Some(port);
-                        last_token = Some(token.to_string());
+                        url_pair = Some((port, token.to_string()));
                     }
                 }
             }
         }
         if let Some(idx) = line.find("--app-port=") {
-            let rest = &line[idx + "--app-port=".len()..];
-            let raw = rest.trim_start_matches('"');
-            let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(port) = digits.parse::<u16>() {
-                if port > 0 {
-                    last_port = Some(port);
+            let boundary_ok = idx == 0
+                || matches!(line.as_bytes()[idx - 1], b' ' | b'\t' | b'"' | b'\'');
+            if boundary_ok {
+                let rest = &line[idx + "--app-port=".len()..];
+                let raw = rest.trim_start_matches('"');
+                let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(port) = digits.parse::<u16>() {
+                    if port > 0 {
+                        flag_port = Some(port);
+                    }
                 }
             }
         }
         if let Some(idx) = line.find("--remoting-auth-token=") {
-            let rest = &line[idx + "--remoting-auth-token=".len()..];
-            let raw = rest.trim_start_matches('"');
-            let token: String = raw
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
-                .collect();
-            if !token.is_empty() {
-                last_token = Some(token);
+            let boundary_ok = idx == 0
+                || matches!(line.as_bytes()[idx - 1], b' ' | b'\t' | b'"' | b'\'');
+            if boundary_ok {
+                let rest = &line[idx + "--remoting-auth-token=".len()..];
+                let raw = rest.trim_start_matches('"');
+                let token: String = raw
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
+                    .collect();
+                if !token.is_empty() {
+                    flag_token = Some(token);
+                }
             }
         }
     }
 
-    match (last_port, last_token) {
+    if let Some(pair) = url_pair {
+        return Some(pair);
+    }
+    match (flag_port, flag_token) {
         (Some(p), Some(t)) => Some((p, t)),
         _ => None,
     }
 }
 
-fn default_ux_log_dirs() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from(r"C:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
-        PathBuf::from(r"D:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
-        PathBuf::from(r"E:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
-        PathBuf::from(r"F:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
-        PathBuf::from(r"C:\Riot Games\League of Legends\Logs\LeagueClient Logs"),
-        PathBuf::from(r"D:\Riot Games\League of Legends\Logs\LeagueClient Logs"),
-    ]
+pub fn default_ux_log_dirs() -> Vec<(PathBuf, PathBuf)> {
+    // Returns (log_dir, league_client_install_dir) pairs across drives C..H.
+    // Under WeGame, *_LeagueClientUx.log sits DIRECTLY inside LeagueClient\ (not Logs\LeagueClient Logs\).
+    let mut dirs = Vec::new();
+    for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
+        let wegame_bases = [
+            format!(r"{drive}:\WeGameApps\英雄联盟\LeagueClient"),
+            format!(r"{drive}:\Program Files\WeGameApps\英雄联盟\LeagueClient"),
+            format!(r"{drive}:\Program Files (x86)\WeGameApps\英雄联盟\LeagueClient"),
+            format!(r"{drive}:\Tencent\WeGameApps\英雄联盟\LeagueClient"),
+            format!(r"{drive}:\Games\英雄联盟\LeagueClient"),
+        ];
+        for base in wegame_bases {
+            let install = PathBuf::from(&base);
+            dirs.push((install.clone(), install.clone()));
+            dirs.push((install.join("Logs").join("LeagueClient Logs"), install));
+        }
+
+        let riot_install = PathBuf::from(format!(r"{drive}:\Riot Games\League of Legends"));
+        dirs.push((
+            riot_install.join("Logs").join("LeagueClient Logs"),
+            riot_install.clone(),
+        ));
+        dirs.push((riot_install.clone(), riot_install));
+    }
+    dirs
+}
+
+pub fn ux_log_pid_priority(fname_lower: &str, app_pids: &[u32], ux_pids: &[u32]) -> u8 {
+    for &ap in app_pids {
+        for &up in ux_pids {
+            if fname_lower.contains(&format!("_{ap}_{up}_leagueclientux.log")) {
+                return 3;
+            }
+        }
+    }
+    for &up in ux_pids {
+        if fname_lower.ends_with(&format!("_{up}_leagueclientux.log")) {
+            return 2;
+        }
+    }
+    for &ap in app_pids {
+        if fname_lower.contains(&format!("_{ap}_")) {
+            return 1;
+        }
+    }
+    0
 }
 
 fn discover_from_ux_log() -> Option<LcuCredentials> {
-    if !is_league_client_running() {
+    let (app_pids, ux_pids) = running_league_pids();
+    if app_pids.is_empty() && ux_pids.is_empty() {
         return None;
     }
-    let mut dirs = Vec::new();
+
+    let mut search_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let detected_dir = detect_install_dir_from_process();
     if let Some(ref dir) = detected_dir {
-        dirs.push(dir.join("Logs").join("LeagueClient Logs"));
+        search_dirs.push((dir.clone(), dir.clone()));
+        search_dirs.push((dir.join("Logs").join("LeagueClient Logs"), dir.clone()));
     }
-    dirs.extend(default_ux_log_dirs());
+    search_dirs.extend(default_ux_log_dirs());
 
-    let mut newest: Option<(std::time::SystemTime, PathBuf, Option<PathBuf>)> = None;
-    for log_dir in dirs {
+    let mut candidates: Vec<(u8, String, std::time::SystemTime, PathBuf, PathBuf)> = Vec::new();
+    for (log_dir, install_dir) in search_dirs {
         let Ok(entries) = std::fs::read_dir(&log_dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !fname.ends_with("_leagueclientux.log") && !fname.contains("leagueclientux") {
+            let fname_raw = entry.file_name().to_string_lossy().into_owned();
+            let fname_lower = fname_raw.to_ascii_lowercase();
+            // Strictly match *_LeagueClientUx.log (never LeagueClientUxHelper-renderer/gpu/utility)
+            if !fname_lower.ends_with("_leagueclientux.log") {
                 continue;
             }
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(modified) = meta.modified() {
-                    if newest.as_ref().map(|(t, _, _)| modified > *t).unwrap_or(true) {
-                        let install = log_dir
-                            .parent()
-                            .and_then(|p| p.parent())
-                            .map(PathBuf::from);
-                        newest = Some((modified, path, install));
-                    }
-                }
-            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let prio = ux_log_pid_priority(&fname_lower, &app_pids, &ux_pids);
+            candidates.push((prio, fname_raw, modified, entry.path(), install_dir.clone()));
         }
     }
 
-    let (_, log_path, install_dir) = newest?;
-    let content = std::fs::read_to_string(&log_path).ok()?;
-    let (port, token) = parse_ux_log_credentials(&content)?;
-    Some(LcuCredentials {
-        port,
-        token,
-        source: "ux-log",
-        install_dir: install_dir.or(detected_dir),
-    })
+    // Sort descending by (PID match tier, filename timestamp, mtime)
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+
+    for (_, _, _, log_path, install_dir) in candidates.into_iter().take(5) {
+        if let Some(content) = read_file_shared_lossy(&log_path) {
+            if let Some((port, token)) = parse_ux_log_credentials(&content) {
+                return Some(LcuCredentials {
+                    port,
+                    token,
+                    source: "ux-log",
+                    install_dir: Some(install_dir).or(detected_dir),
+                });
+            }
+        }
+    }
+    None
 }
 
 pub fn build_lcu_http_client() -> Result<Client, reqwest::Error> {
@@ -562,10 +652,51 @@ mod tests {
             Some((61234, "AbC_123-xyz".to_string()))
         );
 
-        let log_flags = r#"args: "--app-port=55123" "--remoting-auth-token=Tok_999" "--locale=zh_CN""#;
+        let log_flags = r#"args: "--riotclient-app-port=58762" "--app-port=55123" "--remoting-auth-token=Tok_999" "--locale=zh_CN""#;
         assert_eq!(
             parse_ux_log_credentials(log_flags),
             Some((55123, "Tok_999".to_string()))
         );
+    }
+
+    #[test]
+    fn ux_log_pid_priority_prefers_exact_live_session() {
+        assert_eq!(
+            ux_log_pid_priority(
+                "2026-12-06t00-46-31_61512_19132_leagueclientux.log",
+                &[61512],
+                &[19132]
+            ),
+            3
+        );
+        assert_eq!(
+            ux_log_pid_priority(
+                "2026-12-04t20-46-30_45676_40400_leagueclientux.log",
+                &[61512],
+                &[19132]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "live local client probe; run explicitly with --ignored"]
+    fn live_discover_and_poll_lcu_without_printing_token() {
+        let creds = discover_credentials().expect("expected running LoL client credentials");
+        assert!(creds.port > 0);
+        assert!(!creds.token.is_empty());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = build_lcu_http_client().unwrap();
+        let snap = rt.block_on(poll_snapshot(&client, &creds)).expect("LCU poll_snapshot failed");
+        println!(
+            "LIVE LCU OK: source={} port={:?} phase={:?} sgp_ready={} region={:?} summoner={:?}",
+            snap.source,
+            snap.port,
+            snap.phase,
+            snap.sgp_ready,
+            snap.sgp_region,
+            snap.summoner.as_ref().map(|s| (&s.game_name, &s.tag_line, s.summoner_level))
+        );
+        assert!(snap.connected);
     }
 }

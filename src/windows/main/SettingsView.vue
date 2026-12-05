@@ -10,6 +10,7 @@ import {
   RefreshCw,
   CheckCircle2,
   AlertTriangle,
+  AlignHorizontalJustifyCenter,
 } from "lucide-vue-next";
 
 const store = useAppStore();
@@ -25,22 +26,26 @@ const surfaceToggles: {
   { key: "players", label: "本局十人" },
   { key: "draft", label: "选人覆盖层" },
 ];
+
+function centerAugmentsHorizontally() {
+  store.layout.augments.x = Number(((1 - store.layout.augments.w) / 2).toFixed(3));
+}
 </script>
 
 <template>
-  <div class="mx-auto grid max-w-[1320px] grid-cols-[1fr_1.15fr] gap-4">
-    <!-- Left Column: Hotkey Conflict Audit + Game WindowMode + L2 Tiers -->
+  <div class="mx-auto grid max-w-[1280px] grid-cols-[1fr_1.18fr] gap-5">
+    <!-- Left Column: Hotkeys + WindowMode + L2 Policy -->
     <div class="flex flex-col gap-4">
-      <!-- Live Win32 Global Hotkey Probe -->
-      <section class="rounded-xl border border-white/8 bg-[#12161e]/85 p-4 backdrop-blur-md">
+      <!-- Global Hotkeys & Win32 Conflict Audit -->
+      <section class="mac-card p-4">
         <div class="mb-3 flex items-center justify-between">
-          <div class="flex items-center gap-2 text-[13.5px] font-bold">
-            <Keyboard class="h-4 w-4 text-[#38d9e8]" />
-            <span>全局快捷键与本机 Win32 冲突检测</span>
+          <div class="flex items-center gap-2 text-[13.5px] font-semibold text-white">
+            <Keyboard class="h-4 w-4 text-[#38bdf8]" />
+            <span>全局快捷键与冲突检测</span>
           </div>
           <button
             type="button"
-            class="inline-flex cursor-pointer items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#a9b5c6] hover:border-[#38d9e8]/45 hover:text-[#f2f5f9]"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-[#c7d0de] transition-colors hover:bg-white/[0.1] hover:text-white"
             :disabled="store.hotkeysLoading"
             @click="store.probeHotkeys"
           >
@@ -49,24 +54,20 @@ const surfaceToggles: {
           </button>
         </div>
 
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#090d14]/70 px-3 py-2">
+        <div class="mac-well mb-2.5 flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
           <div>
-            <div class="text-xs font-semibold text-[#f2f5f9]">海斗强化三选一 OCR 触发热键</div>
-            <div class="text-[10.5px] text-[#6c788b]">
-              按一次识别并紧贴选取 UI 上方弹出；刷新后再按一次重扫，Esc / 15s 收起
+            <div class="text-xs font-medium text-white">海斗强化三选一 OCR 热键</div>
+            <div class="mt-0.5 text-[10.5px] text-[#7c879b]">
+              紧贴三选一卡片正上方弹出；Esc / 15s 自动收起
             </div>
           </div>
-          <div class="flex items-center gap-1.5">
+          <div class="mac-segmented">
             <button
               v-for="key in ocrHotkeyOptions"
               :key="key"
               type="button"
-              class="num cursor-pointer rounded-md border px-2.5 py-1 text-xs font-bold transition-colors"
-              :class="
-                store.layout.ocrHotkey === key
-                  ? 'border-[#38d9e8]/60 bg-[#38d9e8]/18 text-[#38d9e8]'
-                  : 'border-white/10 bg-white/[0.04] text-[#a9b5c6] hover:text-[#f2f5f9]'
-              "
+              class="mac-seg-btn num"
+              :class="{ active: store.layout.ocrHotkey === key }"
               @click="store.layout.ocrHotkey = key"
             >
               {{ key }}
@@ -74,11 +75,11 @@ const surfaceToggles: {
           </div>
         </div>
 
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#090d14]/70 px-3 py-2">
+        <div class="mac-well mb-3 flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
           <div>
-            <div class="text-xs font-semibold text-[#f2f5f9]">局内侧栏（十人 / 流派）显隐热键</div>
-            <div class="text-[10.5px] text-[#6c788b]">
-              一键切换右侧流派与十人浮层，不销毁窗口；当前：{{
+            <div class="text-xs font-medium text-white">局内侧栏（十人 / 流派）显隐热键</div>
+            <div class="mt-0.5 text-[10.5px] text-[#7c879b]">
+              状态：{{
                 store.hotkeyStatus
                   ? store.hotkeyStatus.sideBound
                     ? "已绑定 " + store.hotkeyStatus.sideCombo
@@ -87,17 +88,13 @@ const surfaceToggles: {
               }}
             </div>
           </div>
-          <div class="flex items-center gap-1.5">
+          <div class="mac-segmented">
             <button
               v-for="key in sideHotkeyOptions"
               :key="key"
               type="button"
-              class="num cursor-pointer rounded-md border px-2.5 py-1 text-xs font-bold transition-colors"
-              :class="
-                store.layout.toggleSideHotkey === key
-                  ? 'border-[#63e2b7]/60 bg-[#63e2b7]/18 text-[#63e2b7]'
-                  : 'border-white/10 bg-white/[0.04] text-[#a9b5c6] hover:text-[#f2f5f9]'
-              "
+              class="mac-seg-btn num"
+              :class="{ active: store.layout.toggleSideHotkey === key }"
               @click="store.layout.toggleSideHotkey = key"
             >
               {{ key }}
@@ -109,57 +106,57 @@ const surfaceToggles: {
           <div
             v-for="item in store.hotkeys"
             :key="item.id"
-            class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]"
+            class="flex items-center justify-between gap-2 rounded-[9px] border px-2.5 py-1.5 text-[11px]"
             :class="
               item.ownedBySelf
-                ? 'border-[#38d9e8]/35 bg-[#38d9e8]/[0.08]'
+                ? 'border-[#38bdf8]/30 bg-[#38bdf8]/[0.08]'
                 : item.free
-                  ? 'border-[#4ade80]/25 bg-[#4ade80]/[0.06]'
-                  : 'border-[#fb7185]/35 bg-[#fb7185]/[0.08]'
+                  ? 'border-white/[0.06] bg-white/[0.03]'
+                  : 'border-[#ff453a]/30 bg-[#ff453a]/[0.08]'
             "
           >
-            <div class="min-w-0">
-              <span class="num font-bold text-[#f2f5f9]">{{ item.keyCombo }}</span>
-              <span class="ml-1.5 text-[10px] text-[#a9b5c6]">{{ item.conflictHint || item.label }}</span>
+            <div class="min-w-0 truncate">
+              <span class="num font-semibold text-white">{{ item.keyCombo }}</span>
+              <span class="ml-1.5 text-[10px] text-[#8d98ab]">{{ item.conflictHint || item.label }}</span>
             </div>
             <span
-              class="shrink-0 font-semibold"
+              class="shrink-0 text-[10.5px] font-medium"
               :class="
                 item.ownedBySelf
-                  ? 'text-[#38d9e8]'
+                  ? 'text-[#7dd3fc]'
                   : item.free
-                    ? 'text-[#4ade80]'
-                    : 'text-[#fb7185]'
+                    ? 'text-[#30d158]'
+                    : 'text-[#ff6961]'
               "
             >
               {{
                 item.ownedBySelf
-                  ? "本应用已绑定"
+                  ? "已绑定"
                   : item.free
                     ? "空闲"
-                    : "已占用(" + item.win32Error + ")"
+                    : "占用(" + item.win32Error + ")"
               }}
             </span>
           </div>
         </div>
         <div
           v-else
-          class="rounded-lg border border-dashed border-white/12 bg-[#090d14]/50 p-3 text-center text-xs text-[#6c788b]"
+          class="mac-well border-dashed p-3 text-center text-xs text-[#7c879b]"
         >
-          {{ store.inTauri ? "点击「重新检测」执行 Win32 RegisterHotKey 探测" : "浏览器预览模式无法调用 Win32 热键探测，请在桌面端运行" }}
+          {{ store.inTauri ? "点击「重新检测」执行 Win32 RegisterHotKey 探测" : "浏览器预览模式无法调用 Win32 热键探测" }}
         </div>
       </section>
 
       <!-- Game Window Mode Read-Only Audit -->
-      <section class="rounded-xl border border-white/8 bg-[#12161e]/85 p-4 backdrop-blur-md">
-        <div class="mb-2 flex items-center justify-between">
-          <div class="flex items-center gap-2 text-[13.5px] font-bold">
-            <MonitorCheck class="h-4 w-4 text-[#63e2b7]" />
-            <span>游戏窗口模式检查（只读 game.cfg）</span>
+      <section class="mac-card p-4">
+        <div class="mb-2.5 flex items-center justify-between">
+          <div class="flex items-center gap-2 text-[13.5px] font-semibold text-white">
+            <MonitorCheck class="h-4 w-4 text-[#5eead4]" />
+            <span>游戏窗口模式检查</span>
           </div>
           <button
             type="button"
-            class="cursor-pointer rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#a9b5c6] hover:text-[#f2f5f9]"
+            class="cursor-pointer rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-[#c7d0de] transition-colors hover:bg-white/[0.1] hover:text-white"
             @click="store.checkWindowMode"
           >
             复检
@@ -168,15 +165,15 @@ const surfaceToggles: {
 
         <div
           v-if="store.windowMode"
-          class="flex items-start gap-2.5 rounded-lg border p-3 text-xs"
+          class="flex items-start gap-2.5 rounded-[10px] border p-3 text-xs"
           :class="
             store.windowMode.overlayCompatible
-              ? 'border-[#4ade80]/30 bg-[#4ade80]/[0.07] text-[#dcfce7]'
-              : 'border-[#fbbf24]/35 bg-[#fbbf24]/[0.08] text-[#fef3c7]'
+              ? 'border-[#30d158]/25 bg-[#30d158]/[0.07] text-[#d1fae5]'
+              : 'border-[#ffd60a]/30 bg-[#ffd60a]/[0.08] text-[#fef3c7]'
           "
         >
-          <CheckCircle2 v-if="store.windowMode.overlayCompatible" class="mt-0.5 h-4 w-4 shrink-0 text-[#4ade80]" />
-          <AlertTriangle v-else class="mt-0.5 h-4 w-4 shrink-0 text-[#fbbf24]" />
+          <CheckCircle2 v-if="store.windowMode.overlayCompatible" class="mt-0.5 h-4 w-4 shrink-0 text-[#30d158]" />
+          <AlertTriangle v-else class="mt-0.5 h-4 w-4 shrink-0 text-[#ffd60a]" />
           <div class="min-w-0">
             <div class="font-semibold">{{ store.windowMode.modeLabel }}</div>
             <div class="mt-0.5 text-[11px] opacity-85">{{ store.windowMode.advisory }}</div>
@@ -185,37 +182,37 @@ const surfaceToggles: {
             </div>
           </div>
         </div>
-        <div v-else class="text-xs text-[#6c788b]">仅桌面端可执行本地 game.cfg 只读检测。</div>
+        <div v-else class="text-xs text-[#7c879b]">仅桌面端可执行本地 game.cfg 只读检测。</div>
       </section>
 
       <!-- L2 Automation Policy Notice -->
-      <section class="rounded-xl border border-[#fbbf24]/30 bg-[#fbbf24]/[0.04] p-4">
+      <section class="mac-card p-4">
         <div class="flex items-center justify-between">
-          <span class="text-xs font-bold text-[#fbbf24]">L2 · 对局自动化（默认全部关闭）</span>
-          <span class="rounded-full border border-[#fbbf24]/40 px-2 py-0.5 text-[10px] text-[#fbbf24]">
-            涉及 LCU 写入 · M4 可选扩展
+          <span class="text-xs font-semibold text-[#f5c97a]">L2 · 对局自动化（默认全部关闭）</span>
+          <span class="rounded-full border border-[#f5c97a]/30 bg-[#f5c97a]/10 px-2 py-0.5 text-[10px] font-medium text-[#f5c97a]">
+            M4 可选扩展
           </span>
         </div>
-        <p class="mt-1.5 text-[11px] leading-relaxed text-[#a9b5c6]">
-          当前版本严格运行在 <b class="text-[#63e2b7]">L0 + L1 纯只读观测模式</b>，绝不向 LCU
-          发送自动接受、自动选禁人或自动发聊天消息请求。
+        <p class="mt-1.5 text-[11px] leading-relaxed text-[#9aa5b8]">
+          当前运行在 <b class="font-medium text-[#5eead4]">L0 + L1 纯只读观测模式</b>，绝不向 LCU
+          发送自动接受、自动选禁人或自动发消息请求。
         </p>
       </section>
     </div>
 
-    <!-- Right Column: Normalized 16:9 Overlay Layout Editor + Live Desktop Preview -->
-    <section class="flex flex-col rounded-xl border border-white/8 bg-[#12161e]/85 p-4 backdrop-blur-md">
+    <!-- Right Column: Centered 16:9 Overlay Layout Editor -->
+    <section class="mac-card flex flex-col p-4">
       <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 class="text-[13.5px] font-bold">五面覆盖层位置编辑器（RiotWindowClass 16:9 锚定）</h3>
-          <p class="text-[11px] text-[#6c788b]">
-            紧凑强化框默认紧贴游戏三选一选取 UI 正上方 · 支持多屏 / DPI / 带鱼屏居中适配
+          <h3 class="text-[13.5px] font-semibold text-white">五面覆盖层位置编辑器（16:9 居中安全盒）</h3>
+          <p class="mt-0.5 text-[11px] text-[#7c879b]">
+            强化三选一默认严格水平居中（x=0.215, w=0.57），1:1 垂直对齐三张原生强化卡
           </p>
         </div>
         <div class="flex items-center gap-1.5">
           <button
             type="button"
-            class="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#38d9e8]/45 bg-[#38d9e8]/14 px-2.5 py-1 text-[11px] font-semibold text-[#38d9e8] hover:bg-[#38d9e8]/22"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#38bdf8]/35 bg-[#38bdf8]/14 px-2.5 py-1 text-[11px] font-medium text-[#7dd3fc] transition-colors hover:bg-[#38bdf8]/22"
             @click="store.triggerOverlayPreview(8)"
           >
             <Eye class="h-3.5 w-3.5" />
@@ -227,118 +224,189 @@ const surfaceToggles: {
           </button>
           <button
             type="button"
-            class="inline-flex cursor-pointer items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#a9b5c6] hover:text-[#f2f5f9]"
+            class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-[#c7d0de] transition-colors hover:bg-white/[0.1] hover:text-white"
             @click="store.hideOverlaysNow"
           >
             <EyeOff class="h-3.5 w-3.5" />
-            立即隐藏
+            隐藏
           </button>
         </div>
       </div>
 
-      <!-- 16:9 Visual Map -->
+      <!-- 16:9 Visual Map with Centered 3-Card Reference -->
       <div
-        class="relative aspect-video w-full overflow-hidden rounded-xl border border-white/14 bg-[#091019]"
+        class="relative aspect-video w-full overflow-hidden rounded-xl border border-white/10 bg-[#0b0e14]"
         style="
           background-image:
-            linear-gradient(rgba(164, 198, 232, 0.08) 1px, transparent 1px),
-            linear-gradient(90deg, rgba(164, 198, 232, 0.08) 1px, transparent 1px);
-          background-size: 28px 28px;
+            linear-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+            linear-gradient(90deg, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+          background-size: 26px 26px;
         "
       >
+        <!-- Subtle Vertical Center Guide Line -->
+        <div class="pointer-events-none absolute bottom-0 left-1/2 top-0 w-px -translate-x-1/2 border-l border-dashed border-white/10" />
+
+        <!-- Death Bar -->
         <div
-          class="absolute rounded-lg border border-[#fb7185] bg-[#fb7185]/14 px-2 py-1 text-[10.5px] font-bold"
+          class="absolute flex items-center justify-between rounded-lg border border-[#ff6961]/70 bg-[#ff453a]/14 px-2 text-[10px] font-medium text-white"
           :style="{
             left: store.layout.death.x * 100 + '%',
             top: store.layout.death.y * 100 + '%',
             width: store.layout.death.w * 100 + '%',
-            height: Math.max(store.layout.death.h * 100, 9.5) + '%',
+            height: Math.max(store.layout.death.h * 100, 7.5) + '%',
+            opacity: store.layout.death.enabled ? 1 : 0.3,
           }"
         >
-          阵亡提示 · overlay-death
-          <div class="num text-[9.5px] font-normal text-[#a9b5c6]">504×50 · 顶部居中</div>
+          <span>阵亡提示</span>
+          <span class="num text-[9px] text-[#ffb4ae]">504×50</span>
         </div>
 
+        <!-- Centered Augment Bar -->
         <div
-          class="absolute rounded-lg border border-[#e5c07b] bg-[#e5c07b]/15 px-2 py-1 text-[10.5px] font-bold"
+          class="absolute flex flex-col justify-center rounded-lg border border-[#f5c97a]/85 bg-[#f5c97a]/16 px-2 py-0.5 text-[10px] font-semibold text-white shadow-[0_0_16px_rgba(245,201,122,0.18)]"
           :style="{
             left: store.layout.augments.x * 100 + '%',
             top: store.layout.augments.y * 100 + '%',
             width: store.layout.augments.w * 100 + '%',
             height: store.layout.augments.h * 100 + '%',
+            opacity: store.layout.augments.enabled ? 1 : 0.3,
           }"
         >
-          强化三选一 · overlay-augments（HexBox 紧凑框）
-          <div class="num text-[9.5px] font-normal text-[#a9b5c6]">
-            x:{{ store.layout.augments.x.toFixed(2) }} y:{{ store.layout.augments.y.toFixed(2) }} · 紧贴选取 UI 上方
+          <div class="flex items-center justify-between">
+            <span>强化三选一 · overlay-augments</span>
+            <span class="num text-[9px] font-normal text-[#f5c97a]">
+              x:{{ store.layout.augments.x.toFixed(3) }} y:{{ store.layout.augments.y.toFixed(3) }} w:{{ store.layout.augments.w.toFixed(2) }}
+            </span>
           </div>
         </div>
 
+        <!-- Centered Native 3-Card Augment Selection Reference -->
         <div
-          class="absolute rounded-lg border border-dashed border-[#f0e6d2]/35 bg-[#f0e6d2]/[0.04] px-2.5 py-1.5 text-[10.5px] text-[#f0e6d2]/75"
-          style="left: 15%; top: 31.5%; width: 57%; height: 43%"
+          class="pointer-events-none absolute grid grid-cols-3 gap-2 rounded-xl border border-dashed border-white/20 bg-white/[0.025] p-2"
+          style="left: 21.5%; top: 27.5%; width: 57%; height: 43%"
         >
-          游戏原生「海克斯强化三选一」选取 UI 参考位
-          <div class="text-[9.5px] text-[#a9b5c6]">覆盖层悬浮于其上方 ~10px · 点击穿透</div>
+          <div
+            v-for="idx in [1, 2, 3]"
+            :key="idx"
+            class="flex flex-col items-center justify-center rounded-lg border border-white/10 bg-black/25 text-center"
+          >
+            <div class="text-[10px] font-medium text-white/70">原生强化卡 {{ idx }}</div>
+            <div class="mt-0.5 text-[9px] text-[#7c879b]">1:1 居中对齐</div>
+          </div>
         </div>
 
+        <!-- Right Build Panel -->
         <div
-          class="absolute rounded-lg border border-[#38d9e8] bg-[#38d9e8]/12 px-2 py-1 text-[10.5px] font-bold"
+          class="absolute rounded-lg border border-[#38bdf8]/70 bg-[#38bdf8]/12 px-2 py-1 text-[10px] font-medium text-white"
           :style="{
             left: store.layout.build.x * 100 + '%',
             top: store.layout.build.y * 100 + '%',
             width: store.layout.build.w * 100 + '%',
             height: store.layout.build.h * 100 + '%',
+            opacity: store.layout.build.enabled ? 1 : 0.3,
           }"
         >
           实时流派参考
-          <div class="num text-[9.5px] font-normal text-[#a9b5c6]">414×454</div>
+          <div class="num text-[9px] font-normal text-[#9aa5b8]">414×454</div>
         </div>
 
+        <!-- Right Players Panel -->
         <div
-          class="absolute rounded-lg border border-[#38d9e8] bg-[#38d9e8]/12 px-2 py-1 text-[10.5px] font-bold"
+          class="absolute rounded-lg border border-[#38bdf8]/70 bg-[#38bdf8]/12 px-2 py-1 text-[10px] font-medium text-white"
           :style="{
             left: store.layout.players.x * 100 + '%',
             top: store.layout.players.y * 100 + '%',
             width: store.layout.players.w * 100 + '%',
             height: store.layout.players.h * 100 + '%',
+            opacity: store.layout.players.enabled ? 1 : 0.3,
           }"
         >
           本局十人速览
-          <div class="num text-[9.5px] font-normal text-[#a9b5c6]">414×273 · {{ store.layout.toggleSideHotkey }}</div>
+          <div class="num text-[9px] font-normal text-[#9aa5b8]">414×273 · {{ store.layout.toggleSideHotkey }}</div>
         </div>
       </div>
 
-      <!-- Per-Surface Enable Toggles + Live Overlay Status -->
-      <div class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#090d14]/65 px-3 py-2">
+      <!-- Per-Surface Enable Pills + Anchor Status -->
+      <div class="mac-well mt-3 flex flex-wrap items-center justify-between gap-2 px-3 py-2">
         <div class="flex flex-wrap items-center gap-1.5">
           <button
             v-for="s in surfaceToggles"
             :key="s.key"
             type="button"
-            class="cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors"
+            class="cursor-pointer rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors"
             :class="
               store.layout[s.key].enabled
-                ? 'border-[#63e2b7]/45 bg-[#63e2b7]/12 text-[#63e2b7]'
-                : 'border-white/10 bg-white/[0.03] text-[#6c788b]'
+                ? 'border-[#5eead4]/35 bg-[#5eead4]/12 text-[#5eead4]'
+                : 'border-white/[0.08] bg-white/[0.03] text-[#707b8f]'
             "
             @click="store.layout[s.key].enabled = !store.layout[s.key].enabled"
           >
             {{ store.layout[s.key].enabled ? "✓ " : "○ " }}{{ s.label }}
           </button>
         </div>
-        <span class="num text-[10.5px] text-[#6c788b]">
-          游戏窗：{{ store.overlayState.gameWindowFound ? "RiotWindowClass 已锚定" : "未检测到对局窗口" }} ·
-          已显 {{ store.overlayState.visibleSurfaces.length }} 面
+        <span class="num text-[10.5px] text-[#7c879b]">
+          {{ store.overlayState.gameWindowFound ? "RiotWindowClass 已锚定" : "未检测到游戏窗" }} · 已显 {{ store.overlayState.visibleSurfaces.length }} 面
         </span>
       </div>
 
-      <!-- Opacity & Quick Controls -->
-      <div class="mt-3 grid grid-cols-3 gap-2.5">
-        <div class="rounded-lg border border-white/8 bg-[#090d14]/70 p-2.5">
-          <div class="flex items-center justify-between text-[10.5px] text-[#6c788b]">
+      <!-- Precision Sliders for Opacity & Augment Card Alignment -->
+      <div class="mt-3 grid grid-cols-2 gap-2.5">
+        <div class="mac-well p-2.5">
+          <div class="flex items-center justify-between text-[10.5px] text-[#8d98ab]">
+            <span>强化框水平位置 (x)</span>
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-1 rounded bg-white/[0.06] px-1.5 py-0.5 text-[9.5px] text-[#f5c97a] hover:bg-white/[0.12]"
+              @click="centerAugmentsHorizontally"
+            >
+              <AlignHorizontalJustifyCenter class="h-2.5 w-2.5" />
+              一键居中
+            </button>
+          </div>
+          <input
+            v-model.number="store.layout.augments.x"
+            type="range"
+            min="0.10"
+            max="0.35"
+            step="0.005"
+            class="mac-range mt-2 w-full"
+          />
+        </div>
+
+        <div class="mac-well p-2.5">
+          <div class="flex items-center justify-between text-[10.5px] text-[#8d98ab]">
+            <span>强化框垂直微调 (y)</span>
+            <b class="num text-white">{{ store.layout.augments.y.toFixed(3) }}</b>
+          </div>
+          <input
+            v-model.number="store.layout.augments.y"
+            type="range"
+            min="0.08"
+            max="0.30"
+            step="0.005"
+            class="mac-range mt-2 w-full"
+          />
+        </div>
+
+        <div class="mac-well p-2.5">
+          <div class="flex items-center justify-between text-[10.5px] text-[#8d98ab]">
+            <span>强化框宽度 (w)</span>
+            <b class="num text-white">{{ Math.round(store.layout.augments.w * 100) }}%</b>
+          </div>
+          <input
+            v-model.number="store.layout.augments.w"
+            type="range"
+            min="0.44"
+            max="0.74"
+            step="0.005"
+            class="mac-range mt-2 w-full"
+          />
+        </div>
+
+        <div class="mac-well p-2.5">
+          <div class="flex items-center justify-between text-[10.5px] text-[#8d98ab]">
             <span>浮层不透明度</span>
-            <b class="num text-[#f2f5f9]">{{ Math.round(store.layout.opacity * 100) }}%</b>
+            <b class="num text-white">{{ Math.round(store.layout.opacity * 100) }}%</b>
           </div>
           <input
             v-model.number="store.layout.opacity"
@@ -346,33 +414,17 @@ const surfaceToggles: {
             min="0.55"
             max="0.98"
             step="0.01"
-            class="mt-2 w-full accent-[#63e2b7]"
+            class="mac-range mt-2 w-full"
           />
-        </div>
-        <div class="rounded-lg border border-white/8 bg-[#090d14]/70 p-2.5">
-          <div class="text-[10.5px] text-[#6c788b]">强化框垂直微调 (y)</div>
-          <input
-            v-model.number="store.layout.augments.y"
-            type="range"
-            min="0.08"
-            max="0.28"
-            step="0.005"
-            class="mt-2 w-full accent-[#e5c07b]"
-          />
-        </div>
-        <div class="rounded-lg border border-white/8 bg-[#090d14]/70 p-2.5">
-          <div class="text-[10.5px] text-[#6c788b]">隐藏策略</div>
-          <div class="num mt-1 text-sm font-bold text-[#f2f5f9]">(-32000, -32000)</div>
-          <div class="text-[10px] text-[#6c788b]">不销毁 HWND · 零闪烁</div>
         </div>
       </div>
 
-      <div class="mt-3.5 flex items-center justify-between border-t border-white/8 pt-3">
-        <span class="text-xs text-[#63e2b7]">{{ store.saveNotice || "改动后点击保存即可持久化到本地配置" }}</span>
+      <div class="mt-3.5 flex items-center justify-between border-t border-white/[0.06] pt-3">
+        <span class="text-xs text-[#5eead4]">{{ store.saveNotice || "微调后点击保存立即同步到悬浮窗" }}</span>
         <div class="flex items-center gap-2">
           <button
             type="button"
-            class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-[#a9b5c6] hover:text-[#f2f5f9]"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-[#c7d0de] transition-colors hover:bg-white/[0.1] hover:text-white"
             @click="store.resetLayout"
           >
             <RotateCcw class="h-3.5 w-3.5" />
@@ -380,7 +432,7 @@ const surfaceToggles: {
           </button>
           <button
             type="button"
-            class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-[#63e2b7]/50 bg-[#63e2b7]/16 px-3.5 py-1.5 text-xs font-bold text-[#63e2b7] hover:bg-[#63e2b7]/25"
+            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#38bdf8] px-3.5 py-1.5 text-xs font-semibold text-[#081018] shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] transition-all hover:bg-[#56cbf9] active:scale-[0.98]"
             @click="store.saveLayout"
           >
             <Save class="h-3.5 w-3.5" />
