@@ -856,6 +856,16 @@ mod tests {
                 penta_kills: 0,
                 quadra_kills: 0,
                 first_blood_kill: false,
+                double_kills: 0,
+                triple_kills: 0,
+                total_heal: 0.0,
+                magic_damage_to_champions: 10_000.0,
+                physical_damage_to_champions: 20_000.0,
+                true_damage_to_champions: 5_000.0,
+                solo_kills: 0,
+                knock_enemy_into_team_and_kill: 0,
+                kills_near_enemy_turret: 0,
+                kills_under_own_turret: 0,
             },
             score: None,
         }
@@ -866,6 +876,7 @@ mod tests {
         let ally = mk_part("ally", 100, win, [0; 7]);
         ScoredMatchItem {
             game_id: idx,
+            platform_match_id: format!("HN1_{idx}"),
             queue_id: 2400,
             game_creation_ms: idx * 1000,
             game_duration_sec: 1000,

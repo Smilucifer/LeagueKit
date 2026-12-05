@@ -48,12 +48,34 @@ pub struct NormalizedParticipant {
     pub quadra_kills: u32,
     #[serde(default)]
     pub first_blood_kill: bool,
+    #[serde(default)]
+    pub double_kills: u32,
+    #[serde(default)]
+    pub triple_kills: u32,
+    #[serde(default)]
+    pub total_heal: f64,
+    #[serde(default)]
+    pub magic_damage_to_champions: f64,
+    #[serde(default)]
+    pub physical_damage_to_champions: f64,
+    #[serde(default)]
+    pub true_damage_to_champions: f64,
+    #[serde(default)]
+    pub solo_kills: u32,
+    #[serde(default)]
+    pub knock_enemy_into_team_and_kill: u32,
+    #[serde(default)]
+    pub kills_near_enemy_turret: u32,
+    #[serde(default)]
+    pub kills_under_own_turret: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NormalizedMatch {
     pub game_id: i64,
+    #[serde(default)]
+    pub platform_match_id: String,
     pub queue_id: i64,
     pub game_creation_ms: i64,
     pub game_duration_sec: u32,
@@ -456,6 +478,7 @@ mod tests {
     fn mk_match(game_id: i64, queue_id: i64, src: DataSourceKind) -> NormalizedMatch {
         NormalizedMatch {
             game_id,
+            platform_match_id: format!("HN1_{game_id}"),
             queue_id,
             game_creation_ms: 1_770_000_000_000 + game_id,
             game_duration_sec: 1100,
@@ -494,6 +517,16 @@ mod tests {
                 penta_kills: 0,
                 quadra_kills: 0,
                 first_blood_kill: false,
+                double_kills: 0,
+                triple_kills: 0,
+                total_heal: 0.0,
+                magic_damage_to_champions: 20000.0,
+                physical_damage_to_champions: 18000.0,
+                true_damage_to_champions: 4000.0,
+                solo_kills: 0,
+                knock_enemy_into_team_and_kill: 0,
+                kills_near_enemy_turret: 0,
+                kills_under_own_turret: 0,
             }],
         }
     }

@@ -224,6 +224,21 @@ async fn lookup_summoner(
 }
 
 #[tauri::command]
+async fn get_match_timeline(
+    state: State<'_, ManagedState>,
+    game_id: i64,
+    platform_match_id: Option<String>,
+) -> Result<lcu::timeline::MatchTimelinePayload, String> {
+    let http = lcu::build_lcu_http_client().map_err(|e| e.to_string())?;
+    let creds = {
+        let existing = state.0.lcu_creds.read().await.clone();
+        existing.or_else(lcu::discover_credentials)
+    }
+    .ok_or_else(|| "尚未连接到英雄联盟客户端，无法拉取时间线".to_string())?;
+    lcu::timeline::fetch_match_timeline(&http, &creds, game_id, platform_match_id.as_deref()).await
+}
+
+#[tauri::command]
 async fn save_player_note(
     state: State<'_, ManagedState>,
     puuid: String,
@@ -387,6 +402,7 @@ pub fn run() {
             get_ddragon_meta,
             get_hex_data,
             sync_player_matches,
+            get_match_timeline,
             lookup_summoner,
             save_player_note,
             frontend_ready,

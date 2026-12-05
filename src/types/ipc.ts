@@ -189,6 +189,19 @@ export interface ScoredParticipant {
   visionScore: number;
   damageToObjectives: number;
   teamPosition: string;
+  pentaKills: number;
+  quadraKills: number;
+  firstBloodKill: boolean;
+  doubleKills: number;
+  tripleKills: number;
+  totalHeal: number;
+  magicDamageToChampions: number;
+  physicalDamageToChampions: number;
+  trueDamageToChampions: number;
+  soloKills: number;
+  knockEnemyIntoTeamAndKill: number;
+  killsNearEnemyTurret: number;
+  killsUnderOwnTurret: number;
   spell1Id: number;
   spell2Id: number;
   items: number[];
@@ -196,8 +209,23 @@ export interface ScoredParticipant {
   score: SingleMatchScore | null;
 }
 
+export interface QueueRankBrief {
+  tier: string;
+  tierZh: string;
+  division: string;
+  lp: number;
+  wins: number;
+  losses: number;
+}
+
+export interface PlayerRankedSummary {
+  solo: QueueRankBrief | null;
+  flex: QueueRankBrief | null;
+}
+
 export interface ScoredMatchItem {
   gameId: number;
+  platformMatchId: string;
   queueId: number;
   gameCreationMs: number;
   gameDurationSec: number;
@@ -285,9 +313,51 @@ export interface PlayerMatchOverview {
   recentLosses: number;
   profileStats: RecentProfileStats;
   evaluation: AggregatedPlayerEval;
+  rankedSummary: PlayerRankedSummary | null;
   haidouMmr: HaidouMmrEstimate | null;
   playerNote: string | null;
   matches: ScoredMatchItem[];
+}
+
+export interface TimelineFrameSummary {
+  timestampMs: number;
+  blueGold: number;
+  redGold: number;
+  goldDiff: number;
+}
+
+export interface TimelineEventItem {
+  timestampMs: number;
+  eventType: string;
+  killerId: number;
+  victimId: number;
+  assistingIds: number[];
+  detail: string;
+}
+
+export interface SkillLevelEvent {
+  skillSlot: number;
+  levelUpType: string;
+  timestampMs: number;
+}
+
+export interface ItemBuyGroup {
+  timestampMs: number;
+  itemIds: number[];
+}
+
+export interface ParticipantBuildTimeline {
+  participantId: number;
+  skillOrder: SkillLevelEvent[];
+  itemGroups: ItemBuyGroup[];
+}
+
+export interface MatchTimelinePayload {
+  gameId: number;
+  source: string;
+  frames: TimelineFrameSummary[];
+  events: TimelineEventItem[];
+  builds: ParticipantBuildTimeline[];
 }
 
 export interface AugmentCatalogItem {

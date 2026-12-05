@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import { safeInvoke, safeListen } from "@/lib/tauri";
 import type {
   AugmentCatalogItem,
@@ -7,11 +7,36 @@ import type {
   DDragonCatalog,
   HexDataSnapshot,
   ItemMeta,
+  MatchTimelinePayload,
   PlayerMatchOverview,
   PlayerTab,
   QueueFilter,
   SummonerBrief,
 } from "@/types/ipc";
+
+export type DetailSubTab = "overview" | "table" | "events" | "builds" | "timeline";
+
+export interface TabUiSnapshot {
+  scrollTop: number;
+  expandedGameId: number | null;
+  expandedSubTab: DetailSubTab;
+  queueFilter: QueueFilter;
+}
+
+const SPELL_ID_MAP: Record<number, string> = {
+  1: "SummonerBoost",
+  3: "SummonerExhaust",
+  4: "SummonerFlash",
+  6: "SummonerHaste",
+  7: "SummonerHeal",
+  11: "SummonerSmite",
+  12: "SummonerTeleport",
+  13: "SummonerMana",
+  14: "SummonerDot",
+  21: "SummonerBarrier",
+  32: "SummonerSnowball",
+  39: "SummonerSnowball",
+};
 
 export const useMatchesStore = defineStore("matches", () => {
   const ddragon = ref<DDragonCatalog>({
@@ -36,11 +61,19 @@ export const useMatchesStore = defineStore("matches", () => {
   const activePuuid = ref<string | null>(null);
   const queueFilter = ref<QueueFilter>("kiwi");
 
+  // Per-tab persisted UI state (scroll position, expanded game & detail sub-tab, queue filter)
+  const tabUiState = ref<Record<string, TabUiSnapshot>>({});
+
   const overviews = ref<Record<string, PlayerMatchOverview>>({});
   const displayLimits = ref<Record<string, number>>({});
   const loadingKeys = ref<Record<string, boolean>>({});
   const loadingMoreKeys = ref<Record<string, boolean>>({});
   const errorKeys = ref<Record<string, string | null>>({});
+
+  // On-demand match timeline cache (keyed by gameId)
+  const timelines = ref<Record<number, MatchTimelinePayload>>({});
+  const timelineLoading = ref<Record<number, boolean>>({});
+  const timelineErrors = ref<Record<number, string | null>>({});
 
   const searchLoading = ref(false);
   const searchError = ref<string | null>(null);
@@ -76,6 +109,62 @@ export const useMatchesStore = defineStore("matches", () => {
     if (!currentKey.value) return null;
     return errorKeys.value[currentKey.value] ?? null;
   });
+
+  const currentUiState = computed<TabUiSnapshot>(() => {
+    const p = activePuuid.value;
+    if (!p) {
+      return { scrollTop: 0, expandedGameId: null, expandedSubTab: "overview", queueFilter: queueFilter.value };
+    }
+    if (!tabUiState.value[p]) {
+      tabUiState.value[p] = {
+        scrollTop: 0,
+        expandedGameId: null,
+        expandedSubTab: "overview",
+        queueFilter: queueFilter.value,
+      };
+    }
+    return tabUiState.value[p];
+  });
+
+  function saveCurrentScroll() {
+    const p = activePuuid.value;
+    if (!p) return;
+    const el = document.getElementById("main-scroll-canvas");
+    const prev = tabUiState.value[p] ?? {
+      scrollTop: 0,
+      expandedGameId: null,
+      expandedSubTab: "overview" as DetailSubTab,
+      queueFilter: queueFilter.value,
+    };
+    prev.scrollTop = el ? el.scrollTop : prev.scrollTop;
+    prev.queueFilter = queueFilter.value;
+    tabUiState.value[p] = prev;
+  }
+
+  function restoreTabScroll(puuid: string) {
+    const saved = tabUiState.value[puuid];
+    const targetTop = saved ? saved.scrollTop : 0;
+    void nextTick(() => {
+      const el = document.getElementById("main-scroll-canvas");
+      if (el) {
+        el.scrollTop = targetTop;
+      }
+    });
+  }
+
+  function setExpandedGame(gameId: number | null, subTab?: DetailSubTab) {
+    const p = activePuuid.value;
+    if (!p) return;
+    const cur = currentUiState.value;
+    cur.expandedGameId = gameId;
+    if (subTab) cur.expandedSubTab = subTab;
+  }
+
+  function setExpandedSubTab(subTab: DetailSubTab) {
+    const p = activePuuid.value;
+    if (!p) return;
+    currentUiState.value.expandedSubTab = subTab;
+  }
 
   async function ensureDDragon() {
     if (!ddragonListenerBound) {
@@ -126,6 +215,25 @@ export const useMatchesStore = defineStore("matches", () => {
     }
   }
 
+  async function loadMatchTimeline(gameId: number, platformMatchId?: string) {
+    if (timelines.value[gameId] || timelineLoading.value[gameId]) return;
+    timelineLoading.value[gameId] = true;
+    timelineErrors.value[gameId] = null;
+    try {
+      const res = await safeInvoke<MatchTimelinePayload>("get_match_timeline", {
+        gameId,
+        platformMatchId: platformMatchId || null,
+      });
+      if (res) {
+        timelines.value[gameId] = res;
+      }
+    } catch (err) {
+      timelineErrors.value[gameId] = err instanceof Error ? err.message : String(err);
+    } finally {
+      timelineLoading.value[gameId] = false;
+    }
+  }
+
   function championMeta(id: number): ChampionMeta | null {
     return ddragon.value.champions[String(id)] ?? null;
   }
@@ -143,6 +251,13 @@ export const useMatchesStore = defineStore("matches", () => {
   function profileIconUrl(iconId: number): string {
     const ver = ddragon.value.version || "16.23.1";
     return "https://ddragon.leagueoflegends.com/cdn/" + ver + "/img/profileicon/" + iconId + ".png";
+  }
+
+  function summonerSpellIconUrl(spellId: number): string | null {
+    const key = SPELL_ID_MAP[spellId];
+    if (!key) return null;
+    const ver = ddragon.value.version || "16.23.1";
+    return "https://ddragon.leagueoflegends.com/cdn/" + ver + "/img/spell/" + key + ".png";
   }
 
   function patchTabFromBrief(puuid: string, brief: Partial<SummonerBrief>) {
@@ -200,6 +315,9 @@ export const useMatchesStore = defineStore("matches", () => {
     profileIconId?: number;
   }) {
     if (!player.puuid) return;
+    if (activePuuid.value && activePuuid.value !== player.puuid) {
+      saveCurrentScroll();
+    }
     const existing = tabs.value.find((t) => t.puuid === player.puuid);
     if (!existing) {
       tabs.value.push({
@@ -218,37 +336,58 @@ export const useMatchesStore = defineStore("matches", () => {
       void hydrateTabBrief(player.puuid);
     }
     activePuuid.value = player.puuid;
+    const saved = tabUiState.value[player.puuid];
+    if (saved) {
+      queueFilter.value = saved.queueFilter;
+    }
     const key = player.puuid + ":" + queueFilter.value;
     if (!overviews.value[key]) {
       void syncPlayer(player.puuid, queueFilter.value, false);
     }
+    restoreTabScroll(player.puuid);
   }
 
   function closePlayerTab(puuid: string) {
     const idx = tabs.value.findIndex((t) => t.puuid === puuid);
     if (idx === -1 || tabs.value[idx].isSelf) return;
     tabs.value.splice(idx, 1);
+    delete tabUiState.value[puuid];
     if (activePuuid.value === puuid) {
       const next = tabs.value[Math.max(0, idx - 1)] ?? tabs.value[0] ?? null;
       activePuuid.value = next ? next.puuid : null;
+      if (next) {
+        const saved = tabUiState.value[next.puuid];
+        if (saved) queueFilter.value = saved.queueFilter;
+        restoreTabScroll(next.puuid);
+      }
     }
   }
 
   function selectPlayerTab(puuid: string) {
+    if (activePuuid.value === puuid) return;
+    saveCurrentScroll();
     activePuuid.value = puuid;
     const target = tabs.value.find((t) => t.puuid === puuid);
     if (target && (!target.gameName || target.profileIconId === 0)) {
       void hydrateTabBrief(puuid);
     }
+    const saved = tabUiState.value[puuid];
+    if (saved) {
+      queueFilter.value = saved.queueFilter;
+    }
     const key = puuid + ":" + queueFilter.value;
     if (!overviews.value[key]) {
       void syncPlayer(puuid, queueFilter.value, false);
     }
+    restoreTabScroll(puuid);
   }
 
   function setQueueFilter(next: QueueFilter) {
     queueFilter.value = next;
     if (activePuuid.value) {
+      const cur = currentUiState.value;
+      cur.queueFilter = next;
+      cur.expandedGameId = null;
       const key = activePuuid.value + ":" + next;
       if (!overviews.value[key]) {
         void syncPlayer(activePuuid.value, next, false);
@@ -263,11 +402,12 @@ export const useMatchesStore = defineStore("matches", () => {
     errorKeys.value[key] = null;
     try {
       await Promise.all([ensureDDragon(), ensureHexData(false)]);
-      const limit = displayLimits.value[key] ?? 40;
+      const limit = displayLimits.value[key] ?? 80;
       const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
         puuid,
         queueFilter: queue,
         forceRefresh,
+        pages: 3,
         displayLimit: limit,
       });
       if (res) {
@@ -286,23 +426,24 @@ export const useMatchesStore = defineStore("matches", () => {
     }
   }
 
-  async function loadMoreMatches() {
+  async function collectMoreMatches(pages = 4) {
     if (!activePuuid.value) return;
     const puuid = activePuuid.value;
     const queue = queueFilter.value;
     const key = puuid + ":" + queue;
     if (loadingMoreKeys.value[key] || loadingKeys.value[key]) return;
     const cur = overviews.value[key];
-    const currentLoaded = cur ? Math.max(cur.matches.length, cur.totalStoredInQueue) : 0;
-    const nextLimit = Math.max((displayLimits.value[key] ?? 40) + 40, currentLoaded + 40);
+    const batchSize = pages * 40;
+    const currentStored = cur ? cur.totalStoredInQueue : 0;
+    const nextLimit = Math.min(1000, Math.max((displayLimits.value[key] ?? 80) + batchSize, currentStored + batchSize));
     loadingMoreKeys.value[key] = true;
     try {
       const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
         puuid,
         queueFilter: queue,
         forceRefresh: true,
-        startIndex: cur ? cur.matches.length : 0,
-        pages: 2,
+        startIndex: Math.max(1, currentStored),
+        pages,
         displayLimit: nextLimit,
       });
       if (res) {
@@ -365,24 +506,33 @@ export const useMatchesStore = defineStore("matches", () => {
     activeTab,
     queueFilter,
     currentOverview,
+    currentUiState,
     isCurrentLoading,
     isCurrentLoadingMore,
     currentError,
+    timelines,
+    timelineLoading,
+    timelineErrors,
     searchLoading,
     searchError,
     ensureDDragon,
     ensureHexData,
+    loadMatchTimeline,
     championMeta,
     itemMeta,
     augmentMeta,
     profileIconUrl,
+    summonerSpellIconUrl,
     ensureSelfTab,
     openPlayerTab,
     closePlayerTab,
     selectPlayerTab,
     setQueueFilter,
+    setExpandedGame,
+    setExpandedSubTab,
+    saveCurrentScroll,
     syncPlayer,
-    loadMoreMatches,
+    collectMoreMatches,
     refreshCurrent,
     searchAndOpen,
     savePlayerNote,

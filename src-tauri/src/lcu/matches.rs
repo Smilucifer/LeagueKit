@@ -28,8 +28,27 @@ pub struct ScoredParticipant {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QueueRankBrief {
+    pub tier: String,
+    pub tier_zh: String,
+    pub division: String,
+    pub lp: i32,
+    pub wins: u32,
+    pub losses: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerRankedSummary {
+    pub solo: Option<QueueRankBrief>,
+    pub flex: Option<QueueRankBrief>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScoredMatchItem {
     pub game_id: i64,
+    pub platform_match_id: String,
     pub queue_id: i64,
     pub game_creation_ms: i64,
     pub game_duration_sec: u32,
@@ -118,6 +137,7 @@ pub struct PlayerMatchOverview {
     pub recent_losses: usize,
     pub profile_stats: RecentProfileStats,
     pub evaluation: AggregatedPlayerEval,
+    pub ranked_summary: Option<PlayerRankedSummary>,
     pub haidou_mmr: Option<HaidouMmrEstimate>,
     pub player_note: Option<String>,
     pub matches: Vec<ScoredMatchItem>,
@@ -132,12 +152,12 @@ pub fn queue_ids_for_filter(filter: &str) -> Vec<i64> {
     }
 }
 
-pub fn sgp_tags_for_filter(filter: &str) -> Vec<Option<&'static str>> {
+pub fn sgp_tags_for_filter(filter: &str) -> Vec<(Option<i64>, Option<&'static str>)> {
     match filter {
-        "kiwi" => vec![Some("q_2400"), Some("q_3270")],
-        "ranked" => vec![Some("q_420"), Some("q_440")],
-        "aram" => vec![Some("q_450")],
-        _ => vec![None],
+        "kiwi" => vec![(Some(2400), Some("q_2400")), (Some(3270), Some("q_3270"))],
+        "ranked" => vec![(Some(420), Some("q_420")), (Some(440), Some("q_440"))],
+        "aram" => vec![(Some(450), Some("q_450"))],
+        _ => vec![(None, None)],
     }
 }
 
@@ -189,10 +209,10 @@ struct RawEntitlements {
     access_token: Option<String>,
 }
 
-async fn fetch_sgp_context(
+pub(crate) async fn fetch_sgp_context(
     lcu_http: &Client,
     creds: &LcuCredentials,
-) -> Option<(&'static str, String)> {
+) -> Option<(&'static str, String, String)> {
     let base = format!("https://127.0.0.1:{}", creds.port);
     let auth = auth_header(&creds.token);
 
@@ -239,7 +259,10 @@ async fn fetch_sgp_context(
     };
 
     let host = resolve_sgp_match_history_host(&region, environment.as_deref())?;
-    Some((host, token))
+    let platform_id = environment
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or(region);
+    Some((host, token, platform_id.to_ascii_uppercase()))
 }
 
 fn val_i64(v: &Value, key: &str) -> i64 {
@@ -285,6 +308,14 @@ pub fn parse_sgp_match_history(root: &Value) -> Vec<NormalizedMatch> {
         if game_id <= 0 {
             continue;
         }
+        let platform_match_id = g
+            .get("metadata")
+            .map(|m| val_str(m, "match_id"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let pid = val_str(json, "platformId");
+                if pid.is_empty() { String::new() } else { format!("{pid}_{game_id}") }
+            });
         let queue_id = val_i64(json, "queueId");
         let game_creation_ms = val_i64(json, "gameCreation");
         let game_duration_sec = val_u32(json, "gameDuration");
@@ -369,12 +400,32 @@ pub fn parse_sgp_match_history(root: &Value) -> Vec<NormalizedMatch> {
                     .get("firstBloodKill")
                     .and_then(|b| b.as_bool())
                     .unwrap_or(false),
+                double_kills: val_u32(p, "doubleKills"),
+                triple_kills: val_u32(p, "tripleKills"),
+                total_heal: val_f64(p, "totalHeal"),
+                magic_damage_to_champions: val_f64(p, "magicDamageDealtToChampions"),
+                physical_damage_to_champions: val_f64(p, "physicalDamageDealtToChampions"),
+                true_damage_to_champions: val_f64(p, "trueDamageDealtToChampions"),
+                solo_kills: p.get("challenges").map(|c| val_u32(c, "soloKills")).unwrap_or(0),
+                knock_enemy_into_team_and_kill: p
+                    .get("challenges")
+                    .map(|c| val_u32(c, "knockEnemyIntoTeamAndKill"))
+                    .unwrap_or(0),
+                kills_near_enemy_turret: p
+                    .get("challenges")
+                    .map(|c| val_u32(c, "killsNearEnemyTurret"))
+                    .unwrap_or(0),
+                kills_under_own_turret: p
+                    .get("challenges")
+                    .map(|c| val_u32(c, "killsUnderOwnTurret"))
+                    .unwrap_or(0),
             });
         }
 
         if !participants.is_empty() {
             out.push(NormalizedMatch {
                 game_id,
+                platform_match_id,
                 queue_id,
                 game_creation_ms,
                 game_duration_sec,
@@ -494,6 +545,16 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
                 .get("firstBloodKill")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(false),
+            double_kills: val_u32(stats, "doubleKills"),
+            triple_kills: val_u32(stats, "tripleKills"),
+            total_heal: val_f64(stats, "totalHeal"),
+            magic_damage_to_champions: val_f64(stats, "magicDamageDealtToChampions"),
+            physical_damage_to_champions: val_f64(stats, "physicalDamageDealtToChampions"),
+            true_damage_to_champions: val_f64(stats, "trueDamageDealtToChampions"),
+            solo_kills: 0,
+            knock_enemy_into_team_and_kill: 0,
+            kills_near_enemy_turret: 0,
+            kills_under_own_turret: 0,
         });
     }
 
@@ -503,6 +564,7 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
 
     Some(NormalizedMatch {
         game_id,
+        platform_match_id: String::new(),
         queue_id,
         game_creation_ms,
         game_duration_sec,
@@ -537,11 +599,21 @@ async fn fetch_via_sgp(
     let mut seen_ids = HashSet::new();
     let mut hit_full_page = false;
 
-    for tag in sgp_tags_for_filter(queue_filter) {
+    const SGP_PAGE_SIZE: usize = 40;
+    for (qid_opt, tag) in sgp_tags_for_filter(queue_filter) {
+        // For multi-tag queues (e.g. kiwi = q_2400 + q_3270), compute exact per-queue offset when continuing
+        let tag_base_offset = if start_index > 0 {
+            match qid_opt {
+                Some(qid) => storage.count_player_matches(puuid, &[qid]),
+                None => start_index,
+            }
+        } else {
+            0
+        };
         for page in 0..max_pages.max(1) {
-            let offset = start_index + page * 20;
+            let offset = tag_base_offset + page * SGP_PAGE_SIZE;
             let mut url = format!(
-                "{sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex={offset}&count=20"
+                "{sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex={offset}&count={SGP_PAGE_SIZE}"
             );
             if let Some(t) = tag {
                 url.push_str("&tag=");
@@ -568,7 +640,7 @@ async fn fetch_via_sgp(
                 .map_err(|e| format!("SGP JSON parse error: {e}"))?;
             let page_games = parse_sgp_match_history(&val);
             let page_len = page_games.len();
-            if page_len >= 20 {
+            if page_len >= SGP_PAGE_SIZE {
                 hit_full_page = true;
             }
 
@@ -582,10 +654,10 @@ async fn fetch_via_sgp(
                 }
             }
 
-            if page_len < 20 || (stop_on_known_page && all_known_sgp && page > 0) {
+            if page_len < SGP_PAGE_SIZE || (stop_on_known_page && all_known_sgp && page > 0) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
     }
 
@@ -716,6 +788,7 @@ fn score_match(
     let me = me?;
     Some(ScoredMatchItem {
         game_id: m.game_id,
+        platform_match_id: m.platform_match_id.clone(),
         queue_id: m.queue_id,
         game_creation_ms: m.game_creation_ms,
         game_duration_sec: m.game_duration_sec,
@@ -807,6 +880,77 @@ async fn fetch_friend_puuids(lcu_http: &Client, creds: &LcuCredentials) -> HashS
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn tier_to_zh(tier: &str) -> String {
+    match tier.to_ascii_uppercase().as_str() {
+        "CHALLENGER" => "最强王者",
+        "GRANDMASTER" => "傲世宗师",
+        "MASTER" => "超凡大师",
+        "DIAMOND" => "璀璨钻石",
+        "EMERALD" => "流光翡翠",
+        "PLATINUM" => "华贵铂金",
+        "GOLD" => "荣耀黄金",
+        "SILVER" => "不屈白银",
+        "BRONZE" => "英勇黄铜",
+        "IRON" => "坚韧黑铁",
+        _ => "未定级",
+    }
+    .to_string()
+}
+
+async fn fetch_player_ranked_summary(
+    lcu_http: &Client,
+    creds: &LcuCredentials,
+    puuid: &str,
+) -> Option<PlayerRankedSummary> {
+    let url = format!(
+        "https://127.0.0.1:{}/lol-ranked/v1/ranked-stats/{puuid}",
+        creds.port
+    );
+    let auth = auth_header(&creds.token);
+    let resp = lcu_http
+        .get(&url)
+        .header("Authorization", &auth)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let root: Value = resp.json().await.ok()?;
+    let queues = root.get("queues").and_then(|q| q.as_array())?;
+    let mut summary = PlayerRankedSummary::default();
+    for q in queues {
+        let qtype = val_str(q, "queueType");
+        let tier = val_str(q, "tier");
+        if tier.is_empty() || tier.eq_ignore_ascii_case("NONE") || tier.eq_ignore_ascii_case("UNRANKED") {
+            continue;
+        }
+        let division = val_str(q, "division");
+        let lp = val_i64(q, "leaguePoints") as i32;
+        let wins = val_u32(q, "wins");
+        let losses = val_u32(q, "losses");
+        let div_clean = if matches!(tier.to_ascii_uppercase().as_str(), "MASTER" | "GRANDMASTER" | "CHALLENGER") {
+            String::new()
+        } else {
+            division
+        };
+        let brief = QueueRankBrief {
+            tier_zh: tier_to_zh(&tier),
+            tier,
+            division: div_clean,
+            lp,
+            wins,
+            losses,
+        };
+        if qtype == "RANKED_SOLO_5x5" {
+            summary.solo = Some(brief);
+        } else if qtype == "RANKED_FLEX_SR" {
+            summary.flex = Some(brief);
+        }
+    }
+    Some(summary)
 }
 
 async fn fetch_and_cache_ranked_tier(
@@ -1246,13 +1390,13 @@ pub async fn sync_and_score_player(
 
     let queue_ids = queue_ids_for_filter(queue_filter);
     let existing_count = storage.count_player_matches(puuid, &queue_ids);
-    let want_pages = pages.clamp(1, 5);
-    let want_limit = display_limit.clamp(20, 200);
+    let want_pages = pages.clamp(1, 20);
+    let want_limit = display_limit.clamp(20, 1000);
 
     if let Some(c) = creds {
-        if force_refresh || start_index > 0 || existing_count < 20 {
+        if force_refresh || start_index > 0 || existing_count < 40 {
             let mut sgp_ok = false;
-            if let Some((sgp_host, sgp_token)) = fetch_sgp_context(lcu_http, c).await {
+            if let Some((sgp_host, sgp_token, _platform_id)) = fetch_sgp_context(lcu_http, c).await {
                 match fetch_via_sgp(
                     sgp_host,
                     &sgp_token,
@@ -1350,8 +1494,20 @@ pub async fn sync_and_score_player(
     let evaluation = aggregate_player_score(&recent_scores, &flash_spells);
     let profile_stats = compute_recent_profile_stats(queue_filter, &scored_matches, puuid, catalog, hex_data);
 
-    let haidou_mmr = if queue_filter == "kiwi" {
-        Some(estimate_haidou_mmr(lcu_http, creds, storage, puuid, &raw_matches).await)
+    let ranked_summary = match creds {
+        Some(c) => fetch_player_ranked_summary(lcu_http, c, puuid).await,
+        None => None,
+    };
+
+    let kiwi_raw = if queue_filter == "kiwi" {
+        raw_matches.clone()
+    } else {
+        storage
+            .list_player_matches(puuid, &[2400, 3270], 40)
+            .unwrap_or_default()
+    };
+    let haidou_mmr = if !kiwi_raw.is_empty() {
+        Some(estimate_haidou_mmr(lcu_http, creds, storage, puuid, &kiwi_raw).await)
     } else {
         None
     };
@@ -1370,6 +1526,7 @@ pub async fn sync_and_score_player(
         recent_losses,
         profile_stats,
         evaluation,
+        ranked_summary,
         haidou_mmr,
         player_note,
         matches: scored_matches,

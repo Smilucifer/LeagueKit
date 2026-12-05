@@ -414,7 +414,7 @@ async function onSearchSubmit() {
       </header>
 
       <!-- Scrollable View Canvas -->
-      <main class="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+      <main id="main-scroll-canvas" class="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <MatchHistoryView v-if="store.activeTab === 'match-history'" />
         <OngoingGameView v-else-if="store.activeTab === 'ongoing-game'" />
         <HexDataView v-else-if="store.activeTab === 'hex-data'" />

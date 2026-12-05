@@ -1,24 +1,24 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #101217;
-  --sidebar-bg: #161922;
-  --surface: #1b1f29;
-  --surface-elevated: #212633;
-  --well: #12151c;
-  --hud-bg: rgba(14, 17, 24, 0.9);
-  --hairline: rgba(255, 255, 255, 0.075);
-  --hairline-strong: rgba(255, 255, 255, 0.13);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --text: #f5f7fa;
-  --text-2: #a8b2c3;
-  --muted: #707b8f;
+  --bg: #111114;
+  --sidebar-bg: #161619;
+  --surface: #1b1b1f;
+  --surface-elevated: #222227;
+  --well: #141418;
+  --hud-bg: rgba(17, 17, 20, 0.92);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --text: #f4f4f6;
+  --text-2: #a1a1aa;
+  --muted: #71717a;
   --accent: #4ade80;
   --mint: #5eead4;
   --sky: #38bdf8;
   --gold: #f5c97a;
-  --win: #30d158;
-  --loss: #ff453a;
+  --win: #3b82f6;
+  --loss: #f43f5e;
   --warn: #ffd60a;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
   --font-num: "SF Pro Display", "Bahnschrift", "DIN Alternate", "Segoe UI Variable", sans-serif;
@@ -44,10 +44,7 @@ body,
 
 html[data-surface="main"],
 html[data-surface="main"] body {
-  background:
-    radial-gradient(900px 420px at 18% -12%, rgba(94, 234, 212, 0.055), transparent 62%),
-    radial-gradient(760px 420px at 88% -8%, rgba(56, 189, 248, 0.055), transparent 60%),
-    var(--bg);
+  background: var(--bg);
   overflow: hidden;
 }
 
@@ -62,77 +59,98 @@ html[data-surface^="overlay-"] body {
   font-variant-numeric: tabular-nums;
 }
 
-/* macOS Dark Mode Materials */
+/* Pure Obsidian Dark Materials (LeagueAkari-inspired neutral charcoal) */
 .mac-shell {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 
 .mac-sidebar {
-  background: linear-gradient(180deg, rgba(25, 29, 39, 0.94) 0%, rgba(20, 23, 31, 0.96) 100%);
+  background: var(--sidebar-bg);
   border-right: 1px solid var(--hairline);
 }
 
 .mac-titlebar {
-  background: rgba(16, 18, 23, 0.72);
+  background: rgba(17, 17, 20, 0.88);
   border-bottom: 1px solid var(--hairline);
-  backdrop-filter: blur(20px) saturate(140%);
+  backdrop-filter: blur(16px);
 }
 
 .mac-card {
-  background: linear-gradient(180deg, rgba(31, 36, 48, 0.82) 0%, rgba(25, 29, 39, 0.82) 100%);
+  background: var(--surface);
   border: 1px solid var(--hairline);
-  border-radius: 14px;
-  box-shadow:
-    var(--specular),
-    0 10px 28px -16px rgba(0, 0, 0, 0.65);
-  backdrop-filter: blur(18px);
+  border-radius: 12px;
+  box-shadow: var(--specular), 0 8px 24px -16px rgba(0, 0, 0, 0.72);
 }
 
 .mac-well {
-  background: rgba(12, 14, 20, 0.56);
-  border: 1px solid rgba(255, 255, 255, 0.055);
-  border-radius: 10px;
+  background: var(--well);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 9px;
 }
 
+/* LeagueAkari Subtle Outcome Card Washes */
+.match-card-win {
+  background: linear-gradient(90deg, rgba(37, 99, 235, 0.16) 0%, rgba(27, 27, 31, 0.98) 58%);
+  border-color: rgba(59, 130, 246, 0.28);
+}
+
+.match-card-loss {
+  background: linear-gradient(90deg, rgba(190, 18, 60, 0.16) 0%, rgba(27, 27, 31, 0.98) 58%);
+  border-color: rgba(244, 63, 94, 0.28);
+}
+
+.match-card-remake {
+  background: linear-gradient(90deg, rgba(113, 113, 122, 0.16) 0%, rgba(27, 27, 31, 0.98) 58%);
+  border-color: rgba(161, 161, 170, 0.22);
+}
+
+/* Segmented Tabs (fixes .mac-segmented > button & .is-active + .mac-seg-btn.active) */
 .mac-segmented {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   padding: 3px;
   border-radius: 9px;
-  background: rgba(8, 10, 15, 0.58);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: #131317;
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
+.mac-segmented > button,
 .mac-seg-btn {
+  border: 1px solid transparent;
+  background: transparent;
   border-radius: 6.5px;
-  padding: 4px 11px;
-  font-size: 11.5px;
+  padding: 5px 12px;
+  font-size: 12px;
   font-weight: 500;
-  color: var(--text-2);
-  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  line-height: 1.2;
+  color: #a1a1aa;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
   cursor: pointer;
 }
 
+.mac-segmented > button:hover,
 .mac-seg-btn:hover {
-  color: var(--text);
+  color: #f4f4f6;
+  background: rgba(255, 255, 255, 0.05);
 }
 
+.mac-segmented > button.is-active,
 .mac-seg-btn.active {
-  background: rgba(255, 255, 255, 0.12);
+  background: #27272d;
+  border-color: rgba(255, 255, 255, 0.12);
   color: #ffffff;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 1px 3px rgba(0, 0, 0, 0.35);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 
-/* Refined macOS Range Slider */
+/* Refined Range Slider */
 input[type="range"].mac-range {
   -webkit-appearance: none;
   appearance: none;
   height: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   outline: none;
   cursor: pointer;
 }
@@ -153,7 +171,7 @@ input[type="range"].mac-range::-webkit-slider-thumb:hover {
   transform: scale(1.1);
 }
 
-/* Ultra-thin macOS Overlay Scrollbar */
+/* Ultra-thin Overlay Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
