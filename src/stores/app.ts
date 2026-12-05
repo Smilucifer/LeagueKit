@@ -1,0 +1,152 @@
+import { defineStore } from "pinia";
+import { ref } from "vue";
+import { isTauriRuntime, safeInvoke, safeListen } from "@/lib/tauri";
+import type {
+  ConnectionSnapshot,
+  HotkeyProbeItem,
+  OverlayLayoutConfig,
+  OverlayStateEvent,
+  WindowModeCheck,
+} from "@/types/ipc";
+
+export type MainTab = "match-history" | "ongoing-game" | "settings";
+
+export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
+  opacity: 0.86,
+  ocrHotkey: "F8",
+  toggleSideHotkey: "F6",
+  augments: { x: 0.15, y: 0.18, w: 0.57, h: 0.115, enabled: true },
+  death: { x: 0.34, y: 0.035, w: 0.32, h: 0.055, enabled: true },
+  build: { x: 0.75, y: 0.18, w: 0.22, h: 0.44, enabled: true },
+  players: { x: 0.75, y: 0.65, w: 0.22, h: 0.28, enabled: true },
+  draft: { x: 0.04, y: 0.1, w: 0.92, h: 0.8, enabled: true },
+};
+
+export const useAppStore = defineStore("app", () => {
+  const inTauri = ref(isTauriRuntime());
+  const activeTab = ref<MainTab>("match-history");
+  const sidebarCollapsed = ref(false);
+
+  const connection = ref<ConnectionSnapshot>({
+    connected: false,
+    source: "none",
+    port: null,
+    phase: "Disconnected",
+    queueId: null,
+    sgpReady: false,
+    sgpRegion: null,
+    summoner: null,
+    lastError: null,
+    updatedAtMs: 0,
+  });
+
+  const hotkeys = ref<HotkeyProbeItem[]>([]);
+  const hotkeysLoading = ref(false);
+  const windowMode = ref<WindowModeCheck | null>(null);
+  const layout = ref<OverlayLayoutConfig>(structuredClone(DEFAULT_LAYOUT));
+  const overlayState = ref<OverlayStateEvent>({
+    previewActive: false,
+    previewRemainingSec: 0,
+    visibleSurfaces: [],
+    phase: "Disconnected",
+    gameWindowFound: false,
+  });
+  const saveNotice = ref<string | null>(null);
+
+  let initialized = false;
+
+  async function refreshConnection() {
+    const snap = await safeInvoke<ConnectionSnapshot>("get_connection_snapshot");
+    if (snap) connection.value = snap;
+  }
+
+  async function probeHotkeys() {
+    hotkeysLoading.value = true;
+    try {
+      const list = await safeInvoke<HotkeyProbeItem[]>("probe_hotkey_conflicts");
+      if (list) hotkeys.value = list;
+    } finally {
+      hotkeysLoading.value = false;
+    }
+  }
+
+  async function checkWindowMode() {
+    const res = await safeInvoke<WindowModeCheck>("check_game_window_mode");
+    if (res) windowMode.value = res;
+  }
+
+  async function loadLayout() {
+    const cfg = await safeInvoke<OverlayLayoutConfig>("get_overlay_layout");
+    if (cfg) layout.value = cfg;
+  }
+
+  async function saveLayout() {
+    const saved = await safeInvoke<OverlayLayoutConfig>("save_overlay_layout", {
+      config: layout.value,
+    });
+    if (saved) {
+      layout.value = saved;
+      saveNotice.value = "布局与热键配置已保存";
+      setTimeout(() => {
+        saveNotice.value = null;
+      }, 2600);
+    }
+  }
+
+  async function resetLayout() {
+    layout.value = structuredClone(DEFAULT_LAYOUT);
+    await saveLayout();
+  }
+
+  async function triggerOverlayPreview(seconds = 8) {
+    await safeInvoke("preview_overlays", { seconds });
+  }
+
+  async function hideOverlaysNow() {
+    await safeInvoke("hide_all_overlays");
+  }
+
+  async function bootstrap() {
+    if (initialized) return;
+    initialized = true;
+
+    await Promise.all([
+      safeListen<ConnectionSnapshot>("lcu:state", (payload) => {
+        connection.value = payload;
+      }),
+      safeListen<OverlayStateEvent>("overlay:state", (payload) => {
+        overlayState.value = payload;
+      }),
+    ]);
+
+    await Promise.all([
+      refreshConnection(),
+      loadLayout(),
+      probeHotkeys(),
+      checkWindowMode(),
+    ]);
+
+    await safeInvoke("frontend_ready");
+  }
+
+  return {
+    inTauri,
+    activeTab,
+    sidebarCollapsed,
+    connection,
+    hotkeys,
+    hotkeysLoading,
+    windowMode,
+    layout,
+    overlayState,
+    saveNotice,
+    bootstrap,
+    refreshConnection,
+    probeHotkeys,
+    checkWindowMode,
+    saveLayout,
+    resetLayout,
+    triggerOverlayPreview,
+    hideOverlaysNow,
+  };
+});
