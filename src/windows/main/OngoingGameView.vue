@@ -65,10 +65,8 @@ const slots = [0, 1, 2, 3, 4];
     </section>
 
     <div class="mac-well px-4 py-3 text-[11px] leading-relaxed text-[#9aa5b8]">
-      <b class="font-semibold text-[#5eead4]">评分引擎 v2 &amp; 标签口径：</b>
-      采用 5 定位软混合权重（输出 / 坦控 / 开团辅 / 软辅 / 战士，无 <code class="text-[#d5dce8]">max()</code> 膨胀）+ 全场截尾均值
-      <code class="text-[#d5dce8]">TrimMean_G</code> + 贝叶斯收缩；主梯队零死区（上等马 ≥79 / 中等马 64–79 / 下等马 &lt;64），叠加「👑 车队大哥」「🐟
-      隐身混子（n≥8）」「⚡ 闪现异位（少数位≥2次且≥15%）」。
+      <b class="font-semibold text-[#5eead4]">NGA Score &amp; 27 项玩家人设标签口径：</b>
+      海斗/大乱斗与峡谷排位评分解耦，基于近 20 场有效对局计算主梯队（上等马 ≥79 / 中等马 64–79 / 下等马 &lt;64），叠加最多 5 枚按色分级趣味标签（金色高光 / 青蓝风格 / 紫橙搞怪，基于真实 SGP/LCU 装备、技能与 101 五档强化统计，n≥8 防误判）。
     </div>
   </div>
 </template>

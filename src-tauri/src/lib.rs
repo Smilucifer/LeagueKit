@@ -192,11 +192,13 @@ async fn sync_player_matches(
             cur
         }
     };
+    let hex_data = state.0.hex_data.read().await.clone();
     lcu::matches::sync_and_score_player(
         &http,
         creds.as_ref(),
         &state.0.storage,
         &catalog,
+        &hex_data,
         &puuid,
         &queue_filter,
         force_refresh.unwrap_or(false),

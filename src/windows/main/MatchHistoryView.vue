@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
-import type { MainTier, QueueFilter, ScoredMatchItem, ScoredParticipant } from "@/types/ipc";
+import type { FunTagTone, MainTier, QueueFilter, ScoredMatchItem, ScoredParticipant } from "@/types/ipc";
 import {
   Sparkles,
   Database,
@@ -75,6 +75,23 @@ const sideSplit = computed(() => {
     redWr: redTotal > 0 ? Math.round((s.redWins / redTotal) * 100) : null,
   };
 });
+
+function funTagClass(tone: FunTagTone): string {
+  switch (tone) {
+    case "highlight":
+      return "border-[#f5c97a]/45 bg-[#f5c97a]/14 text-[#fcd34d]";
+    case "style":
+      return "border-[#38bdf8]/35 bg-[#38bdf8]/12 text-[#7dd3fc]";
+    case "meme":
+      return "border-[#c084fc]/45 bg-[#a855f7]/16 text-[#e9d5ff]";
+  }
+}
+
+function funTagDotClass(tone: FunTagTone): string {
+  if (tone === "highlight") return "bg-[#fcd34d]";
+  if (tone === "style") return "bg-[#38bdf8]";
+  return "bg-[#d8b4fe]";
+}
 
 function tierBadge(tier: MainTier): { label: string; cls: string } {
   switch (tier) {
@@ -324,6 +341,23 @@ async function commitNote() {
             title="LCU 降级通道不含队友治盾字段，软辅维度已按剩余权重重归一化"
           >
             LCU 降级 ×{{ overview.evaluation.lcuDegradedGames }}
+          </span>
+        </div>
+
+        <!-- Approved Fun / Personality Tags (Up to 5, Color-Coded by Tone) -->
+        <div
+          v-if="stats && stats.funTags && stats.funTags.length > 0"
+          class="mt-2 flex flex-wrap items-center gap-1.5"
+        >
+          <span
+            v-for="tag in stats.funTags.slice(0, 5)"
+            :key="tag.id"
+            class="inline-flex cursor-help items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-opacity hover:opacity-95"
+            :class="funTagClass(tag.tone)"
+            :title="tag.detail"
+          >
+            <span class="h-1.5 w-1.5 rounded-full" :class="funTagDotClass(tag.tone)" />
+            <span>{{ tag.label }}</span>
           </span>
         </div>
 

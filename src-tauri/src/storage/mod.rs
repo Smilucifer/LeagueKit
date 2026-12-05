@@ -42,6 +42,12 @@ pub struct NormalizedParticipant {
     pub damage_to_objectives: f64,
     #[serde(default)]
     pub team_position: String,
+    #[serde(default)]
+    pub penta_kills: u32,
+    #[serde(default)]
+    pub quadra_kills: u32,
+    #[serde(default)]
+    pub first_blood_kill: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,6 +491,9 @@ mod tests {
                 vision_score: 0.0,
                 damage_to_objectives: 1200.0,
                 team_position: String::new(),
+                penta_kills: 0,
+                quadra_kills: 0,
+                first_blood_kill: false,
             }],
         }
     }

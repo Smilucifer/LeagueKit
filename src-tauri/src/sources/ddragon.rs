@@ -36,6 +36,10 @@ pub struct ItemMeta {
     pub armor: f64,
     pub mr: f64,
     pub hp: f64,
+    #[serde(default)]
+    pub has_mana: bool,
+    #[serde(default)]
+    pub has_grievous_wounds: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +286,9 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
             } else {
                 0.0
             };
+            let has_mana = item.stats.get("FlatMPPoolMod").copied().unwrap_or(0.0) > 0.0;
+            let has_grievous_wounds = item.description.contains("重伤")
+                || item.description.contains("Grievous Wounds");
             items.insert(
                 id,
                 ItemMeta {
@@ -298,6 +305,8 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
                     armor: item.stats.get("FlatArmorMod").copied().unwrap_or(0.0),
                     mr: item.stats.get("FlatSpellBlockMod").copied().unwrap_or(0.0),
                     hp: item.stats.get("FlatHPPoolMod").copied().unwrap_or(0.0),
+                    has_mana,
+                    has_grievous_wounds,
                 },
             );
         }
@@ -430,6 +439,8 @@ mod tests {
                 armor: 0.0,
                 mr: 0.0,
                 hp: 0.0,
+                has_mana: false,
+                has_grievous_wounds: false,
             },
         );
         let blend = cat.infer_role_blend(25, &[3504]);

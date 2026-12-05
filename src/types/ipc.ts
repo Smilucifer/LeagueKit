@@ -261,6 +261,16 @@ export interface RecentProfileStats {
   redLosses: number;
   topChampions: ChampionUsageStat[];
   recentTeammates: RecentTeammateStat[];
+  funTags: PlayerFunTag[];
+}
+
+export type FunTagTone = "highlight" | "style" | "meme";
+
+export interface PlayerFunTag {
+  id: string;
+  label: string;
+  tone: FunTagTone;
+  detail: string;
 }
 
 export interface PlayerMatchOverview {

@@ -7,6 +7,9 @@
 //! 4. SGP/LCU fallback parity via masked renormalization when teammate heal/shield fields are absent in LCU.
 //! 5. Bayesian shrinkage + zero-deadzone 3-layer tier & badge classification.
 
+pub mod tags;
+pub use tags::{compute_player_fun_tags, FunTagTone, PlayerFunTag};
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

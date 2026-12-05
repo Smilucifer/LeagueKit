@@ -3,10 +3,11 @@
 
 use crate::lcu::{auth_header, now_ms, LcuCredentials, SummonerBrief};
 use crate::scoring::{
-    aggregate_player_score, score_match_for_queue, AggregatedPlayerEval, DataSourceKind,
-    ParticipantMatchStats, SingleMatchScore,
+    aggregate_player_score, compute_player_fun_tags, score_match_for_queue, AggregatedPlayerEval,
+    DataSourceKind, ParticipantMatchStats, PlayerFunTag, SingleMatchScore,
 };
 use crate::sources::ddragon::DDragonCatalog;
+use crate::sources::hex101::HexDataSnapshot;
 use crate::storage::{MatchStorage, NormalizedMatch, NormalizedParticipant, RankedCacheEntry};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,7 @@ pub struct RecentProfileStats {
     pub red_losses: usize,
     pub top_champions: Vec<ChampionUsageStat>,
     pub recent_teammates: Vec<RecentTeammateStat>,
+    pub fun_tags: Vec<PlayerFunTag>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +363,12 @@ pub fn parse_sgp_match_history(root: &Value) -> Vec<NormalizedMatch> {
                 vision_score: val_f64(p, "visionScore"),
                 damage_to_objectives: val_f64(p, "damageDealtToObjectives"),
                 team_position: val_str(p, "teamPosition"),
+                penta_kills: val_u32(p, "pentaKills"),
+                quadra_kills: val_u32(p, "quadraKills"),
+                first_blood_kill: p
+                    .get("firstBloodKill")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false),
             });
         }
 
@@ -480,6 +488,12 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
                 .and_then(|t| t.get("lane").and_then(|l| l.as_str()))
                 .unwrap_or("")
                 .to_string(),
+            penta_kills: val_u32(stats, "pentaKills"),
+            quadra_kills: val_u32(stats, "quadraKills"),
+            first_blood_kill: stats
+                .get("firstBloodKill")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
         });
     }
 
@@ -1006,8 +1020,11 @@ async fn estimate_haidou_mmr(
 }
 
 fn compute_recent_profile_stats(
+    queue_filter: &str,
     scored_matches: &[ScoredMatchItem],
     target_puuid: &str,
+    catalog: &DDragonCatalog,
+    hex_data: &HexDataSnapshot,
 ) -> RecentProfileStats {
     let valid: Vec<&ScoredMatchItem> = scored_matches
         .iter()
@@ -1194,6 +1211,13 @@ fn compute_recent_profile_stats(
         blue_losses,
         red_wins,
         red_losses,
+        fun_tags: compute_player_fun_tags(
+            queue_filter,
+            scored_matches,
+            &recent_teammates,
+            catalog,
+            hex_data,
+        ),
         top_champions,
         recent_teammates,
     }
@@ -1207,6 +1231,7 @@ pub async fn sync_and_score_player(
     creds: Option<&LcuCredentials>,
     storage: &MatchStorage,
     catalog: &DDragonCatalog,
+    hex_data: &HexDataSnapshot,
     puuid: &str,
     queue_filter: &str,
     force_refresh: bool,
@@ -1323,7 +1348,7 @@ pub async fn sync_and_score_player(
     }
 
     let evaluation = aggregate_player_score(&recent_scores, &flash_spells);
-    let profile_stats = compute_recent_profile_stats(&scored_matches, puuid);
+    let profile_stats = compute_recent_profile_stats(queue_filter, &scored_matches, puuid, catalog, hex_data);
 
     let haidou_mmr = if queue_filter == "kiwi" {
         Some(estimate_haidou_mmr(lcu_http, creds, storage, puuid, &raw_matches).await)
