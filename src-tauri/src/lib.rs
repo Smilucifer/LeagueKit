@@ -3,9 +3,13 @@ pub mod lcu;
 pub mod overlay;
 pub mod scoring;
 pub mod single_instance;
+pub mod sources;
+pub mod storage;
 
 use fsm::AppRuntimeState;
-use lcu::ConnectionSnapshot;
+use lcu::matches::PlayerMatchOverview;
+use lcu::{ConnectionSnapshot, SummonerBrief};
+use sources::ddragon::DDragonCatalog;
 use overlay::hotkeys::HotkeyBindStatus;
 use overlay::{HotkeyProbeItem, OverlayLayoutConfig, WindowModeCheck};
 use std::sync::atomic::Ordering;
@@ -127,6 +131,81 @@ async fn hide_all_overlays(app: AppHandle, state: State<'_, ManagedState>) -> Re
     Ok(())
 }
 
+#[tauri::command]
+async fn get_ddragon_meta(state: State<'_, ManagedState>) -> Result<DDragonCatalog, String> {
+    let current = state.0.ddragon.read().await.clone();
+    if !current.champions.is_empty() {
+        return Ok(current);
+    }
+    let loaded = sources::ddragon::load_or_fetch_catalog().await;
+    {
+        let mut guard = state.0.ddragon.write().await;
+        *guard = loaded.clone();
+    }
+    Ok(loaded)
+}
+
+#[tauri::command]
+async fn sync_player_matches(
+    state: State<'_, ManagedState>,
+    puuid: String,
+    queue_filter: String,
+    force_refresh: Option<bool>,
+) -> Result<PlayerMatchOverview, String> {
+    let http = lcu::build_lcu_http_client().map_err(|e| e.to_string())?;
+    let creds = {
+        let existing = state.0.lcu_creds.read().await.clone();
+        existing.or_else(lcu::discover_credentials)
+    };
+    let catalog = {
+        let cur = state.0.ddragon.read().await.clone();
+        if cur.champions.is_empty() {
+            let loaded = sources::ddragon::load_or_fetch_catalog().await;
+            let mut guard = state.0.ddragon.write().await;
+            *guard = loaded.clone();
+            loaded
+        } else {
+            cur
+        }
+    };
+    lcu::matches::sync_and_score_player(
+        &http,
+        creds.as_ref(),
+        &state.0.storage,
+        &catalog,
+        &puuid,
+        &queue_filter,
+        force_refresh.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn lookup_summoner(
+    state: State<'_, ManagedState>,
+    query: String,
+) -> Result<SummonerBrief, String> {
+    let http = lcu::build_lcu_http_client().map_err(|e| e.to_string())?;
+    let creds = {
+        let existing = state.0.lcu_creds.read().await.clone();
+        existing.or_else(lcu::discover_credentials)
+    }
+    .ok_or_else(|| "尚未连接到英雄联盟客户端，无法搜索召唤师".to_string())?;
+    lcu::matches::lookup_summoner_by_query(&http, &creds, &query).await
+}
+
+#[tauri::command]
+async fn save_player_note(
+    state: State<'_, ManagedState>,
+    puuid: String,
+    note: String,
+) -> Result<(), String> {
+    state
+        .0
+        .storage
+        .set_player_note(&puuid, &note, lcu::now_ms() as i64)
+}
+
 /// Hidden-until-ready reveal: main window starts invisible and only shows once Vue finishes mounting.
 #[tauri::command]
 fn frontend_ready(app: AppHandle) {
@@ -222,6 +301,18 @@ pub fn run() {
                 fsm::spawn_fsm_loop(app.handle().clone(), Arc::clone(&runtime_for_setup), rx);
             }
 
+            // Preload Data Dragon catalog asynchronously on startup
+            let dd_state = Arc::clone(&runtime_for_setup);
+            let dd_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let loaded = sources::ddragon::load_or_fetch_catalog().await;
+                {
+                    let mut guard = dd_state.ddragon.write().await;
+                    *guard = loaded.clone();
+                }
+                let _ = dd_app.emit("ddragon:ready", &loaded.version);
+            });
+
             // Fallback reveal in case frontend_ready IPC is delayed
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -256,6 +347,10 @@ pub fn run() {
             save_overlay_layout,
             preview_overlays,
             hide_all_overlays,
+            get_ddragon_meta,
+            sync_player_matches,
+            lookup_summoner,
+            save_player_note,
             frontend_ready,
         ])
         .run(tauri::generate_context!())

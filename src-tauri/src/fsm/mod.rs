@@ -2,6 +2,8 @@ use crate::lcu::ws::{self, LcuWsEvent};
 use crate::lcu::{self, ConnectionSnapshot, GameflowPhase, LcuCredentials};
 use crate::overlay::hotkeys::{HotkeyAction, HotkeyManager};
 use crate::overlay::{self, OverlayBox, OverlayLayoutConfig, ScreenRect};
+use crate::sources::ddragon::DDragonCatalog;
+use crate::storage::MatchStorage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,12 +35,15 @@ pub struct OcrTriggerEvent {
 
 pub struct AppRuntimeState {
     pub connection: RwLock<ConnectionSnapshot>,
+    pub lcu_creds: RwLock<Option<LcuCredentials>>,
     pub layout: RwLock<OverlayLayoutConfig>,
     pub preview_until: RwLock<Option<Instant>>,
     pub augments_until: RwLock<Option<Instant>>,
     pub side_overlays_visible: AtomicBool,
     pub layout_version: AtomicU64,
     pub hotkeys: Arc<HotkeyManager>,
+    pub storage: Arc<MatchStorage>,
+    pub ddragon: RwLock<DDragonCatalog>,
 }
 
 impl AppRuntimeState {
@@ -49,14 +54,21 @@ impl AppRuntimeState {
             layout.toggle_side_hotkey.clone(),
             hotkey_tx,
         ));
+        let storage = MatchStorage::open_default().unwrap_or_else(|e| {
+            tracing::warn!("Falling back to in-memory SQLite storage: {e}");
+            MatchStorage::open_in_memory().expect("in-memory sqlite")
+        });
         Self {
             connection: RwLock::new(ConnectionSnapshot::default()),
+            lcu_creds: RwLock::new(None),
             layout: RwLock::new(layout),
             preview_until: RwLock::new(None),
             augments_until: RwLock::new(None),
             side_overlays_visible: AtomicBool::new(true),
             layout_version: AtomicU64::new(1),
             hotkeys,
+            storage: Arc::new(storage),
+            ddragon: RwLock::new(DDragonCatalog::default()),
         }
     }
 
@@ -386,6 +398,10 @@ pub fn spawn_fsm_loop(
                                 snap.transport = "websocket".to_string();
                             }
                             disconnect_since = None;
+                            {
+                                let mut cguard = state.lcu_creds.write().await;
+                                *cguard = Some(creds.clone());
+                            }
                             let entered_match_stage = prev_phase.as_ref() != Some(&snap.phase)
                                 && matches!(
                                     snap.phase,
@@ -413,6 +429,10 @@ pub fn spawn_fsm_loop(
                         }
                         Err(_) => {
                             cached_creds = None;
+                            {
+                                let mut cguard = state.lcu_creds.write().await;
+                                *cguard = None;
+                            }
                             ws_connected = false;
                             ws_creds_key = None;
                             if let Some(handle) = ws_task.take() {

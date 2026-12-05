@@ -22,6 +22,7 @@ native-tls = "0.2"
 futures-util = "0.3"
 base64 = "0.22"
 dirs = "6"
+rusqlite = { version = "0.32", features = ["bundled"] }
 sysinfo = "0.33"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

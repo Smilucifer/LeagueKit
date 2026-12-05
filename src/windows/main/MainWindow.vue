@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import {
   Activity,
   Users,
@@ -7,6 +7,8 @@ import {
   PanelLeft,
   RefreshCw,
   ShieldAlert,
+  Search,
+  X,
 } from "lucide-vue-next";
 import {
   closeMainWindow,
@@ -14,11 +16,14 @@ import {
   toggleMaximizeMainWindow,
 } from "@/lib/tauri";
 import { useAppStore, type MainTab } from "@/stores/app";
+import { useMatchesStore } from "@/stores/matches";
 import MatchHistoryView from "./MatchHistoryView.vue";
 import OngoingGameView from "./OngoingGameView.vue";
 import SettingsView from "./SettingsView.vue";
 
 const store = useAppStore();
+const matchesStore = useMatchesStore();
+const searchInput = ref("");
 
 const navItems: { id: MainTab; label: string; badge?: string }[] = [
   { id: "match-history", label: "战绩查询" },
@@ -46,6 +51,16 @@ const phaseLabel = computed(() => {
   return map[store.connection.phase] ?? store.connection.phase;
 });
 
+watch(
+  () => store.connection.summoner,
+  (summoner) => {
+    if (summoner && summoner.puuid) {
+      matchesStore.ensureSelfTab(summoner);
+    }
+  },
+  { immediate: true }
+);
+
 function selectTab(tab: MainTab) {
   store.activeTab = tab;
 }
@@ -56,6 +71,14 @@ function onTitlebarDblClick(e: MouseEvent) {
     return;
   }
   void toggleMaximizeMainWindow();
+}
+
+async function onSearchSubmit() {
+  const ok = await matchesStore.searchAndOpen(searchInput.value);
+  if (ok) {
+    searchInput.value = "";
+    store.activeTab = "match-history";
+  }
 }
 </script>
 
@@ -68,26 +91,20 @@ function onTitlebarDblClick(e: MouseEvent) {
   >
     <!-- macOS Vibrancy Sidebar with Integrated Traffic Lights -->
     <aside class="mac-sidebar flex flex-col">
-      <!-- Unified Top Drag Strip inside Sidebar -->
       <div
         data-tauri-drag-region
         class="flex h-12 shrink-0 items-center px-3.5"
         :class="store.sidebarCollapsed ? 'justify-center px-2' : 'justify-between'"
         @dblclick="onTitlebarDblClick"
       >
-        <!-- macOS Traffic Light Window Controls -->
-        <div class="group flex items-center gap-2" @mousedown.stop>
+        <div data-no-drag class="group flex items-center gap-2" @mousedown.stop @dblclick.stop>
           <button
             type="button"
             title="隐藏到托盘"
             class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#e0443e]/60 bg-[#ff5f57] transition-transform active:scale-90"
             @click="closeMainWindow"
           >
-            <svg
-              class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100"
-              viewBox="0 0 8 8"
-              fill="none"
-            >
+            <svg class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100" viewBox="0 0 8 8" fill="none">
               <path d="M1.8 1.8L6.2 6.2M6.2 1.8L1.8 6.2" stroke="rgba(77,0,0,0.78)" stroke-width="1.25" stroke-linecap="round" />
             </svg>
           </button>
@@ -97,11 +114,7 @@ function onTitlebarDblClick(e: MouseEvent) {
             class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#dea123]/60 bg-[#febc2e] transition-transform active:scale-90"
             @click="minimizeMainWindow"
           >
-            <svg
-              class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100"
-              viewBox="0 0 8 8"
-              fill="none"
-            >
+            <svg class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100" viewBox="0 0 8 8" fill="none">
               <path d="M1.6 4H6.4" stroke="rgba(110,66,0,0.82)" stroke-width="1.25" stroke-linecap="round" />
             </svg>
           </button>
@@ -111,11 +124,7 @@ function onTitlebarDblClick(e: MouseEvent) {
             class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#1aab29]/60 bg-[#28c840] transition-transform active:scale-90"
             @click="toggleMaximizeMainWindow"
           >
-            <svg
-              class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100"
-              viewBox="0 0 8 8"
-              fill="none"
-            >
+            <svg class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100" viewBox="0 0 8 8" fill="none">
               <path d="M2 5.8V2.6H5.2M6 2.2V5.4H2.8" stroke="rgba(0,75,14,0.8)" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
@@ -127,6 +136,7 @@ function onTitlebarDblClick(e: MouseEvent) {
           title="收起侧栏"
           class="grid h-7 w-7 cursor-pointer place-items-center rounded-lg text-[#8c96a8] transition-colors hover:bg-white/[0.07] hover:text-white"
           @mousedown.stop
+          @dblclick.stop
           @click="store.sidebarCollapsed = true"
         >
           <PanelLeft class="h-4 w-4" />
@@ -166,7 +176,6 @@ function onTitlebarDblClick(e: MouseEvent) {
         </div>
       </div>
 
-      <!-- Sidebar Section Label -->
       <div
         v-if="!store.sidebarCollapsed"
         class="px-4 pb-1.5 pt-1 text-[10.5px] font-semibold tracking-[0.04em] text-[#6b7689]"
@@ -174,7 +183,6 @@ function onTitlebarDblClick(e: MouseEvent) {
         工作台
       </div>
 
-      <!-- macOS Finder / Settings Style Navigation -->
       <nav class="flex flex-col gap-0.5 px-2.5">
         <button
           v-for="item in navItems"
@@ -253,35 +261,93 @@ function onTitlebarDblClick(e: MouseEvent) {
       </div>
     </aside>
 
-    <!-- Main Right Canvas with Unified Seamless Titlebar -->
+    <!-- Main Right Canvas with Unified Context-Aware macOS Titlebar -->
     <div class="flex min-w-0 flex-col overflow-hidden">
       <header
         data-tauri-drag-region
-        class="mac-titlebar flex h-12 shrink-0 items-center justify-between gap-3 px-5"
+        class="mac-titlebar flex h-12 shrink-0 items-center justify-between gap-3 px-4"
         @dblclick="onTitlebarDblClick"
       >
-        <!-- Left: View Title & Unified Status Pills -->
-        <div data-tauri-drag-region class="flex min-w-0 items-center gap-2.5">
-          <h1 data-tauri-drag-region class="text-[13.5px] font-semibold tracking-tight text-white">
-            {{ activeTitle }}
-          </h1>
-          <span class="h-3.5 w-px bg-white/10" />
+        <!-- Left: Multi-Player Tab Strip (on Match History) or View Title -->
+        <div data-tauri-drag-region class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+          <template v-if="store.activeTab === 'match-history' && matchesStore.tabs.length > 0">
+            <div data-no-drag class="flex max-w-[540px] items-center gap-1 overflow-x-auto py-1" @mousedown.stop @dblclick.stop>
+              <button
+                v-for="tab in matchesStore.tabs"
+                :key="tab.puuid"
+                type="button"
+                class="group inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium transition-all"
+                :class="
+                  matchesStore.activePuuid === tab.puuid
+                    ? 'border-white/14 bg-white/[0.11] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]'
+                    : 'border-transparent bg-white/[0.03] text-[#9aa5b8] hover:bg-white/[0.07] hover:text-white'
+                "
+                @click="matchesStore.selectPlayerTab(tab.puuid)"
+              >
+                <span
+                  v-if="tab.isSelf"
+                  class="h-1.5 w-1.5 rounded-full bg-[#5eead4]"
+                  title="当前登录账号"
+                />
+                <span class="max-w-[110px] truncate">{{ tab.gameName }}</span>
+                <span v-if="tab.tagLine" class="text-[10px] text-[#707b8f]">#{{ tab.tagLine }}</span>
+                <span
+                  v-if="!tab.isSelf"
+                  class="ml-0.5 rounded p-0.5 text-[#7c879b] hover:bg-white/10 hover:text-white"
+                  title="关闭标签"
+                  @click.stop="matchesStore.closePlayerTab(tab.puuid)"
+                >
+                  <X class="h-2.5 w-2.5" />
+                </span>
+              </button>
+            </div>
 
-          <span
-            class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
-            :class="
-              store.connection.connected
-                ? 'border-[#30d158]/30 bg-[#30d158]/10 text-[#6ee7b7]'
-                : 'border-white/[0.08] bg-white/[0.04] text-[#9aa5b8]'
-            "
-          >
+            <!-- Compact macOS Summoner Search Box -->
+            <form
+              data-no-drag
+              class="relative flex items-center"
+              @mousedown.stop
+              @dblclick.stop
+              @submit.prevent="onSearchSubmit"
+            >
+              <Search class="pointer-events-none absolute left-2.5 h-3 w-3 text-[#707b8f]" />
+              <input
+                v-model="searchInput"
+                type="text"
+                placeholder="搜索 昵称#编号..."
+                :disabled="!store.connection.connected || matchesStore.searchLoading"
+                class="h-7 w-40 rounded-lg border border-white/[0.08] bg-black/30 pl-7 pr-2.5 text-[11.5px] text-white placeholder-[#6b7689] outline-none transition-all focus:w-48 focus:border-[#38bdf8]/50 focus:bg-black/45 disabled:opacity-45"
+              />
+            </form>
+            <span v-if="matchesStore.searchError" class="truncate text-[10.5px] text-[#ff6961]">
+              {{ matchesStore.searchError }}
+            </span>
+          </template>
+
+          <template v-else>
+            <h1 data-tauri-drag-region class="text-[13.5px] font-semibold tracking-tight text-white">
+              {{ activeTitle }}
+            </h1>
+            <span class="h-3.5 w-px bg-white/10" />
             <span
-              class="h-1.5 w-1.5 rounded-full"
-              :class="store.connection.connected ? 'bg-[#30d158]' : 'bg-[#707b8f]'"
-            />
-            {{ phaseLabel }}
-          </span>
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+              :class="
+                store.connection.connected
+                  ? 'border-[#30d158]/30 bg-[#30d158]/10 text-[#6ee7b7]'
+                  : 'border-white/[0.08] bg-white/[0.04] text-[#9aa5b8]'
+              "
+            >
+              <span
+                class="h-1.5 w-1.5 rounded-full"
+                :class="store.connection.connected ? 'bg-[#30d158]' : 'bg-[#707b8f]'"
+              />
+              {{ phaseLabel }}
+            </span>
+          </template>
+        </div>
 
+        <!-- Right: Status Pills & Refresh -->
+        <div data-no-drag class="flex shrink-0 items-center gap-1.5" @mousedown.stop @dblclick.stop>
           <span
             v-if="store.connection.connected"
             class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
@@ -291,7 +357,7 @@ function onTitlebarDblClick(e: MouseEvent) {
                 : 'border-[#ffd60a]/25 bg-[#ffd60a]/10 text-[#ffd60a]'
             "
           >
-            {{ store.connection.transport === "websocket" ? "LCU WS" : "HTTP 降级" }}
+            {{ store.connection.transport === "websocket" ? "WS" : "HTTP" }}
           </span>
 
           <span
@@ -303,35 +369,35 @@ function onTitlebarDblClick(e: MouseEvent) {
                 : 'border-[#ffd60a]/25 bg-[#ffd60a]/10 text-[#ffd60a]'
             "
           >
-            {{ store.connection.sgpReady ? "SGP 就绪" : "LCU 口径" }}
+            {{ store.connection.sgpReady ? "SGP" : "LCU" }}
           </span>
 
           <span
             v-if="store.windowMode && store.windowMode.found && !store.windowMode.overlayCompatible"
-            class="inline-flex items-center gap-1 rounded-full border border-[#ff453a]/35 bg-[#ff453a]/12 px-2.5 py-0.5 text-[10.5px] font-medium text-[#ff6961]"
+            class="inline-flex items-center gap-1 rounded-full border border-[#ff453a]/35 bg-[#ff453a]/12 px-2 py-0.5 text-[10.5px] font-medium text-[#ff6961]"
+            title="游戏当前处于全屏独占模式，悬浮窗将不可见"
           >
             <ShieldAlert class="h-3 w-3" />
-            全屏独占 · 悬浮窗不可见
+            全屏独占
           </span>
-        </div>
 
-        <!-- Right: Subtle macOS Toolbar Actions -->
-        <div data-no-drag class="flex items-center gap-2" @mousedown.stop @dblclick.stop>
           <span
             v-if="!store.inTauri"
-            class="rounded-full border border-[#ffd60a]/25 bg-[#ffd60a]/10 px-2.5 py-0.5 text-[10.5px] text-[#ffd60a]"
+            class="rounded-full border border-[#ffd60a]/25 bg-[#ffd60a]/10 px-2 py-0.5 text-[10.5px] text-[#ffd60a]"
           >
             浏览器预览
           </span>
+
           <span
-            class="num rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] text-[#a8b2c3]"
+            class="num rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[10.5px] text-[#a8b2c3]"
           >
             OCR <b class="ml-0.5 text-[#7dd3fc]">{{ store.layout.ocrHotkey }}</b>
           </span>
+
           <button
             type="button"
             title="刷新客户端状态"
-            class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 text-[11px] font-medium text-[#d5dce8] transition-colors hover:bg-white/[0.1] hover:text-white active:scale-[0.98]"
+            class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 text-[11px] font-medium text-[#d5dce8] transition-colors hover:bg-white/[0.1] hover:text-white active:scale-[0.98]"
             @click="store.refreshConnection"
           >
             <RefreshCw class="h-3 w-3" />
