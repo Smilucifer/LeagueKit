@@ -1,3 +1,5 @@
+pub mod ws;
+
 use base64::Engine;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,7 @@ pub struct SummonerBrief {
 pub struct ConnectionSnapshot {
     pub connected: bool,
     pub source: String,
+    pub transport: String,
     pub port: Option<u16>,
     pub phase: GameflowPhase,
     pub queue_id: Option<i64>,
@@ -65,6 +68,7 @@ impl Default for ConnectionSnapshot {
         Self {
             connected: false,
             source: "none".to_string(),
+            transport: "none".to_string(),
             port: None,
             phase: GameflowPhase::Disconnected,
             queue_id: None,
@@ -82,6 +86,7 @@ impl ConnectionSnapshot {
     pub fn semantically_eq(&self, other: &Self) -> bool {
         self.connected == other.connected
             && self.source == other.source
+            && self.transport == other.transport
             && self.port == other.port
             && self.phase == other.phase
             && self.queue_id == other.queue_id
@@ -109,12 +114,16 @@ pub fn now_ms() -> u64 {
 
 /// Discover LCU credentials:
 /// 1. Inspect running LeagueClientUx.exe command line (works reliably under WeGame where lockfile is often empty).
-/// 2. Fall back to common lockfile paths.
+/// 2. Fall back to valid lockfile paths.
+/// 3. Fall back to the newest LeagueClientUx.log when LeagueClientUx is confirmed running.
 pub fn discover_credentials() -> Option<LcuCredentials> {
     if let Some(creds) = discover_from_process() {
         return Some(creds);
     }
-    discover_from_lockfile()
+    if let Some(creds) = discover_from_lockfile() {
+        return Some(creds);
+    }
+    discover_from_ux_log()
 }
 
 /// Best-effort discovery of LeagueClient installation directory from a running LeagueClientUx process.
@@ -214,13 +223,13 @@ pub fn parse_lockfile_content(content: &str) -> Option<(u16, String)> {
 
 pub fn default_lockfile_candidates() -> Vec<PathBuf> {
     vec![
-        PathBuf::from(r"C:Riot GamesLeague of Legendslockfile"),
-        PathBuf::from(r"D:Riot GamesLeague of Legendslockfile"),
-        PathBuf::from(r"E:Riot GamesLeague of Legendslockfile"),
-        PathBuf::from(r"C:WeGameApps英雄联盟LeagueClientlockfile"),
-        PathBuf::from(r"D:WeGameApps英雄联盟LeagueClientlockfile"),
-        PathBuf::from(r"E:WeGameApps英雄联盟LeagueClientlockfile"),
-        PathBuf::from(r"F:WeGameApps英雄联盟LeagueClientlockfile"),
+        PathBuf::from(r"C:\Riot Games\League of Legends\lockfile"),
+        PathBuf::from(r"D:\Riot Games\League of Legends\lockfile"),
+        PathBuf::from(r"E:\Riot Games\League of Legends\lockfile"),
+        PathBuf::from(r"C:\WeGameApps\英雄联盟\LeagueClient\lockfile"),
+        PathBuf::from(r"D:\WeGameApps\英雄联盟\LeagueClient\lockfile"),
+        PathBuf::from(r"E:\WeGameApps\英雄联盟\LeagueClient\lockfile"),
+        PathBuf::from(r"F:\WeGameApps\英雄联盟\LeagueClient\lockfile"),
     ]
 }
 
@@ -245,6 +254,130 @@ fn discover_from_lockfile() -> Option<LcuCredentials> {
     None
 }
 
+fn is_league_client_running() -> bool {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.processes().values().any(|p| {
+        let name = p.name().to_string_lossy().to_ascii_lowercase();
+        name == "leagueclientux.exe" || name == "leagueclientux" || name == "leagueclient.exe"
+    })
+}
+
+/// Extract the latest (port, token) pair from a LeagueClientUx log file.
+/// Supports both CLI flags (--app-port= / --remoting-auth-token=) and embedded LCU URLs (https://riot:<token>@127.0.0.1:<port>).
+pub fn parse_ux_log_credentials(content: &str) -> Option<(u16, String)> {
+    let mut last_port: Option<u16> = None;
+    let mut last_token: Option<String> = None;
+
+    for line in content.lines() {
+        if let Some(idx) = line.find("https://riot:") {
+            let rest = &line[idx + "https://riot:".len()..];
+            if let Some(at) = rest.find("@127.0.0.1:") {
+                let token = rest[..at].trim();
+                let after_host = &rest[at + "@127.0.0.1:".len()..];
+                let port_digits: String = after_host
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(port) = port_digits.parse::<u16>() {
+                    if port > 0 && !token.is_empty() {
+                        last_port = Some(port);
+                        last_token = Some(token.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(idx) = line.find("--app-port=") {
+            let rest = &line[idx + "--app-port=".len()..];
+            let raw = rest.trim_start_matches('"');
+            let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(port) = digits.parse::<u16>() {
+                if port > 0 {
+                    last_port = Some(port);
+                }
+            }
+        }
+        if let Some(idx) = line.find("--remoting-auth-token=") {
+            let rest = &line[idx + "--remoting-auth-token=".len()..];
+            let raw = rest.trim_start_matches('"');
+            let token: String = raw
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'' && *c != ',')
+                .collect();
+            if !token.is_empty() {
+                last_token = Some(token);
+            }
+        }
+    }
+
+    match (last_port, last_token) {
+        (Some(p), Some(t)) => Some((p, t)),
+        _ => None,
+    }
+}
+
+fn default_ux_log_dirs() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(r"C:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
+        PathBuf::from(r"D:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
+        PathBuf::from(r"E:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
+        PathBuf::from(r"F:\WeGameApps\英雄联盟\LeagueClient\Logs\LeagueClient Logs"),
+        PathBuf::from(r"C:\Riot Games\League of Legends\Logs\LeagueClient Logs"),
+        PathBuf::from(r"D:\Riot Games\League of Legends\Logs\LeagueClient Logs"),
+    ]
+}
+
+fn discover_from_ux_log() -> Option<LcuCredentials> {
+    if !is_league_client_running() {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    let detected_dir = detect_install_dir_from_process();
+    if let Some(ref dir) = detected_dir {
+        dirs.push(dir.join("Logs").join("LeagueClient Logs"));
+    }
+    dirs.extend(default_ux_log_dirs());
+
+    let mut newest: Option<(std::time::SystemTime, PathBuf, Option<PathBuf>)> = None;
+    for log_dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&log_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !fname.ends_with("_leagueclientux.log") && !fname.contains("leagueclientux") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if newest.as_ref().map(|(t, _, _)| modified > *t).unwrap_or(true) {
+                        let install = log_dir
+                            .parent()
+                            .and_then(|p| p.parent())
+                            .map(PathBuf::from);
+                        newest = Some((modified, path, install));
+                    }
+                }
+            }
+        }
+    }
+
+    let (_, log_path, install_dir) = newest?;
+    let content = std::fs::read_to_string(&log_path).ok()?;
+    let (port, token) = parse_ux_log_credentials(&content)?;
+    Some(LcuCredentials {
+        port,
+        token,
+        source: "ux-log",
+        install_dir: install_dir.or(detected_dir),
+    })
+}
+
 pub fn build_lcu_http_client() -> Result<Client, reqwest::Error> {
     Client::builder()
         .danger_accept_invalid_certs(true)
@@ -253,7 +386,7 @@ pub fn build_lcu_http_client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
-fn auth_header(token: &str) -> String {
+pub(crate) fn auth_header(token: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("riot:{token}"));
     format!("Basic {encoded}")
 }
@@ -386,6 +519,7 @@ pub async fn poll_snapshot(client: &Client, creds: &LcuCredentials) -> Result<Co
     Ok(ConnectionSnapshot {
         connected: true,
         source: creds.source.to_string(),
+        transport: "http-poll".to_string(),
         port: Some(creds.port),
         phase,
         queue_id,
@@ -395,4 +529,43 @@ pub async fn poll_snapshot(client: &Client, creds: &LcuCredentials) -> Result<Co
         last_error: None,
         updated_at_ms: now_ms(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_lockfile_paths_contain_windows_separators() {
+        for p in default_lockfile_candidates() {
+            let s = p.to_string_lossy();
+            assert!(s.contains('\\'), "missing backslash in lockfile path: {s}");
+            assert!(s.ends_with("\\lockfile"), "unexpected lockfile path: {s}");
+        }
+    }
+
+    #[test]
+    fn parses_valid_and_invalid_lockfile_contents() {
+        assert_eq!(
+            parse_lockfile_content("LeagueClient:12345:54321:secret-token-123:https"),
+            Some((54321, "secret-token-123".to_string()))
+        );
+        assert_eq!(parse_lockfile_content(""), None);
+        assert_eq!(parse_lockfile_content("LeagueClient:1:0:tok:https"), None);
+    }
+
+    #[test]
+    fn parses_ux_log_credentials_from_url_and_flags() {
+        let log_url = "000001.234| OKAY| Listening on https://riot:AbC_123-xyz@127.0.0.1:61234/index.html";
+        assert_eq!(
+            parse_ux_log_credentials(log_url),
+            Some((61234, "AbC_123-xyz".to_string()))
+        );
+
+        let log_flags = r#"args: "--app-port=55123" "--remoting-auth-token=Tok_999" "--locale=zh_CN""#;
+        assert_eq!(
+            parse_ux_log_credentials(log_flags),
+            Some((55123, "Tok_999".to_string()))
+        );
+    }
 }

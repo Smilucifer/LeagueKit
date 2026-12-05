@@ -29,7 +29,11 @@ const store = useAppStore();
             <p class="mt-0.5 text-xs text-[#a9b5c6]">
               <template v-if="store.connection.summoner">
                 Lv.{{ store.connection.summoner.summonerLevel }} · 数据源：{{
-                  store.connection.source === "wegame-process" ? "WeGame 进程发现" : "Lockfile"
+                  store.connection.source === "wegame-process"
+                    ? "WeGame 进程发现"
+                    : store.connection.source === "ux-log"
+                      ? "LeagueClientUx 日志回退"
+                      : "Lockfile"
                 }}
               </template>
               <template v-else>

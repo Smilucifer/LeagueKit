@@ -1,0 +1,175 @@
+//! LCU WAMP WebSocket client for millisecond-latency Gameflow & ChampSelect event delivery.
+
+use crate::lcu::{auth_header, GameflowPhase, LcuCredentials};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{HeaderValue, AUTHORIZATION};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async_tls_with_config, Connector};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LcuWsEvent {
+    Connected,
+    GameflowPhaseChanged(GameflowPhase),
+    GameflowSessionChanged { queue_id: Option<i64> },
+    ChampSelectUpdated,
+    Disconnected(String),
+}
+
+const SUBSCRIBE_FRAMES: [&str; 3] = [
+    r#"[5,"OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"]"#,
+    r#"[5,"OnJsonApiEvent_lol-gameflow_v1_session"]"#,
+    r#"[5,"OnJsonApiEvent_lol-champ-select_v1_session"]"#,
+];
+
+/// Parse an LCU WAMP event frame: `[8, "<topic>", {"uri": "...", "eventType": "...", "data": ...}]`.
+pub fn parse_wamp_frame(raw: &str) -> Option<LcuWsEvent> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let arr = parsed.as_array()?;
+    if arr.len() < 3 || arr[0].as_i64()? != 8 {
+        return None;
+    }
+    let topic = arr[1].as_str()?;
+    let payload = &arr[2];
+
+    if topic == "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase" {
+        let phase_str = payload.get("data")?.as_str()?;
+        return Some(LcuWsEvent::GameflowPhaseChanged(
+            GameflowPhase::from_lcu_str(phase_str),
+        ));
+    }
+
+    if topic == "OnJsonApiEvent_lol-gameflow_v1_session" {
+        let queue_id = payload
+            .get("data")
+            .and_then(|d| d.get("gameData"))
+            .and_then(|g| g.get("queue"))
+            .and_then(|q| q.get("id"))
+            .and_then(|id| id.as_i64());
+        return Some(LcuWsEvent::GameflowSessionChanged { queue_id });
+    }
+
+    if topic == "OnJsonApiEvent_lol-champ-select_v1_session" {
+        return Some(LcuWsEvent::ChampSelectUpdated);
+    }
+
+    None
+}
+
+/// Spawn a background task holding one LCU WAMP WebSocket session.
+/// Aborting the returned JoinHandle cleanly terminates the connection.
+pub fn spawn_lcu_ws(
+    creds: LcuCredentials,
+    tx: mpsc::UnboundedSender<LcuWsEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let url = format!("wss://127.0.0.1:{}/", creds.port);
+        let mut req = match url.into_client_request() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(LcuWsEvent::Disconnected(format!("ws request error: {e}")));
+                return;
+            }
+        };
+
+        let auth_val = match HeaderValue::from_str(&auth_header(&creds.token)) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.send(LcuWsEvent::Disconnected(format!("ws auth header error: {e}")));
+                return;
+            }
+        };
+        req.headers_mut().insert(AUTHORIZATION, auth_val);
+
+        let tls = match native_tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_hostnames(true)
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(LcuWsEvent::Disconnected(format!("tls builder error: {e}")));
+                return;
+            }
+        };
+
+        let connector = Connector::NativeTls(tls);
+        let (ws_stream, _) =
+            match connect_async_tls_with_config(req, None, false, Some(connector)).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx.send(LcuWsEvent::Disconnected(format!("ws connect failed: {e}")));
+                    return;
+                }
+            };
+
+        let (mut write, mut read) = ws_stream.split();
+        for frame in SUBSCRIBE_FRAMES {
+            if let Err(e) = write.send(Message::Text(frame.to_string())).await {
+                let _ = tx.send(LcuWsEvent::Disconnected(format!("ws subscribe failed: {e}")));
+                return;
+            }
+        }
+
+        let _ = tx.send(LcuWsEvent::Connected);
+
+        while let Some(msg) = read.next().await {
+            match msg {
+                Ok(Message::Text(txt)) => {
+                    if let Some(ev) = parse_wamp_frame(&txt) {
+                        if tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = write.send(Message::Pong(payload)).await;
+                }
+                Ok(Message::Close(_)) => {
+                    let _ = tx.send(LcuWsEvent::Disconnected("ws closed by LCU".to_string()));
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(LcuWsEvent::Disconnected(format!("ws read error: {e}")));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gameflow_phase_wamp_event() {
+        let raw = r#"[8,"OnJsonApiEvent_lol-gameflow_v1_gameflow-phase",{"data":"InProgress","eventType":"Update","uri":"/lol-gameflow/v1/gameflow-phase"}]"#;
+        assert_eq!(
+            parse_wamp_frame(raw),
+            Some(LcuWsEvent::GameflowPhaseChanged(GameflowPhase::InProgress))
+        );
+    }
+
+    #[test]
+    fn parses_gameflow_session_queue_id() {
+        let raw = r#"[8,"OnJsonApiEvent_lol-gameflow_v1_session",{"data":{"gameData":{"queue":{"id":2400}}},"eventType":"Update","uri":"/lol-gameflow/v1/session"}]"#;
+        assert_eq!(
+            parse_wamp_frame(raw),
+            Some(LcuWsEvent::GameflowSessionChanged { queue_id: Some(2400) })
+        );
+    }
+
+    #[test]
+    fn parses_champ_select_update_and_ignores_unrelated() {
+        let cs = r#"[8,"OnJsonApiEvent_lol-champ-select_v1_session",{"data":{},"eventType":"Update","uri":"/lol-champ-select/v1/session"}]"#;
+        assert_eq!(parse_wamp_frame(cs), Some(LcuWsEvent::ChampSelectUpdated));
+
+        let other = r#"[8,"OnJsonApiEvent_lol-chat_v1_me",{"data":{}}]"#;
+        assert_eq!(parse_wamp_frame(other), None);
+    }
+}

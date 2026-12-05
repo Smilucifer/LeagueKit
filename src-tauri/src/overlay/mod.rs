@@ -1,3 +1,5 @@
+pub mod hotkeys;
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize};
@@ -87,6 +89,7 @@ pub struct HotkeyProbeItem {
     pub label: String,
     pub key_combo: String,
     pub free: bool,
+    pub owned_by_self: bool,
     pub win32_error: u32,
     pub recommended_role: Option<String>,
     pub conflict_hint: Option<String>,
@@ -371,6 +374,7 @@ pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
                 label: s.label.to_string(),
                 key_combo: s.combo.to_string(),
                 free: ok != 0,
+                owned_by_self: false,
                 win32_error: err,
                 recommended_role: s.role.map(|r| r.to_string()),
                 conflict_hint: s.hint.map(|h| h.to_string()),
@@ -399,14 +403,14 @@ pub fn parse_window_mode_from_cfg(content: &str) -> Option<i32> {
 
 pub fn default_game_cfg_candidates() -> Vec<PathBuf> {
     vec![
-        PathBuf::from(r"C:WeGameApps英雄联盟GameConfiggame.cfg"),
-        PathBuf::from(r"D:WeGameApps英雄联盟GameConfiggame.cfg"),
-        PathBuf::from(r"E:WeGameApps英雄联盟GameConfiggame.cfg"),
-        PathBuf::from(r"F:WeGameApps英雄联盟GameConfiggame.cfg"),
-        PathBuf::from(r"C:Program FilesWeGameApps英雄联盟GameConfiggame.cfg"),
-        PathBuf::from(r"C:Riot GamesLeague of LegendsConfiggame.cfg"),
-        PathBuf::from(r"D:Riot GamesLeague of LegendsConfiggame.cfg"),
-        PathBuf::from(r"E:Riot GamesLeague of LegendsConfiggame.cfg"),
+        PathBuf::from(r"C:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
+        PathBuf::from(r"D:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
+        PathBuf::from(r"E:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
+        PathBuf::from(r"F:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
+        PathBuf::from(r"C:\Program Files\WeGameApps\英雄联盟\Game\Config\game.cfg"),
+        PathBuf::from(r"C:\Riot Games\League of Legends\Config\game.cfg"),
+        PathBuf::from(r"D:\Riot Games\League of Legends\Config\game.cfg"),
+        PathBuf::from(r"E:\Riot Games\League of Legends\Config\game.cfg"),
     ]
 }
 
@@ -472,4 +476,44 @@ pub fn check_game_window_mode_with_install_dir(install_dir: Option<&PathBuf>) ->
 pub fn check_game_window_mode() -> WindowModeCheck {
     let dir = crate::lcu::detect_install_dir_from_process();
     check_game_window_mode_with_install_dir(dir.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_game_cfg_paths_contain_windows_separators() {
+        for p in default_game_cfg_candidates() {
+            let s = p.to_string_lossy();
+            assert!(s.contains('\\'), "missing backslash in game.cfg path: {s}");
+            assert!(s.ends_with("\\game.cfg"), "unexpected game.cfg path: {s}");
+        }
+    }
+
+    #[test]
+    fn parses_game_cfg_window_mode() {
+        let cfg = "[General]
+Width=2560
+Height=1440
+WindowMode=2
+";
+        assert_eq!(parse_window_mode_from_cfg(cfg), Some(2));
+        assert_eq!(parse_window_mode_from_cfg("WindowMode=0"), Some(0));
+        assert_eq!(parse_window_mode_from_cfg("[General]
+Width=1920"), None);
+    }
+
+    #[test]
+    fn safe_16_9_box_centers_ultrawide_and_preserves_16_9() {
+        let hd = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
+        assert_eq!(hd.centered_16_9_safe_box(), hd);
+
+        let ultrawide = ScreenRect { x: 0, y: 0, width: 3440, height: 1440 };
+        let safe = ultrawide.centered_16_9_safe_box();
+        assert_eq!(safe.width, 2560);
+        assert_eq!(safe.height, 1440);
+        assert_eq!(safe.x, 440);
+        assert_eq!(safe.y, 0);
+    }
 }

@@ -1,7 +1,29 @@
 <script setup lang="ts">
+import { onMounted, onUnmounted, ref } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
+import { safeListen } from "@/lib/tauri";
+import type { OcrTriggerEvent } from "@/types/ipc";
 
 const { layout } = useOverlayLayout();
+const lastTriggerText = ref<string | null>(null);
+let unlistenTrigger: (() => void) | null = null;
+
+onMounted(async () => {
+  unlistenTrigger = await safeListen<OcrTriggerEvent>("hotkey:ocr-trigger", (ev) => {
+    const dt = new Date(ev.timestampMs);
+    const hh = String(dt.getHours()).padStart(2, "0");
+    const mm = String(dt.getMinutes()).padStart(2, "0");
+    const ss = String(dt.getSeconds()).padStart(2, "0");
+    lastTriggerText.value = `已响应 ${layout.value.ocrHotkey} (${hh}:${mm}:${ss}) · M2 接入 WinRT OCR`;
+  });
+});
+
+onUnmounted(() => {
+  if (unlistenTrigger) {
+    unlistenTrigger();
+    unlistenTrigger = null;
+  }
+});
 </script>
 
 <template>
@@ -14,7 +36,10 @@ const { layout } = useOverlayLayout();
         <span class="rounded border border-[#38d9e8]/40 bg-[#38d9e8]/15 px-1.5 py-0.5 font-bold text-[#38d9e8]">
           强化推荐 · 紧凑贴顶
         </span>
-        <span>等待对局内按 <b class="text-[#f2f5f9]">{{ layout.ocrHotkey }}</b> 触发 WinRT OCR</span>
+        <span v-if="lastTriggerText" class="text-[#63e2b7]">{{ lastTriggerText }}</span>
+        <span v-else>
+          等待对局内按 <b class="text-[#f2f5f9]">{{ layout.ocrHotkey }}</b> 触发 WinRT OCR
+        </span>
       </div>
       <span class="num text-[#6c788b]">101 全局胜率 + 本命 irank · Esc/15s 收起</span>
     </div>

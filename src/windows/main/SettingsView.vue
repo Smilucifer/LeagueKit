@@ -14,6 +14,17 @@ import {
 
 const store = useAppStore();
 const ocrHotkeyOptions = ["F8", "Alt+`", "F7"];
+const sideHotkeyOptions = ["F6", "F9", "Alt+S"];
+const surfaceToggles: {
+  key: "augments" | "death" | "build" | "players" | "draft";
+  label: string;
+}[] = [
+  { key: "augments", label: "强化三选一" },
+  { key: "death", label: "阵亡提示" },
+  { key: "build", label: "实时流派" },
+  { key: "players", label: "本局十人" },
+  { key: "draft", label: "选人覆盖层" },
+];
 </script>
 
 <template>
@@ -63,15 +74,48 @@ const ocrHotkeyOptions = ["F8", "Alt+`", "F7"];
           </div>
         </div>
 
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#090d14]/70 px-3 py-2">
+          <div>
+            <div class="text-xs font-semibold text-[#f2f5f9]">局内侧栏（十人 / 流派）显隐热键</div>
+            <div class="text-[10.5px] text-[#6c788b]">
+              一键切换右侧流派与十人浮层，不销毁窗口；当前：{{
+                store.hotkeyStatus
+                  ? store.hotkeyStatus.sideBound
+                    ? "已绑定 " + store.hotkeyStatus.sideCombo
+                    : "绑定失败(" + store.hotkeyStatus.sideError + ")"
+                  : "待检测"
+              }}
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              v-for="key in sideHotkeyOptions"
+              :key="key"
+              type="button"
+              class="num cursor-pointer rounded-md border px-2.5 py-1 text-xs font-bold transition-colors"
+              :class="
+                store.layout.toggleSideHotkey === key
+                  ? 'border-[#63e2b7]/60 bg-[#63e2b7]/18 text-[#63e2b7]'
+                  : 'border-white/10 bg-white/[0.04] text-[#a9b5c6] hover:text-[#f2f5f9]'
+              "
+              @click="store.layout.toggleSideHotkey = key"
+            >
+              {{ key }}
+            </button>
+          </div>
+        </div>
+
         <div v-if="store.hotkeys.length > 0" class="grid grid-cols-2 gap-1.5">
           <div
             v-for="item in store.hotkeys"
             :key="item.id"
             class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]"
             :class="
-              item.free
-                ? 'border-[#4ade80]/25 bg-[#4ade80]/[0.06]'
-                : 'border-[#fb7185]/35 bg-[#fb7185]/[0.08]'
+              item.ownedBySelf
+                ? 'border-[#38d9e8]/35 bg-[#38d9e8]/[0.08]'
+                : item.free
+                  ? 'border-[#4ade80]/25 bg-[#4ade80]/[0.06]'
+                  : 'border-[#fb7185]/35 bg-[#fb7185]/[0.08]'
             "
           >
             <div class="min-w-0">
@@ -80,9 +124,21 @@ const ocrHotkeyOptions = ["F8", "Alt+`", "F7"];
             </div>
             <span
               class="shrink-0 font-semibold"
-              :class="item.free ? 'text-[#4ade80]' : 'text-[#fb7185]'"
+              :class="
+                item.ownedBySelf
+                  ? 'text-[#38d9e8]'
+                  : item.free
+                    ? 'text-[#4ade80]'
+                    : 'text-[#fb7185]'
+              "
             >
-              {{ item.free ? "空闲" : "已占用(" + item.win32Error + ")" }}
+              {{
+                item.ownedBySelf
+                  ? "本应用已绑定"
+                  : item.free
+                    ? "空闲"
+                    : "已占用(" + item.win32Error + ")"
+              }}
             </span>
           </div>
         </div>
@@ -253,8 +309,32 @@ const ocrHotkeyOptions = ["F8", "Alt+`", "F7"];
         </div>
       </div>
 
+      <!-- Per-Surface Enable Toggles + Live Overlay Status -->
+      <div class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/8 bg-[#090d14]/65 px-3 py-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-for="s in surfaceToggles"
+            :key="s.key"
+            type="button"
+            class="cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors"
+            :class="
+              store.layout[s.key].enabled
+                ? 'border-[#63e2b7]/45 bg-[#63e2b7]/12 text-[#63e2b7]'
+                : 'border-white/10 bg-white/[0.03] text-[#6c788b]'
+            "
+            @click="store.layout[s.key].enabled = !store.layout[s.key].enabled"
+          >
+            {{ store.layout[s.key].enabled ? "✓ " : "○ " }}{{ s.label }}
+          </button>
+        </div>
+        <span class="num text-[10.5px] text-[#6c788b]">
+          游戏窗：{{ store.overlayState.gameWindowFound ? "RiotWindowClass 已锚定" : "未检测到对局窗口" }} ·
+          已显 {{ store.overlayState.visibleSurfaces.length }} 面
+        </span>
+      </div>
+
       <!-- Opacity & Quick Controls -->
-      <div class="mt-3.5 grid grid-cols-3 gap-2.5">
+      <div class="mt-3 grid grid-cols-3 gap-2.5">
         <div class="rounded-lg border border-white/8 bg-[#090d14]/70 p-2.5">
           <div class="flex items-center justify-between text-[10.5px] text-[#6c788b]">
             <span>浮层不透明度</span>

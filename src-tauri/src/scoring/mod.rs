@@ -625,4 +625,23 @@ mod tests {
         assert!(!is_party_boss(88.0, &[78.0, 78.0, 78.0], 4));
         assert!(is_party_boss(89.0, &[78.0, 78.0, 78.0], 4));
     }
+
+    #[test]
+    fn aggregate_truncates_consistently_to_latest_10_matches() {
+        let m = SingleMatchScore {
+            performance_score: 75.0,
+            final_score: 75.0,
+            core_output_score: 75.0,
+            kill_participation: 0.70,
+            turret_share: 0.20,
+            gold_utilization: 0.90,
+            dominant_role: "输出位".to_string(),
+            lcu_shield_degraded: true,
+            win: true,
+        };
+        let eval = aggregate_player_score(&vec![m; 15], &[]);
+        assert_eq!(eval.sample_count, 10);
+        assert_eq!(eval.lcu_degraded_games, 10);
+        assert!(!eval.low_confidence);
+    }
 }

@@ -28,7 +28,8 @@ export interface SummonerBrief {
 
 export interface ConnectionSnapshot {
   connected: boolean;
-  source: "wegame-process" | "lockfile" | "none";
+  source: "wegame-process" | "lockfile" | "ux-log" | "none";
+  transport: "websocket" | "http-poll" | "none";
   port: number | null;
   phase: GameflowPhase;
   queueId: number | null;
@@ -44,9 +45,19 @@ export interface HotkeyProbeItem {
   label: string;
   keyCombo: string;
   free: boolean;
+  ownedBySelf: boolean;
   win32Error: number;
   recommendedRole: string | null;
   conflictHint: string | null;
+}
+
+export interface HotkeyBindStatus {
+  ocrCombo: string;
+  ocrBound: boolean;
+  ocrError: number;
+  sideCombo: string;
+  sideBound: boolean;
+  sideError: number;
 }
 
 export interface WindowModeCheck {
@@ -83,4 +94,12 @@ export interface OverlayStateEvent {
   visibleSurfaces: SurfaceName[];
   phase: GameflowPhase;
   gameWindowFound: boolean;
+  sideOverlaysVisible: boolean;
+  augmentsActive: boolean;
+}
+
+export interface OcrTriggerEvent {
+  timestampMs: number;
+  phase: GameflowPhase;
+  preview: boolean;
 }

@@ -3,6 +3,7 @@ import { ref } from "vue";
 import { isTauriRuntime, safeInvoke, safeListen } from "@/lib/tauri";
 import type {
   ConnectionSnapshot,
+  HotkeyBindStatus,
   HotkeyProbeItem,
   OverlayLayoutConfig,
   OverlayStateEvent,
@@ -30,6 +31,7 @@ export const useAppStore = defineStore("app", () => {
   const connection = ref<ConnectionSnapshot>({
     connected: false,
     source: "none",
+    transport: "none",
     port: null,
     phase: "Disconnected",
     queueId: null,
@@ -42,6 +44,7 @@ export const useAppStore = defineStore("app", () => {
 
   const hotkeys = ref<HotkeyProbeItem[]>([]);
   const hotkeysLoading = ref(false);
+  const hotkeyStatus = ref<HotkeyBindStatus | null>(null);
   const windowMode = ref<WindowModeCheck | null>(null);
   const layout = ref<OverlayLayoutConfig>(structuredClone(DEFAULT_LAYOUT));
   const overlayState = ref<OverlayStateEvent>({
@@ -50,6 +53,8 @@ export const useAppStore = defineStore("app", () => {
     visibleSurfaces: [],
     phase: "Disconnected",
     gameWindowFound: false,
+    sideOverlaysVisible: true,
+    augmentsActive: false,
   });
   const saveNotice = ref<string | null>(null);
 
@@ -63,8 +68,12 @@ export const useAppStore = defineStore("app", () => {
   async function probeHotkeys() {
     hotkeysLoading.value = true;
     try {
-      const list = await safeInvoke<HotkeyProbeItem[]>("probe_hotkey_conflicts");
+      const [list, status] = await Promise.all([
+        safeInvoke<HotkeyProbeItem[]>("probe_hotkey_conflicts"),
+        safeInvoke<HotkeyBindStatus>("get_hotkey_status"),
+      ]);
       if (list) hotkeys.value = list;
+      if (status) hotkeyStatus.value = status;
     } finally {
       hotkeysLoading.value = false;
     }
@@ -86,7 +95,8 @@ export const useAppStore = defineStore("app", () => {
     });
     if (saved) {
       layout.value = saved;
-      saveNotice.value = "布局与热键配置已保存";
+      void probeHotkeys();
+      saveNotice.value = "布局与热键配置已保存并立即生效";
       setTimeout(() => {
         saveNotice.value = null;
       }, 2600);
@@ -117,6 +127,12 @@ export const useAppStore = defineStore("app", () => {
       safeListen<OverlayStateEvent>("overlay:state", (payload) => {
         overlayState.value = payload;
       }),
+      safeListen<HotkeyBindStatus>("hotkeys:status", (payload) => {
+        hotkeyStatus.value = payload;
+      }),
+      safeListen<WindowModeCheck>("window-mode:update", (payload) => {
+        windowMode.value = payload;
+      }),
     ]);
 
     await Promise.all([
@@ -136,6 +152,7 @@ export const useAppStore = defineStore("app", () => {
     connection,
     hotkeys,
     hotkeysLoading,
+    hotkeyStatus,
     windowMode,
     layout,
     overlayState,

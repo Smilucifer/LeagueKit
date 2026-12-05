@@ -187,6 +187,18 @@ function selectTab(tab: MainTab) {
             v-if="store.connection.connected"
             class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
             :class="
+              store.connection.transport === 'websocket'
+                ? 'border-[#63e2b7]/35 bg-[#63e2b7]/12 text-[#63e2b7]'
+                : 'border-[#fbbf24]/35 bg-[#fbbf24]/12 text-[#fbbf24]'
+            "
+          >
+            {{ store.connection.transport === "websocket" ? "LCU WS 事件驱动" : "HTTP 轮询降级" }}
+          </span>
+
+          <span
+            v-if="store.connection.connected"
+            class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium"
+            :class="
               store.connection.sgpReady
                 ? 'border-[#38d9e8]/35 bg-[#38d9e8]/12 text-[#38d9e8]'
                 : 'border-[#fbbf24]/35 bg-[#fbbf24]/12 text-[#fbbf24]'

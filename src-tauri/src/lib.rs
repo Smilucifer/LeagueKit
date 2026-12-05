@@ -2,26 +2,37 @@ pub mod fsm;
 pub mod lcu;
 pub mod overlay;
 pub mod scoring;
+pub mod single_instance;
 
 use fsm::AppRuntimeState;
 use lcu::ConnectionSnapshot;
+use overlay::hotkeys::HotkeyBindStatus;
 use overlay::{HotkeyProbeItem, OverlayLayoutConfig, WindowModeCheck};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tokio::sync::mpsc;
 
 struct ManagedState(Arc<AppRuntimeState>);
 
 #[tauri::command]
-async fn get_connection_snapshot(state: State<'_, ManagedState>) -> Result<ConnectionSnapshot, String> {
+async fn get_connection_snapshot(
+    state: State<'_, ManagedState>,
+) -> Result<ConnectionSnapshot, String> {
     Ok(state.0.connection.read().await.clone())
 }
 
 #[tauri::command]
-fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
-    overlay::probe_hotkey_conflicts()
+fn probe_hotkey_conflicts(state: State<'_, ManagedState>) -> Vec<HotkeyProbeItem> {
+    state.0.hotkeys.probe_conflicts()
+}
+
+#[tauri::command]
+fn get_hotkey_status(state: State<'_, ManagedState>) -> HotkeyBindStatus {
+    state.0.hotkeys.status()
 }
 
 #[tauri::command]
@@ -30,7 +41,9 @@ fn check_game_window_mode() -> WindowModeCheck {
 }
 
 #[tauri::command]
-async fn get_overlay_layout(state: State<'_, ManagedState>) -> Result<OverlayLayoutConfig, String> {
+async fn get_overlay_layout(
+    state: State<'_, ManagedState>,
+) -> Result<OverlayLayoutConfig, String> {
     Ok(state.0.layout.read().await.clone())
 }
 
@@ -46,7 +59,12 @@ async fn save_overlay_layout(
         *guard = config.clone();
     }
     state.0.bump_layout_version();
+    let bind_status = state
+        .0
+        .hotkeys
+        .rebind(&config.ocr_hotkey, &config.toggle_side_hotkey);
     let _ = app.emit("overlay:layout", &config);
+    let _ = app.emit("hotkeys:status", &bind_status);
     Ok(config)
 }
 
@@ -89,6 +107,8 @@ async fn preview_overlays(
             visible_surfaces,
             phase,
             game_window_found: overlay::find_riot_game_client_rect().is_some(),
+            side_overlays_visible: state.0.side_overlays_visible.load(Ordering::Relaxed),
+            augments_active: false,
         },
     );
     Ok(())
@@ -115,9 +135,16 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let quit_item = MenuItem::with_id(app, "quit", "彻底退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &hide_ov, &quit_item])?;
 
+    let initial_mode = overlay::check_game_window_mode();
+    let tooltip = if initial_mode.found && !initial_mode.overlay_compatible {
+        "LeagueKit v2 · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
+    } else {
+        "LeagueKit v2"
+    };
+
     let mut builder = TrayIconBuilder::with_id("leaguekit-tray")
         .menu(&menu)
-        .tooltip("LeagueKit v2")
+        .tooltip(tooltip)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
                 if let Some(win) = app.get_webview_window("main") {
@@ -137,6 +164,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 });
             }
             "quit" => {
+                if let Some(managed) = app.try_state::<ManagedState>() {
+                    managed.0.hotkeys.shutdown();
+                }
                 overlay::hide_all_overlays(app);
                 app.exit(0);
             }
@@ -171,15 +201,19 @@ pub fn run() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    let runtime = Arc::new(AppRuntimeState::new());
+    let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel();
+    let runtime = Arc::new(AppRuntimeState::new(hotkey_tx));
     let runtime_for_setup = Arc::clone(&runtime);
+    let mut hotkey_rx_opt = Some(hotkey_rx);
 
     tauri::Builder::default()
         .manage(ManagedState(runtime))
         .setup(move |app| {
             overlay::configure_all_overlays(app.handle());
             let _ = setup_tray(app);
-            fsm::spawn_fsm_loop(app.handle().clone(), Arc::clone(&runtime_for_setup));
+            if let Some(rx) = hotkey_rx_opt.take() {
+                fsm::spawn_fsm_loop(app.handle().clone(), Arc::clone(&runtime_for_setup), rx);
+            }
 
             // Fallback reveal in case frontend_ready IPC is delayed
             let handle = app.handle().clone();
@@ -209,6 +243,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_connection_snapshot,
             probe_hotkey_conflicts,
+            get_hotkey_status,
             check_game_window_mode,
             get_overlay_layout,
             save_overlay_layout,
