@@ -414,16 +414,14 @@ pub fn parse_window_mode_from_cfg(content: &str) -> Option<i32> {
 }
 
 pub fn default_game_cfg_candidates() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from(r"C:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
-        PathBuf::from(r"D:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
-        PathBuf::from(r"E:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
-        PathBuf::from(r"F:\WeGameApps\英雄联盟\Game\Config\game.cfg"),
-        PathBuf::from(r"C:\Program Files\WeGameApps\英雄联盟\Game\Config\game.cfg"),
-        PathBuf::from(r"C:\Riot Games\League of Legends\Config\game.cfg"),
-        PathBuf::from(r"D:\Riot Games\League of Legends\Config\game.cfg"),
-        PathBuf::from(r"E:\Riot Games\League of Legends\Config\game.cfg"),
-    ]
+    let mut out = Vec::new();
+    for drive in ['C', 'D', 'E', 'F', 'G', 'H'] {
+        out.push(PathBuf::from(format!(r"{drive}:\WeGameApps\英雄联盟\Game\Config\game.cfg")));
+        out.push(PathBuf::from(format!(r"{drive}:\Program Files\WeGameApps\英雄联盟\Game\Config\game.cfg")));
+        out.push(PathBuf::from(format!(r"{drive}:\Tencent\WeGameApps\英雄联盟\Game\Config\game.cfg")));
+        out.push(PathBuf::from(format!(r"{drive}:\Riot Games\League of Legends\Config\game.cfg")));
+    }
+    out
 }
 
 /// Read-only inspection of LoL game.cfg WindowMode (0 = Fullscreen, 1 = Windowed, 2 = Borderless).
@@ -439,7 +437,7 @@ pub fn check_game_window_mode_with_install_dir(install_dir: Option<&PathBuf>) ->
     candidates.extend(default_game_cfg_candidates());
 
     for path in candidates {
-        if let Ok(content) = std::fs::read_to_string(&path) {
+        if let Some(content) = crate::lcu::read_file_shared_lossy(&path) {
             if let Some(mode) = parse_window_mode_from_cfg(&content) {
                 let (label, ok, advisory) = match mode {
                             0 => (

@@ -73,11 +73,18 @@ async fn preview_overlays(
     app: AppHandle,
     state: State<'_, ManagedState>,
     seconds: Option<u64>,
+    config: Option<OverlayLayoutConfig>,
 ) -> Result<(), String> {
     let secs = seconds.unwrap_or(8).clamp(2, 30);
     let anchor = overlay::find_riot_game_client_rect()
         .unwrap_or_else(|| overlay::primary_monitor_rect(&app));
-    let cfg = state.0.layout.read().await.clone();
+    let cfg = match config {
+        Some(live_cfg) => {
+            let _ = app.emit("overlay:layout", &live_cfg);
+            live_cfg
+        }
+        None => state.0.layout.read().await.clone(),
+    };
 
     overlay::hide_overlay(&app, "overlay-draft");
     let mut visible_surfaces = Vec::new();

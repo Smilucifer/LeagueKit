@@ -48,9 +48,14 @@ const phaseLabel = computed(() => {
 
 function selectTab(tab: MainTab) {
   store.activeTab = tab;
-  if (tab === "ongoing-game") {
-    store.sidebarCollapsed = true;
+}
+
+function onTitlebarDblClick(e: MouseEvent) {
+  const target = e.target as HTMLElement | null;
+  if (target && target.closest("button, input, select, a, [data-no-drag]")) {
+    return;
   }
+  void toggleMaximizeMainWindow();
 }
 </script>
 
@@ -68,6 +73,7 @@ function selectTab(tab: MainTab) {
         data-tauri-drag-region
         class="flex h-12 shrink-0 items-center px-3.5"
         :class="store.sidebarCollapsed ? 'justify-center px-2' : 'justify-between'"
+        @dblclick="onTitlebarDblClick"
       >
         <!-- macOS Traffic Light Window Controls -->
         <div class="group flex items-center gap-2" @mousedown.stop>
@@ -252,7 +258,7 @@ function selectTab(tab: MainTab) {
       <header
         data-tauri-drag-region
         class="mac-titlebar flex h-12 shrink-0 items-center justify-between gap-3 px-5"
-        @dblclick="toggleMaximizeMainWindow"
+        @dblclick="onTitlebarDblClick"
       >
         <!-- Left: View Title & Unified Status Pills -->
         <div data-tauri-drag-region class="flex min-w-0 items-center gap-2.5">
@@ -310,7 +316,7 @@ function selectTab(tab: MainTab) {
         </div>
 
         <!-- Right: Subtle macOS Toolbar Actions -->
-        <div class="flex items-center gap-2" @mousedown.stop>
+        <div data-no-drag class="flex items-center gap-2" @mousedown.stop @dblclick.stop>
           <span
             v-if="!store.inTauri"
             class="rounded-full border border-[#ffd60a]/25 bg-[#ffd60a]/10 px-2.5 py-0.5 text-[10.5px] text-[#ffd60a]"

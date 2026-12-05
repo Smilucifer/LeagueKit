@@ -109,7 +109,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function triggerOverlayPreview(seconds = 8) {
-    await safeInvoke("preview_overlays", { seconds });
+    await safeInvoke("preview_overlays", { seconds, config: layout.value });
   }
 
   async function hideOverlaysNow() {
