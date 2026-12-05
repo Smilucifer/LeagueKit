@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 struct ManagedState(Arc<AppRuntimeState>);
 
@@ -36,6 +36,7 @@ async fn get_overlay_layout(state: State<'_, ManagedState>) -> Result<OverlayLay
 
 #[tauri::command]
 async fn save_overlay_layout(
+    app: AppHandle,
     state: State<'_, ManagedState>,
     config: OverlayLayoutConfig,
 ) -> Result<OverlayLayoutConfig, String> {
@@ -44,6 +45,8 @@ async fn save_overlay_layout(
         let mut guard = state.0.layout.write().await;
         *guard = config.clone();
     }
+    state.0.bump_layout_version();
+    let _ = app.emit("overlay:layout", &config);
     Ok(config)
 }
 
@@ -58,25 +61,42 @@ async fn preview_overlays(
         .unwrap_or_else(|| overlay::primary_monitor_rect(&app));
     let cfg = state.0.layout.read().await.clone();
 
-    overlay::position_and_show_overlay(&app, "overlay-augments", anchor, &cfg.augments);
-    overlay::position_and_show_overlay(&app, "overlay-death", anchor, &cfg.death);
-    overlay::position_and_show_overlay(&app, "overlay-build", anchor, &cfg.build);
-    overlay::position_and_show_overlay(&app, "overlay-players", anchor, &cfg.players);
+    overlay::hide_overlay(&app, "overlay-draft");
+    let mut visible_surfaces = Vec::new();
+    if overlay::position_and_show_overlay(&app, "overlay-augments", anchor, &cfg.augments) {
+        visible_surfaces.push("overlay-augments".to_string());
+    }
+    if overlay::position_and_show_overlay(&app, "overlay-death", anchor, &cfg.death) {
+        visible_surfaces.push("overlay-death".to_string());
+    }
+    if overlay::position_and_show_overlay(&app, "overlay-build", anchor, &cfg.build) {
+        visible_surfaces.push("overlay-build".to_string());
+    }
+    if overlay::position_and_show_overlay(&app, "overlay-players", anchor, &cfg.players) {
+        visible_surfaces.push("overlay-players".to_string());
+    }
 
     {
         let mut guard = state.0.preview_until.write().await;
         *guard = Some(Instant::now() + Duration::from_secs(secs));
     }
+    let phase = state.0.connection.read().await.phase.clone();
+    let _ = app.emit(
+        "overlay:state",
+        fsm::OverlayStateEvent {
+            preview_active: true,
+            preview_remaining_sec: secs,
+            visible_surfaces,
+            phase,
+            game_window_found: overlay::find_riot_game_client_rect().is_some(),
+        },
+    );
     Ok(())
 }
 
 #[tauri::command]
 async fn hide_all_overlays(app: AppHandle, state: State<'_, ManagedState>) -> Result<(), String> {
-    {
-        let mut guard = state.0.preview_until.write().await;
-        *guard = None;
-    }
-    overlay::hide_all_overlays(&app);
+    fsm::cancel_preview_and_hide_all(&app, &state.0).await;
     Ok(())
 }
 
@@ -107,7 +127,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "hide-overlays" => {
-                overlay::hide_all_overlays(app);
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(managed) = handle.try_state::<ManagedState>() {
+                        fsm::cancel_preview_and_hide_all(&handle, &managed.0).await;
+                    } else {
+                        overlay::hide_all_overlays(&handle);
+                    }
+                });
             }
             "quit" => {
                 overlay::hide_all_overlays(app);
@@ -167,11 +194,15 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Close button on main window retreats to system tray instead of exiting
-            if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    // Close button on main window retreats to system tray instead of exiting
                     api.prevent_close();
                     let _ = window.hide();
+                } else if overlay::OVERLAY_LABELS.contains(&window.label()) {
+                    // Never destroy overlay HWNDs; move off-screen to (-32000, -32000) and hide
+                    api.prevent_close();
+                    overlay::hide_overlay(window.app_handle(), window.label());
                 }
             }
         })

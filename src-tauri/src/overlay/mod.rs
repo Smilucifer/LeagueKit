@@ -103,7 +103,7 @@ pub struct WindowModeCheck {
     pub advisory: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenRect {
     pub x: i32,
     pub y: i32,
@@ -164,14 +164,28 @@ pub fn configure_all_overlays(app: &AppHandle) {
     }
 }
 
+/// Hide one overlay immediately by moving it off-screen to (-32000, -32000) without destroying its HWND.
+pub fn hide_overlay(app: &AppHandle, label: &str) {
+    if let Some(win) = app.get_webview_window(label) {
+        let _ = win.set_position(PhysicalPosition::new(OFF_SCREEN_COORD, OFF_SCREEN_COORD));
+        let _ = win.hide();
+    }
+}
+
 /// Hide all overlays immediately by moving them off-screen to (-32000, -32000) without destroying HWNDs.
 pub fn hide_all_overlays(app: &AppHandle) {
     for label in OVERLAY_LABELS {
-        if let Some(win) = app.get_webview_window(label) {
-            let _ = win.set_position(PhysicalPosition::new(OFF_SCREEN_COORD, OFF_SCREEN_COORD));
-            let _ = win.hide();
-        }
+        hide_overlay(app, label);
     }
+}
+
+pub fn compute_overlay_rect(anchor: ScreenRect, norm: &OverlayBox) -> ScreenRect {
+    let safe = anchor.centered_16_9_safe_box();
+    let w = ((safe.width as f64) * norm.w).round().max(180.0) as i32;
+    let h = ((safe.height as f64) * norm.h).round().max(44.0) as i32;
+    let x = safe.x + ((safe.width as f64) * norm.x).round() as i32;
+    let y = safe.y + ((safe.height as f64) * norm.y).round() as i32;
+    ScreenRect { x, y, width: w, height: h }
 }
 
 pub fn position_and_show_overlay(
@@ -179,24 +193,22 @@ pub fn position_and_show_overlay(
     label: &str,
     anchor: ScreenRect,
     norm: &OverlayBox,
-) {
+) -> bool {
     if !norm.enabled {
-        return;
+        hide_overlay(app, label);
+        return false;
     }
     let Some(win) = app.get_webview_window(label) else {
-        return;
+        return false;
     };
-    let safe = anchor.centered_16_9_safe_box();
-    let w = ((safe.width as f64) * norm.w).round().max(180.0) as u32;
-    let h = ((safe.height as f64) * norm.h).round().max(44.0) as u32;
-    let x = safe.x + ((safe.width as f64) * norm.x).round() as i32;
-    let y = safe.y + ((safe.height as f64) * norm.y).round() as i32;
+    let rect = compute_overlay_rect(anchor, norm);
 
     let _ = win.set_ignore_cursor_events(true);
     apply_win32_overlay_styles(&win);
-    let _ = win.set_size(PhysicalSize::new(w, h));
-    let _ = win.set_position(PhysicalPosition::new(x, y));
+    let _ = win.set_size(PhysicalSize::new(rect.width as u32, rect.height as u32));
+    let _ = win.set_position(PhysicalPosition::new(rect.x, rect.y));
     let _ = win.show();
+    true
 }
 
 pub fn primary_monitor_rect(app: &AppHandle) -> ScreenRect {
@@ -220,14 +232,14 @@ pub fn primary_monitor_rect(app: &AppHandle) -> ScreenRect {
     }
 }
 
-/// Strictly match Riot game window by Win32 class name RiotWindowClass (never by window title).
 #[cfg(windows)]
-pub fn find_riot_game_client_rect() -> Option<ScreenRect> {
+fn find_window_client_rect_by_class(class: &str, min_w: i32, min_h: i32) -> Option<ScreenRect> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetClientRect, IsWindowVisible};
 
-    let class_name: Vec<u16> = "RiotWindowClass\0".encode_utf16().collect();
+    let mut class_name: Vec<u16> = class.encode_utf16().collect();
+    class_name.push(0);
     unsafe {
         let hwnd = FindWindowW(class_name.as_ptr(), std::ptr::null());
         if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
@@ -239,7 +251,7 @@ pub fn find_riot_game_client_rect() -> Option<ScreenRect> {
         }
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        if width < 640 || height < 480 {
+        if width < min_w || height < min_h {
             return None;
         }
         let mut origin = POINT { x: 0, y: 0 };
@@ -255,15 +267,33 @@ pub fn find_riot_game_client_rect() -> Option<ScreenRect> {
     }
 }
 
+/// Strictly match Riot game window by Win32 class name RiotWindowClass (never by window title).
+#[cfg(windows)]
+pub fn find_riot_game_client_rect() -> Option<ScreenRect> {
+    find_window_client_rect_by_class("RiotWindowClass", 640, 480)
+}
+
 #[cfg(not(windows))]
 pub fn find_riot_game_client_rect() -> Option<ScreenRect> {
+    None
+}
+
+/// Match League Client (ChampSelect) window by Win32 class name RCLIENT (never by window title).
+#[cfg(windows)]
+pub fn find_riot_lobby_client_rect() -> Option<ScreenRect> {
+    find_window_client_rect_by_class("RCLIENT", 800, 500)
+}
+
+#[cfg(not(windows))]
+pub fn find_riot_lobby_client_rect() -> Option<ScreenRect> {
     None
 }
 
 #[cfg(windows)]
 fn apply_win32_overlay_styles(win: &tauri::WebviewWindow) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
@@ -279,6 +309,15 @@ fn apply_win32_overlay_styles(win: &tauri::WebviewWindow) {
                 | (WS_EX_NOACTIVATE as isize);
             if target != ex {
                 SetWindowLongPtrW(raw, GWL_EXSTYLE, target);
+                SetWindowPos(
+                    raw,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
     }
@@ -346,24 +385,47 @@ pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
     Vec::new()
 }
 
-/// Read-only inspection of LoL game.cfg WindowMode (0 = Fullscreen, 1 = Windowed, 2 = Borderless).
-pub fn check_game_window_mode() -> WindowModeCheck {
-    let candidates = [
+pub fn parse_window_mode_from_cfg(content: &str) -> Option<i32> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("WindowMode=") {
+            if let Ok(mode) = val.trim().parse::<i32>() {
+                return Some(mode);
+            }
+        }
+    }
+    None
+}
+
+pub fn default_game_cfg_candidates() -> Vec<PathBuf> {
+    vec![
         PathBuf::from(r"C:WeGameApps英雄联盟GameConfiggame.cfg"),
         PathBuf::from(r"D:WeGameApps英雄联盟GameConfiggame.cfg"),
         PathBuf::from(r"E:WeGameApps英雄联盟GameConfiggame.cfg"),
         PathBuf::from(r"F:WeGameApps英雄联盟GameConfiggame.cfg"),
+        PathBuf::from(r"C:Program FilesWeGameApps英雄联盟GameConfiggame.cfg"),
         PathBuf::from(r"C:Riot GamesLeague of LegendsConfiggame.cfg"),
         PathBuf::from(r"D:Riot GamesLeague of LegendsConfiggame.cfg"),
-    ];
+        PathBuf::from(r"E:Riot GamesLeague of LegendsConfiggame.cfg"),
+    ]
+}
+
+/// Read-only inspection of LoL game.cfg WindowMode (0 = Fullscreen, 1 = Windowed, 2 = Borderless).
+pub fn check_game_window_mode_with_install_dir(install_dir: Option<&PathBuf>) -> WindowModeCheck {
+    let mut candidates = Vec::new();
+    if let Some(dir) = install_dir {
+        candidates.push(dir.join("Config").join("game.cfg"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("Game").join("Config").join("game.cfg"));
+            candidates.push(parent.join("Config").join("game.cfg"));
+        }
+    }
+    candidates.extend(default_game_cfg_candidates());
 
     for path in candidates {
         if let Ok(content) = std::fs::read_to_string(&path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some(val) = trimmed.strip_prefix("WindowMode=") {
-                    if let Ok(mode) = val.trim().parse::<i32>() {
-                        let (label, ok, advisory) = match mode {
+            if let Some(mode) = parse_window_mode_from_cfg(&content) {
+                let (label, ok, advisory) = match mode {
                             0 => (
                                 "全屏独占 (WindowMode=0)",
                                 false,
@@ -385,16 +447,14 @@ pub fn check_game_window_mode() -> WindowModeCheck {
                                 "无法识别 WindowMode 数值，请在游戏内确认使用无边框模式。",
                             ),
                         };
-                        return WindowModeCheck {
-                            found: true,
-                            config_path: Some(path.to_string_lossy().to_string()),
-                            window_mode: Some(mode),
-                            mode_label: label.to_string(),
-                            overlay_compatible: ok,
-                            advisory: advisory.to_string(),
-                        };
-                    }
-                }
+                return WindowModeCheck {
+                    found: true,
+                    config_path: Some(path.to_string_lossy().to_string()),
+                    window_mode: Some(mode),
+                    mode_label: label.to_string(),
+                    overlay_compatible: ok,
+                    advisory: advisory.to_string(),
+                };
             }
         }
     }
@@ -407,4 +467,9 @@ pub fn check_game_window_mode() -> WindowModeCheck {
         overlay_compatible: true,
         advisory: "若游戏安装在自定义盘符，请确保游戏视频设置为「无边框」以便悬浮窗正常显示。".to_string(),
     }
+}
+
+pub fn check_game_window_mode() -> WindowModeCheck {
+    let dir = crate::lcu::detect_install_dir_from_process();
+    check_game_window_mode_with_install_dir(dir.as_ref())
 }

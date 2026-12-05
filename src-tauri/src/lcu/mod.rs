@@ -35,7 +35,7 @@ impl GameflowPhase {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SummonerBrief {
     pub puuid: String,
@@ -77,11 +77,27 @@ impl Default for ConnectionSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
+impl ConnectionSnapshot {
+    /// Compare semantic fields (ignoring updated_at_ms) to decide whether to push an event.
+    pub fn semantically_eq(&self, other: &Self) -> bool {
+        self.connected == other.connected
+            && self.source == other.source
+            && self.port == other.port
+            && self.phase == other.phase
+            && self.queue_id == other.queue_id
+            && self.sgp_ready == other.sgp_ready
+            && self.sgp_region == other.sgp_region
+            && self.summoner == other.summoner
+            && self.last_error == other.last_error
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LcuCredentials {
     pub port: u16,
     pub token: String,
     pub source: &'static str,
+    pub install_dir: Option<PathBuf>,
 }
 
 pub fn now_ms() -> u64 {
@@ -101,12 +117,47 @@ pub fn discover_credentials() -> Option<LcuCredentials> {
     discover_from_lockfile()
 }
 
+/// Best-effort discovery of LeagueClient installation directory from a running LeagueClientUx process.
+pub fn detect_install_dir_from_process() -> Option<PathBuf> {
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
+    );
+    for proc in sys.processes().values() {
+        let name = proc.name().to_string_lossy().to_ascii_lowercase();
+        if name != "leagueclientux.exe" && name != "leagueclientux" {
+            continue;
+        }
+        for arg in proc.cmd() {
+            let s = arg.to_string_lossy();
+            if let Some(val) = s.strip_prefix("--install-directory=") {
+                let clean = val.trim_matches('"');
+                if !clean.is_empty() {
+                    return Some(PathBuf::from(clean));
+                }
+            }
+        }
+        if let Some(exe) = proc.exe() {
+            if let Some(parent) = exe.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 fn discover_from_process() -> Option<LcuCredentials> {
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
     );
 
     for proc in sys.processes().values() {
@@ -116,6 +167,7 @@ fn discover_from_process() -> Option<LcuCredentials> {
         }
         let mut port: Option<u16> = None;
         let mut token: Option<String> = None;
+        let mut install_dir: Option<PathBuf> = None;
         for arg in proc.cmd() {
             let s = arg.to_string_lossy();
             if let Some(val) = s.strip_prefix("--app-port=") {
@@ -125,41 +177,68 @@ fn discover_from_process() -> Option<LcuCredentials> {
                 if !clean.is_empty() {
                     token = Some(clean);
                 }
+            } else if let Some(val) = s.strip_prefix("--install-directory=") {
+                let clean = val.trim_matches('"');
+                if !clean.is_empty() {
+                    install_dir = Some(PathBuf::from(clean));
+                }
             }
+        }
+        if install_dir.is_none() {
+            install_dir = proc.exe().and_then(|p| p.parent()).map(PathBuf::from);
         }
         if let (Some(p), Some(t)) = (port, token) {
             return Some(LcuCredentials {
                 port: p,
                 token: t,
                 source: "wegame-process",
+                install_dir,
             });
         }
     }
     None
 }
 
-fn discover_from_lockfile() -> Option<LcuCredentials> {
-    let candidates = [
+pub fn parse_lockfile_content(content: &str) -> Option<(u16, String)> {
+    let parts: Vec<&str> = content.trim().split(':').collect();
+    if parts.len() >= 4 {
+        if let Ok(port) = parts[2].parse::<u16>() {
+            let token = parts[3].trim().to_string();
+            if port > 0 && !token.is_empty() {
+                return Some((port, token));
+            }
+        }
+    }
+    None
+}
+
+pub fn default_lockfile_candidates() -> Vec<PathBuf> {
+    vec![
         PathBuf::from(r"C:Riot GamesLeague of Legendslockfile"),
         PathBuf::from(r"D:Riot GamesLeague of Legendslockfile"),
+        PathBuf::from(r"E:Riot GamesLeague of Legendslockfile"),
         PathBuf::from(r"C:WeGameApps英雄联盟LeagueClientlockfile"),
         PathBuf::from(r"D:WeGameApps英雄联盟LeagueClientlockfile"),
         PathBuf::from(r"E:WeGameApps英雄联盟LeagueClientlockfile"),
-    ];
+        PathBuf::from(r"F:WeGameApps英雄联盟LeagueClientlockfile"),
+    ]
+}
+
+fn discover_from_lockfile() -> Option<LcuCredentials> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = detect_install_dir_from_process() {
+        candidates.push(dir.join("lockfile"));
+    }
+    candidates.extend(default_lockfile_candidates());
     for path in candidates {
         if let Ok(content) = std::fs::read_to_string(&path) {
-            let parts: Vec<&str> = content.trim().split(':').collect();
-            if parts.len() >= 4 {
-                if let Ok(port) = parts[2].parse::<u16>() {
-                    let token = parts[3].trim().to_string();
-                    if !token.is_empty() {
-                        return Some(LcuCredentials {
-                            port,
-                            token,
-                            source: "lockfile",
-                        });
-                    }
-                }
+            if let Some((port, token)) = parse_lockfile_content(&content) {
+                return Some(LcuCredentials {
+                    port,
+                    token,
+                    source: "lockfile",
+                    install_dir: path.parent().map(PathBuf::from),
+                });
             }
         }
     }
@@ -223,15 +302,16 @@ pub async fn poll_snapshot(client: &Client, creds: &LcuCredentials) -> Result<Co
     let base = format!("https://127.0.0.1:{}", creds.port);
     let auth = auth_header(&creds.token);
 
-    let phase_text = client
+    let phase_resp = client
         .get(format!("{base}/lol-gameflow/v1/gameflow-phase"))
         .header("Authorization", &auth)
         .send()
         .await
-        .map_err(|e| e.to_string())?
-        .text()
-        .await
         .map_err(|e| e.to_string())?;
+    if !phase_resp.status().is_success() {
+        return Err(format!("LCU gameflow-phase HTTP {}", phase_resp.status()));
+    }
+    let phase_text = phase_resp.text().await.map_err(|e| e.to_string())?;
     let phase = GameflowPhase::from_lcu_str(&phase_text);
 
     let summoner = match client

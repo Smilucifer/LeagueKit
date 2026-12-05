@@ -388,9 +388,10 @@ pub fn aggregate_player_score(
     matches: &[SingleMatchScore],
     flash_spells: &[(u32, u32)],
 ) -> AggregatedPlayerEval {
-    let n = matches.len();
+    let window = &matches[..matches.len().min(10)];
+    let n = window.len();
     let flash_audit = audit_flash_positions(flash_spells);
-    let lcu_degraded_games = matches.iter().filter(|m| m.lcu_shield_degraded).count();
+    let lcu_degraded_games = window.iter().filter(|m| m.lcu_shield_degraded).count();
 
     if n < 5 {
         return AggregatedPlayerEval {
@@ -414,7 +415,7 @@ pub fn aggregate_player_score(
     let mut core_sum = 0.0;
     let mut turret_sum = 0.0;
 
-    for (idx, m) in matches.iter().take(10).enumerate() {
+    for (idx, m) in window.iter().enumerate() {
         let w = 0.95_f64.powi(idx as i32);
         w_sum += w;
         score_sum += w * m.final_score;

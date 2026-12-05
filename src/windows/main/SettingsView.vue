@@ -163,7 +163,11 @@ const ocrHotkeyOptions = ["F8", "Alt+`", "F7"];
             @click="store.triggerOverlayPreview(8)"
           >
             <Eye class="h-3.5 w-3.5" />
-            桌面预览 8 秒
+            {{
+              store.overlayState.previewActive
+                ? "预览中 (" + store.overlayState.previewRemainingSec + "s)"
+                : "桌面预览 8 秒"
+            }}
           </button>
           <button
             type="button"
@@ -192,7 +196,7 @@ const ocrHotkeyOptions = ["F8", "Alt+`", "F7"];
             left: store.layout.death.x * 100 + '%',
             top: store.layout.death.y * 100 + '%',
             width: store.layout.death.w * 100 + '%',
-            height: '11%',
+            height: Math.max(store.layout.death.h * 100, 9.5) + '%',
           }"
         >
           阵亡提示 · overlay-death
