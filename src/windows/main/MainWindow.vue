@@ -8,6 +8,7 @@ import {
   RefreshCw,
   ShieldAlert,
   Search,
+  Sparkles,
   X,
 } from "lucide-vue-next";
 import {
@@ -19,6 +20,7 @@ import { useAppStore, type MainTab } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
 import MatchHistoryView from "./MatchHistoryView.vue";
 import OngoingGameView from "./OngoingGameView.vue";
+import HexDataView from "./HexDataView.vue";
 import SettingsView from "./SettingsView.vue";
 
 const store = useAppStore();
@@ -28,6 +30,7 @@ const searchInput = ref("");
 const navItems: { id: MainTab; label: string; badge?: string }[] = [
   { id: "match-history", label: "战绩查询" },
   { id: "ongoing-game", label: "本局对局", badge: "5×2" },
+  { id: "hex-data", label: "海克斯数据", badge: "101" },
   { id: "settings", label: "覆盖层与设置" },
 ];
 
@@ -208,6 +211,11 @@ async function onSearchSubmit() {
             class="h-4 w-4 shrink-0 transition-colors"
             :class="store.activeTab === item.id ? 'text-[#38bdf8]' : 'text-[#7b869a] group-hover:text-[#c7d0de]'"
           />
+          <Sparkles
+            v-else-if="item.id === 'hex-data'"
+            class="h-4 w-4 shrink-0 transition-colors"
+            :class="store.activeTab === item.id ? 'text-[#c084fc]' : 'text-[#7b869a] group-hover:text-[#c7d0de]'"
+          />
           <SlidersHorizontal
             v-else
             class="h-4 w-4 shrink-0 transition-colors"
@@ -289,7 +297,7 @@ async function onSearchSubmit() {
                   class="h-1.5 w-1.5 rounded-full bg-[#5eead4]"
                   title="当前登录账号"
                 />
-                <span class="max-w-[110px] truncate">{{ tab.gameName }}</span>
+                <span class="max-w-[110px] truncate">{{ tab.gameName || tab.puuid.slice(0, 8) }}</span>
                 <span v-if="tab.tagLine" class="text-[10px] text-[#707b8f]">#{{ tab.tagLine }}</span>
                 <span
                   v-if="!tab.isSelf"
@@ -410,6 +418,7 @@ async function onSearchSubmit() {
       <main class="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <MatchHistoryView v-if="store.activeTab === 'match-history'" />
         <OngoingGameView v-else-if="store.activeTab === 'ongoing-game'" />
+        <HexDataView v-else-if="store.activeTab === 'hex-data'" />
         <SettingsView v-else />
       </main>
     </div>

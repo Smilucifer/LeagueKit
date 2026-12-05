@@ -3,6 +3,7 @@ use crate::lcu::{self, ConnectionSnapshot, GameflowPhase, LcuCredentials};
 use crate::overlay::hotkeys::{HotkeyAction, HotkeyManager};
 use crate::overlay::{self, OverlayBox, OverlayLayoutConfig, ScreenRect};
 use crate::sources::ddragon::DDragonCatalog;
+use crate::sources::hex101::HexDataSnapshot;
 use crate::storage::MatchStorage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -44,6 +45,7 @@ pub struct AppRuntimeState {
     pub hotkeys: Arc<HotkeyManager>,
     pub storage: Arc<MatchStorage>,
     pub ddragon: RwLock<DDragonCatalog>,
+    pub hex_data: RwLock<HexDataSnapshot>,
 }
 
 impl AppRuntimeState {
@@ -69,6 +71,7 @@ impl AppRuntimeState {
             hotkeys,
             storage: Arc::new(storage),
             ddragon: RwLock::new(DDragonCatalog::default()),
+            hex_data: RwLock::new(HexDataSnapshot::default()),
         }
     }
 

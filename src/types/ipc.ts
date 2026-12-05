@@ -185,6 +185,10 @@ export interface ScoredParticipant {
   goldEarned: number;
   goldSpent: number;
   totalTimeSpentDeadSec: number;
+  cs: number;
+  visionScore: number;
+  damageToObjectives: number;
+  teamPosition: string;
   spell1Id: number;
   spell2Id: number;
   items: number[];
@@ -217,6 +221,48 @@ export interface HaidouMmrEstimate {
   reason: string;
 }
 
+export interface ChampionUsageStat {
+  championId: number;
+  games: number;
+  wins: number;
+  losses: number;
+  avgKills: number;
+  avgDeaths: number;
+  avgAssists: number;
+  avgScore: number | null;
+}
+
+export interface RecentTeammateStat {
+  puuid: string;
+  gameName: string;
+  tagLine: string;
+  games: number;
+  wins: number;
+  losses: number;
+}
+
+export interface RecentProfileStats {
+  sampleGames: number;
+  wins: number;
+  losses: number;
+  avgKills: number;
+  avgDeaths: number;
+  avgAssists: number;
+  kdaRatio: number;
+  avgKpPct: number;
+  avgDmgSharePct: number;
+  avgTankSharePct: number;
+  avgGoldSharePct: number;
+  avgCsPerMin: number;
+  avgVisionPerMin: number;
+  blueWins: number;
+  blueLosses: number;
+  redWins: number;
+  redLosses: number;
+  topChampions: ChampionUsageStat[];
+  recentTeammates: RecentTeammateStat[];
+}
+
 export interface PlayerMatchOverview {
   puuid: string;
   queueFilter: QueueFilter;
@@ -224,12 +270,68 @@ export interface PlayerMatchOverview {
   channelNotice: string | null;
   syncedNewMatches: number;
   totalStoredInQueue: number;
+  canLoadMore: boolean;
   recentWins: number;
   recentLosses: number;
+  profileStats: RecentProfileStats;
   evaluation: AggregatedPlayerEval;
   haidouMmr: HaidouMmrEstimate | null;
   playerNote: string | null;
   matches: ScoredMatchItem[];
+}
+
+export interface AugmentCatalogItem {
+  id: number;
+  name: string;
+  nameEn: string;
+  level: string;
+  levelZh: string;
+  tooltip: string;
+  iconUrl: string;
+  smallIconUrl: string;
+}
+
+export interface HexAugmentRankRow {
+  augmentId: number;
+  name: string;
+  level: string;
+  levelZh: string;
+  tooltip: string;
+  iconUrl: string;
+  valueTier: "夯" | "顶级" | "人上人" | "NPC" | "拉完了" | string;
+  winRate: number;
+  avgValueDelta: number;
+  pickRate: number;
+  winRank: number;
+  pickRank: number;
+  bestHeroIds: number[];
+  coveredHeroCount: number;
+}
+
+export interface HexSynergyPartner {
+  championId: number;
+  pickRate: number;
+  winRate: number;
+  rank: number;
+}
+
+export interface HexHeroRankRow {
+  championId: number;
+  rank: number;
+  rankChange: string;
+  tierLabel: string;
+  winRate: number;
+  pickRate: number;
+  partners: HexSynergyPartner[];
+}
+
+export interface HexDataSnapshot {
+  dtstatdate: string;
+  fetchedAtMs: number;
+  catalog: Record<string, AugmentCatalogItem>;
+  augments: HexAugmentRankRow[];
+  heroes: HexHeroRankRow[];
+  notice: string | null;
 }
 
 export interface PlayerTab {

@@ -3,7 +3,7 @@
 
 use crate::lcu::{auth_header, now_ms, LcuCredentials, SummonerBrief};
 use crate::scoring::{
-    aggregate_player_score, score_single_match, AggregatedPlayerEval, DataSourceKind,
+    aggregate_player_score, score_match_for_queue, AggregatedPlayerEval, DataSourceKind,
     ParticipantMatchStats, SingleMatchScore,
 };
 use crate::sources::ddragon::DDragonCatalog;
@@ -56,6 +56,54 @@ pub struct HaidouMmrEstimate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChampionUsageStat {
+    pub champion_id: i64,
+    pub games: usize,
+    pub wins: usize,
+    pub losses: usize,
+    pub avg_kills: f64,
+    pub avg_deaths: f64,
+    pub avg_assists: f64,
+    pub avg_score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentTeammateStat {
+    pub puuid: String,
+    pub game_name: String,
+    pub tag_line: String,
+    pub games: usize,
+    pub wins: usize,
+    pub losses: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProfileStats {
+    pub sample_games: usize,
+    pub wins: usize,
+    pub losses: usize,
+    pub avg_kills: f64,
+    pub avg_deaths: f64,
+    pub avg_assists: f64,
+    pub kda_ratio: f64,
+    pub avg_kp_pct: f64,
+    pub avg_dmg_share_pct: f64,
+    pub avg_tank_share_pct: f64,
+    pub avg_gold_share_pct: f64,
+    pub avg_cs_per_min: f64,
+    pub avg_vision_per_min: f64,
+    pub blue_wins: usize,
+    pub blue_losses: usize,
+    pub red_wins: usize,
+    pub red_losses: usize,
+    pub top_champions: Vec<ChampionUsageStat>,
+    pub recent_teammates: Vec<RecentTeammateStat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlayerMatchOverview {
     pub puuid: String,
     pub queue_filter: String,
@@ -63,8 +111,10 @@ pub struct PlayerMatchOverview {
     pub channel_notice: Option<String>,
     pub synced_new_matches: usize,
     pub total_stored_in_queue: usize,
+    pub can_load_more: bool,
     pub recent_wins: usize,
     pub recent_losses: usize,
+    pub profile_stats: RecentProfileStats,
     pub evaluation: AggregatedPlayerEval,
     pub haidou_mmr: Option<HaidouMmrEstimate>,
     pub player_note: Option<String>,
@@ -307,6 +357,10 @@ pub fn parse_sgp_match_history(root: &Value) -> Vec<NormalizedMatch> {
                 spell2_id: val_u32(p, "summoner2Id"),
                 items,
                 augments,
+                cs: val_u32(p, "totalMinionsKilled") + val_u32(p, "neutralMinionsKilled"),
+                vision_score: val_f64(p, "visionScore"),
+                damage_to_objectives: val_f64(p, "damageDealtToObjectives"),
+                team_position: val_str(p, "teamPosition"),
             });
         }
 
@@ -418,6 +472,14 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
             spell2_id: val_u32(p, "spell2Id"),
             items,
             augments,
+            cs: val_u32(stats, "totalMinionsKilled") + val_u32(stats, "neutralMinionsKilled"),
+            vision_score: val_f64(stats, "visionScore"),
+            damage_to_objectives: val_f64(stats, "damageDealtToObjectives"),
+            team_position: p
+                .get("timeline")
+                .and_then(|t| t.get("lane").and_then(|l| l.as_str()))
+                .unwrap_or("")
+                .to_string(),
         });
     }
 
@@ -436,53 +498,84 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
     })
 }
 
+struct SgpFetchOptions {
+    start_index: usize,
+    max_pages: usize,
+    stop_on_known_page: bool,
+}
+
 async fn fetch_via_sgp(
     sgp_host: &str,
     bearer_token: &str,
+    storage: &MatchStorage,
     puuid: &str,
     queue_filter: &str,
-) -> Result<Vec<NormalizedMatch>, String> {
+    opts: SgpFetchOptions,
+) -> Result<(Vec<NormalizedMatch>, bool), String> {
+    let SgpFetchOptions { start_index, max_pages, stop_on_known_page } = opts;
     let client = Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(10))
         .no_proxy()
         .build()
         .map_err(|e| e.to_string())?;
 
     let mut collected = Vec::new();
     let mut seen_ids = HashSet::new();
+    let mut hit_full_page = false;
 
     for tag in sgp_tags_for_filter(queue_filter) {
-        let mut url = format!(
-            "{sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex=0&count=20"
-        );
-        if let Some(t) = tag {
-            url.push_str("&tag=");
-            url.push_str(t);
-        }
-
-        let resp = client
-            .get(&url)
-            .header("Authorization", format!("Bearer {bearer_token}"))
-            .send()
-            .await
-            .map_err(|e| format!("SGP request error: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("SGP HTTP {}", resp.status()));
-        }
-
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("SGP JSON parse error: {e}"))?;
-        for m in parse_sgp_match_history(&val) {
-            if seen_ids.insert(m.game_id) {
-                collected.push(m);
+        for page in 0..max_pages.max(1) {
+            let offset = start_index + page * 20;
+            let mut url = format!(
+                "{sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex={offset}&count=20"
+            );
+            if let Some(t) = tag {
+                url.push_str("&tag=");
+                url.push_str(t);
             }
+
+            let resp = client
+                .get(&url)
+                .header("Authorization", format!("Bearer {bearer_token}"))
+                .send()
+                .await
+                .map_err(|e| format!("SGP request error: {e}"))?;
+
+            if !resp.status().is_success() {
+                if !collected.is_empty() {
+                    break;
+                }
+                return Err(format!("SGP HTTP {}", resp.status()));
+            }
+
+            let val: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("SGP JSON parse error: {e}"))?;
+            let page_games = parse_sgp_match_history(&val);
+            let page_len = page_games.len();
+            if page_len >= 20 {
+                hit_full_page = true;
+            }
+
+            let mut all_known_sgp = page_len > 0;
+            for m in page_games {
+                if storage.existing_source(m.game_id) != Some(DataSourceKind::SgpFull) {
+                    all_known_sgp = false;
+                }
+                if seen_ids.insert(m.game_id) {
+                    collected.push(m);
+                }
+            }
+
+            if page_len < 20 || (stop_on_known_page && all_known_sgp && page > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
 
-    Ok(collected)
+    Ok((collected, hit_full_page))
 }
 
 async fn fetch_via_lcu_fallback(
@@ -584,6 +677,10 @@ fn score_match(
             spell2_id: p.spell2_id,
             role_blend: catalog.infer_role_blend(p.champion_id, &p.items),
             data_source: m.data_source,
+            cs: p.cs,
+            vision_score: p.vision_score,
+            damage_to_objectives: p.damage_to_objectives,
+            team_position: p.team_position.clone(),
         })
         .collect();
 
@@ -591,7 +688,7 @@ fn score_match(
     let mut me: Option<ScoredParticipant> = None;
 
     for (p, st) in m.participants.iter().zip(stats_list.iter()) {
-        let sc = score_single_match(st, &stats_list);
+        let sc = score_match_for_queue(m.queue_id, st, &stats_list);
         let sp = ScoredParticipant {
             participant: p.clone(),
             score: sc,
@@ -908,8 +1005,203 @@ async fn estimate_haidou_mmr(
     }
 }
 
-/// Synchronize matches for puuid using SGP Primary + LCU Automatic Fallback,
-/// persist incrementally in SQLite, score with Scoring Engine v2, and compute optional Haidou MMR.
+fn compute_recent_profile_stats(
+    scored_matches: &[ScoredMatchItem],
+    target_puuid: &str,
+) -> RecentProfileStats {
+    let valid: Vec<&ScoredMatchItem> = scored_matches
+        .iter()
+        .filter(|m| !m.is_remake)
+        .take(20)
+        .collect();
+
+    let n = valid.len();
+    if n == 0 {
+        return RecentProfileStats::default();
+    }
+
+    let mut wins = 0usize;
+    let mut losses = 0usize;
+    let mut blue_wins = 0usize;
+    let mut blue_losses = 0usize;
+    let mut red_wins = 0usize;
+    let mut red_losses = 0usize;
+
+    let mut kills_sum = 0.0;
+    let mut deaths_sum = 0.0;
+    let mut assists_sum = 0.0;
+    let mut kp_sum = 0.0;
+    let mut dmg_share_sum = 0.0;
+    let mut tank_share_sum = 0.0;
+    let mut gold_share_sum = 0.0;
+    let mut cs_per_min_sum = 0.0;
+    let mut vis_per_min_sum = 0.0;
+
+    #[derive(Default)]
+    struct ChampAcc {
+        games: usize,
+        wins: usize,
+        kills: f64,
+        deaths: f64,
+        assists: f64,
+        score_sum: f64,
+        score_cnt: usize,
+    }
+    let mut champ_acc: HashMap<i64, ChampAcc> = HashMap::new();
+    // teammate puuid -> (game_name, tag_line, games, wins)
+    let mut mate_acc: HashMap<String, (String, String, usize, usize)> = HashMap::new();
+
+    for m in &valid {
+        let me = &m.me.participant;
+        if me.win {
+            wins += 1;
+            if me.team_id == 100 {
+                blue_wins += 1;
+            } else {
+                red_wins += 1;
+            }
+        } else {
+            losses += 1;
+            if me.team_id == 100 {
+                blue_losses += 1;
+            } else {
+                red_losses += 1;
+            }
+        }
+
+        kills_sum += me.kills as f64;
+        deaths_sum += me.deaths as f64;
+        assists_sum += me.assists as f64;
+
+        let mins = (m.game_duration_sec as f64 / 60.0).max(1.0);
+        cs_per_min_sum += (me.cs as f64) / mins;
+        vis_per_min_sum += me.vision_score.max(0.0) / mins;
+
+        let teammates: Vec<&NormalizedParticipant> = m
+            .participants
+            .iter()
+            .map(|sp| &sp.participant)
+            .filter(|p| p.team_id == me.team_id)
+            .collect();
+
+        let team_dmg: f64 = teammates.iter().map(|p| p.damage_to_champions.max(0.0)).sum::<f64>().max(1.0);
+        let team_tank: f64 = teammates
+            .iter()
+            .map(|p| (p.damage_taken + p.damage_self_mitigated).max(0.0))
+            .sum::<f64>()
+            .max(1.0);
+        let team_gold: f64 = teammates.iter().map(|p| p.gold_earned.max(0.0)).sum::<f64>().max(1.0);
+        let team_kills: f64 = teammates.iter().map(|p| p.kills as f64).sum::<f64>().max(1.0);
+
+        let kp = ((me.kills + me.assists) as f64 / team_kills).clamp(0.0, 1.0);
+        kp_sum += kp;
+        dmg_share_sum += (me.damage_to_champions.max(0.0) / team_dmg).clamp(0.0, 1.0);
+        tank_share_sum += ((me.damage_taken + me.damage_self_mitigated).max(0.0) / team_tank).clamp(0.0, 1.0);
+        gold_share_sum += (me.gold_earned.max(0.0) / team_gold).clamp(0.0, 1.0);
+
+        let ce = champ_acc.entry(me.champion_id).or_default();
+        ce.games += 1;
+        if me.win {
+            ce.wins += 1;
+        }
+        ce.kills += me.kills as f64;
+        ce.deaths += me.deaths as f64;
+        ce.assists += me.assists as f64;
+        if let Some(ref sc) = m.me.score {
+            ce.score_sum += sc.final_score;
+            ce.score_cnt += 1;
+        }
+    }
+
+    // Scan up to 60 stored matches for recent recurring teammates (same team, co-played >= 2)
+    for m in scored_matches.iter().filter(|m| !m.is_remake).take(60) {
+        let my_team = m.me.participant.team_id;
+        let my_win = m.me.participant.win;
+        for sp in &m.participants {
+            let p = &sp.participant;
+            if p.team_id != my_team || p.puuid.is_empty() || p.puuid == target_puuid {
+                continue;
+            }
+            let entry = mate_acc
+                .entry(p.puuid.clone())
+                .or_insert_with(|| (p.game_name.clone(), p.tag_line.clone(), 0, 0));
+            if entry.0.is_empty() && !p.game_name.is_empty() {
+                entry.0 = p.game_name.clone();
+            }
+            if entry.1.is_empty() && !p.tag_line.is_empty() {
+                entry.1 = p.tag_line.clone();
+            }
+            entry.2 += 1;
+            if my_win {
+                entry.3 += 1;
+            }
+        }
+    }
+
+    let mut top_champions: Vec<ChampionUsageStat> = champ_acc
+        .into_iter()
+        .map(|(cid, c)| ChampionUsageStat {
+            champion_id: cid,
+            games: c.games,
+            wins: c.wins,
+            losses: c.games - c.wins,
+            avg_kills: (c.kills / c.games as f64 * 10.0).round() / 10.0,
+            avg_deaths: (c.deaths / c.games as f64 * 10.0).round() / 10.0,
+            avg_assists: (c.assists / c.games as f64 * 10.0).round() / 10.0,
+            avg_score: if c.score_cnt > 0 {
+                Some(((c.score_sum / c.score_cnt as f64) * 10.0).round() / 10.0)
+            } else {
+                None
+            },
+        })
+        .collect();
+    top_champions.sort_by(|a, b| b.games.cmp(&a.games).then_with(|| b.wins.cmp(&a.wins)));
+    top_champions.truncate(5);
+
+    let mut recent_teammates: Vec<RecentTeammateStat> = mate_acc
+        .into_iter()
+        .filter(|(_, (_, _, g, _))| *g >= 2)
+        .map(|(puuid, (gname, tag, g, w))| RecentTeammateStat {
+            puuid,
+            game_name: gname,
+            tag_line: tag,
+            games: g,
+            wins: w,
+            losses: g - w,
+        })
+        .collect();
+    recent_teammates.sort_by(|a, b| b.games.cmp(&a.games).then_with(|| b.wins.cmp(&a.wins)));
+    recent_teammates.truncate(8);
+
+    let nf = n as f64;
+    let kda_ratio = ((kills_sum + assists_sum) / deaths_sum.max(1.0) * 100.0).round() / 100.0;
+
+    RecentProfileStats {
+        sample_games: n,
+        wins,
+        losses,
+        avg_kills: (kills_sum / nf * 10.0).round() / 10.0,
+        avg_deaths: (deaths_sum / nf * 10.0).round() / 10.0,
+        avg_assists: (assists_sum / nf * 10.0).round() / 10.0,
+        kda_ratio,
+        avg_kp_pct: (kp_sum / nf * 1000.0).round() / 10.0,
+        avg_dmg_share_pct: (dmg_share_sum / nf * 1000.0).round() / 10.0,
+        avg_tank_share_pct: (tank_share_sum / nf * 1000.0).round() / 10.0,
+        avg_gold_share_pct: (gold_share_sum / nf * 1000.0).round() / 10.0,
+        avg_cs_per_min: (cs_per_min_sum / nf * 10.0).round() / 10.0,
+        avg_vision_per_min: (vis_per_min_sum / nf * 10.0).round() / 10.0,
+        blue_wins,
+        blue_losses,
+        red_wins,
+        red_losses,
+        top_champions,
+        recent_teammates,
+    }
+}
+
+/// Synchronize matches for puuid using SGP Primary (multi-page up to 60+ games) + LCU Automatic Fallback,
+/// persist incrementally in SQLite, score with queue-specific Scoring Engine v2, and compute 20-game stats & Haidou MMR.
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_and_score_player(
     lcu_http: &Client,
     creds: Option<&LcuCredentials>,
@@ -918,20 +1210,39 @@ pub async fn sync_and_score_player(
     puuid: &str,
     queue_filter: &str,
     force_refresh: bool,
+    start_index: usize,
+    pages: usize,
+    display_limit: usize,
 ) -> Result<PlayerMatchOverview, String> {
     let mut channel_used = "sqlite-cache".to_string();
     let mut channel_notice: Option<String> = None;
     let mut synced_new_matches = 0usize;
+    let mut can_load_more = false;
 
     let queue_ids = queue_ids_for_filter(queue_filter);
     let existing_count = storage.count_player_matches(puuid, &queue_ids);
+    let want_pages = pages.clamp(1, 5);
+    let want_limit = display_limit.clamp(20, 200);
 
     if let Some(c) = creds {
-        if force_refresh || existing_count < 10 {
+        if force_refresh || start_index > 0 || existing_count < 20 {
             let mut sgp_ok = false;
             if let Some((sgp_host, sgp_token)) = fetch_sgp_context(lcu_http, c).await {
-                match fetch_via_sgp(sgp_host, &sgp_token, puuid, queue_filter).await {
-                    Ok(games) => {
+                match fetch_via_sgp(
+                    sgp_host,
+                    &sgp_token,
+                    storage,
+                    puuid,
+                    queue_filter,
+                    SgpFetchOptions {
+                        start_index,
+                        max_pages: want_pages,
+                        stop_on_known_page: start_index == 0 && !force_refresh,
+                    },
+                )
+                .await
+                {
+                    Ok((games, hit_full_page)) => {
                         let ts = now_ms() as i64;
                         for g in &games {
                             if storage.existing_source(g.game_id) != Some(DataSourceKind::SgpFull) {
@@ -940,6 +1251,7 @@ pub async fn sync_and_score_player(
                             let _ = storage.upsert_match(g, ts);
                         }
                         channel_used = "sgp".to_string();
+                        can_load_more = hit_full_page;
                         sgp_ok = true;
                     }
                     Err(e) => {
@@ -949,7 +1261,7 @@ pub async fn sync_and_score_player(
                 }
             }
 
-            if !sgp_ok {
+            if !sgp_ok && start_index == 0 {
                 match fetch_via_lcu_fallback(lcu_http, c, storage, puuid).await {
                     Ok(games) => {
                         let ts = now_ms() as i64;
@@ -972,12 +1284,15 @@ pub async fn sync_and_score_player(
                     }
                 }
             }
+        } else {
+            // Cached locally while connected -> allow user to pull deeper pages on demand
+            can_load_more = true;
         }
     } else {
         channel_notice = Some("客户端未连接，仅展示本地 SQLite 已缓存战绩".to_string());
     }
 
-    let raw_matches = storage.list_player_matches(puuid, &queue_ids, 30)?;
+    let raw_matches = storage.list_player_matches(puuid, &queue_ids, want_limit)?;
     let total_stored_in_queue = storage.count_player_matches(puuid, &queue_ids);
 
     let scored_matches: Vec<ScoredMatchItem> = raw_matches
@@ -995,7 +1310,7 @@ pub async fn sync_and_score_player(
             continue;
         }
         flash_spells.push((m.me.participant.spell1_id, m.me.participant.spell2_id));
-        if recent_scores.len() < 10 {
+        if recent_scores.len() < 20 {
             if let Some(ref sc) = m.me.score {
                 recent_scores.push(sc.clone());
                 if m.me.participant.win {
@@ -1008,6 +1323,7 @@ pub async fn sync_and_score_player(
     }
 
     let evaluation = aggregate_player_score(&recent_scores, &flash_spells);
+    let profile_stats = compute_recent_profile_stats(&scored_matches, puuid);
 
     let haidou_mmr = if queue_filter == "kiwi" {
         Some(estimate_haidou_mmr(lcu_http, creds, storage, puuid, &raw_matches).await)
@@ -1024,8 +1340,10 @@ pub async fn sync_and_score_player(
         channel_notice,
         synced_new_matches,
         total_stored_in_queue,
+        can_load_more,
         recent_wins,
         recent_losses,
+        profile_stats,
         evaluation,
         haidou_mmr,
         player_note,
@@ -1034,6 +1352,8 @@ pub async fn sync_and_score_player(
 }
 
 /// Look up any summoner by gameName#tagLine or PUUID via local LCU.
+/// Note: /lol-summoner/v1/alias/lookup only returns { puuid }, so we follow up with
+/// /lol-summoner/v2/summoners/puuid/{puuid} to hydrate full gameName, tagLine, level, and profileIconId.
 pub async fn lookup_summoner_by_query(
     lcu_http: &Client,
     creds: &LcuCredentials,
@@ -1046,16 +1366,31 @@ pub async fn lookup_summoner_by_query(
     let base = format!("https://127.0.0.1:{}", creds.port);
     let auth = auth_header(&creds.token);
 
-    let url = if let Some((name, tag)) = q.split_once('#') {
-        let name_enc = percent_encode(name.trim());
-        let tag_enc = percent_encode(tag.trim());
-        format!("{base}/lol-summoner/v1/alias/lookup?gameName={name_enc}&tagLine={tag_enc}")
-    } else if q.len() >= 32 && q.contains('-') {
-        format!("{base}/lol-summoner/v2/summoners/puuid/{q}")
-    } else {
-        let name_enc = percent_encode(q);
-        format!("{base}/lol-summoner/v1/summoners?name={name_enc}")
-    };
+    let (fallback_name, fallback_tag, url, needs_hydrate) =
+        if let Some((name, tag)) = q.split_once('#') {
+            let n = name.trim().to_string();
+            let t = tag.trim().to_string();
+            let u = format!(
+                "{base}/lol-summoner/v1/alias/lookup?gameName={}&tagLine={}",
+                percent_encode(&n),
+                percent_encode(&t)
+            );
+            (n, t, u, true)
+        } else if q.len() >= 32 && q.contains('-') {
+            (
+                String::new(),
+                String::new(),
+                format!("{base}/lol-summoner/v2/summoners/puuid/{q}"),
+                false,
+            )
+        } else {
+            (
+                q.to_string(),
+                String::new(),
+                format!("{base}/lol-summoner/v1/summoners?name={}", percent_encode(q)),
+                false,
+            )
+        };
 
     let resp = lcu_http
         .get(&url)
@@ -1066,19 +1401,47 @@ pub async fn lookup_summoner_by_query(
     if !resp.status().is_success() {
         return Err(format!("未找到该召唤师（HTTP {}）", resp.status()));
     }
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let mut val: Value = resp.json().await.map_err(|e| e.to_string())?;
     let puuid = val_str(&val, "puuid");
     if puuid.is_empty() {
         return Err("返回数据缺少 puuid".to_string());
     }
+
+    if needs_hydrate || val_str(&val, "gameName").is_empty() {
+        if let Ok(r2) = lcu_http
+            .get(format!("{base}/lol-summoner/v2/summoners/puuid/{puuid}"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+        {
+            if r2.status().is_success() {
+                if let Ok(hydrated) = r2.json::<Value>().await {
+                    val = hydrated;
+                }
+            }
+        }
+    }
+
     let mut game_name = val_str(&val, "gameName");
     if game_name.is_empty() {
         game_name = val_str(&val, "displayName");
     }
+    if game_name.is_empty() {
+        game_name = fallback_name;
+    }
+    if game_name.is_empty() {
+        game_name = "未知召唤师".to_string();
+    }
+
+    let mut tag_line = val_str(&val, "tagLine");
+    if tag_line.is_empty() {
+        tag_line = fallback_tag;
+    }
+
     Ok(SummonerBrief {
         puuid,
         game_name,
-        tag_line: val_str(&val, "tagLine"),
+        tag_line,
         summoner_level: val_u32(&val, "summonerLevel"),
         profile_icon_id: val_u32(&val, "profileIconId"),
     })

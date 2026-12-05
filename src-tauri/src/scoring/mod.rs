@@ -96,6 +96,14 @@ pub struct ParticipantMatchStats {
     pub spell2_id: u32,
     pub role_blend: RoleBlend,
     pub data_source: DataSourceKind,
+    #[serde(default)]
+    pub cs: u32,
+    #[serde(default)]
+    pub vision_score: f64,
+    #[serde(default)]
+    pub damage_to_objectives: f64,
+    #[serde(default)]
+    pub team_position: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +366,208 @@ pub fn score_single_match(
     })
 }
 
+/// Dispatch to KIWI/ARAM engine (2400/3270/450) vs dedicated Summoner's Rift engine (420/440/classic).
+pub fn score_match_for_queue(
+    queue_id: i64,
+    target: &ParticipantMatchStats,
+    all_participants: &[ParticipantMatchStats],
+) -> Option<SingleMatchScore> {
+    if matches!(queue_id, 2400 | 3270 | 450) {
+        score_single_match(target, all_participants)
+    } else {
+        score_sr_single_match(target, all_participants)
+    }
+}
+
+fn sr_lane_weights(pos: &str, blend: RoleBlend) -> ([f64; 8], &'static str) {
+    // 8 SR dimensions:
+    // [0]=Damage & Conversion, [1]=Tankiness, [2]=CC, [3]=Ally Heal+Shield,
+    // [4]=Kill Participation, [5]=Survival/KDA (stricter in SR), [6]=CS/min & GPM, [7]=Objectives & Vision
+    match pos.trim().to_ascii_uppercase().as_str() {
+        "TOP" => ([0.22, 0.18, 0.08, 0.00, 0.14, 0.12, 0.14, 0.12], "上单"),
+        "JUNGLE" => ([0.16, 0.12, 0.12, 0.02, 0.22, 0.10, 0.10, 0.16], "打野"),
+        "MIDDLE" | "MID" => ([0.28, 0.04, 0.08, 0.02, 0.18, 0.16, 0.16, 0.08], "中单"),
+        "BOTTOM" | "BOT" | "ADC" => ([0.30, 0.02, 0.04, 0.00, 0.18, 0.18, 0.20, 0.08], "下路"),
+        "UTILITY" | "SUPPORT" => {
+            if blend.enchanter_support >= blend.engage_support && blend.enchanter_support >= blend.tank_frontline {
+                ([0.05, 0.04, 0.14, 0.26, 0.22, 0.11, 0.00, 0.18], "软辅")
+            } else {
+                ([0.06, 0.18, 0.24, 0.06, 0.22, 0.06, 0.00, 0.18], "硬辅")
+            }
+        }
+        _ => {
+            // Fallback when teamPosition is absent
+            let b = blend.normalized();
+            if b.enchanter_support > 0.45 {
+                ([0.05, 0.04, 0.14, 0.26, 0.22, 0.11, 0.00, 0.18], "软辅")
+            } else if b.tank_frontline + b.engage_support > 0.50 {
+                ([0.12, 0.22, 0.18, 0.04, 0.20, 0.08, 0.04, 0.12], "前排")
+            } else {
+                ([0.26, 0.06, 0.08, 0.00, 0.18, 0.15, 0.17, 0.10], "输出位")
+            }
+        }
+    }
+}
+
+/// Dedicated Summoner's Rift (Ranked Solo/Flex & Classic) scoring engine:
+/// Incorporates CS/min, GPM, Vision/min, Epic Objective & Turret contribution, and stricter SR survival.
+pub fn score_sr_single_match(
+    target: &ParticipantMatchStats,
+    all_participants: &[ParticipantMatchStats],
+) -> Option<SingleMatchScore> {
+    if target.game_duration_sec < 300 || all_participants.is_empty() {
+        return None;
+    }
+
+    let minutes = (target.game_duration_sec as f64) / 60.0;
+    let teammates: Vec<&ParticipantMatchStats> = all_participants
+        .iter()
+        .filter(|p| p.team_id == target.team_id)
+        .collect();
+
+    let team_kills: f64 = teammates.iter().map(|p| p.kills as f64).sum::<f64>().max(1.0);
+    let team_turret_dmg: f64 = teammates
+        .iter()
+        .map(|p| p.damage_to_turrets.max(0.0))
+        .sum::<f64>();
+    let team_obj_dmg: f64 = teammates
+        .iter()
+        .map(|p| (p.damage_to_objectives + p.damage_to_turrets).max(0.0))
+        .sum::<f64>();
+
+    let kp = ((target.kills + target.assists) as f64 / team_kills).clamp(0.0, 1.0);
+    let turret_share = if team_turret_dmg > 1.0 {
+        (target.damage_to_turrets / team_turret_dmg).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let obj_share = if team_obj_dmg > 500.0 {
+        ((target.damage_to_objectives + target.damage_to_turrets) / team_obj_dmg).clamp(0.0, 1.0)
+    } else {
+        0.20
+    };
+
+    let all_dmg: Vec<f64> = all_participants.iter().map(|p| p.damage_to_champions.max(0.0)).collect();
+    let dmg_trim = trimmed_mean(&all_dmg).max(450.0 * minutes);
+
+    let all_tank: Vec<f64> = all_participants
+        .iter()
+        .map(|p| (p.damage_taken + p.damage_self_mitigated).max(0.0))
+        .collect();
+    let tank_trim = trimmed_mean(&all_tank).max(750.0 * minutes);
+
+    let all_cc: Vec<f64> = all_participants
+        .iter()
+        .map(|p| p.time_ccing_others.max(0.0) + 0.5 * p.enemy_champion_immobilizations.unwrap_or(0.0))
+        .collect();
+    let cc_trim = trimmed_mean(&all_cc).max(10.0);
+
+    let gold_util = if target.gold_earned > 1.0 {
+        (target.gold_spent / target.gold_earned).clamp(0.0, 1.0)
+    } else {
+        0.85
+    };
+
+    let s_dmg = ratio_to_score((target.damage_to_champions.max(0.0) / dmg_trim) * (0.88 + 0.26 * kp).clamp(0.88, 1.14));
+    let s_tank = ratio_to_score((target.damage_taken + target.damage_self_mitigated).max(0.0) / tank_trim);
+    let cc_val = target.time_ccing_others.max(0.0) + 0.5 * target.enemy_champion_immobilizations.unwrap_or(0.0);
+    let s_cc = ratio_to_score(cc_val / cc_trim);
+
+    let has_ally_hs = target.heals_on_teammates.is_some() || target.shielded_on_teammates.is_some();
+    let s_ally_hs = if has_ally_hs {
+        let hs = target.heals_on_teammates.unwrap_or(0.0).max(0.0)
+            + target.shielded_on_teammates.unwrap_or(0.0).max(0.0);
+        let hs_baseline = (0.12 * tank_trim).max(1800.0);
+        Some(ratio_to_score(hs / hs_baseline))
+    } else {
+        None
+    };
+
+    // SR kill participation centers around 0.55 (laning phase splits kills)
+    let s_kp = (70.0 + (kp - 0.55) * 90.0).clamp(32.0, 99.0);
+
+    // SR survival penalizes feeding more strictly than ARAM
+    let kda = ((target.kills + target.assists) as f64) / (target.deaths.max(1) as f64);
+    let deaths_per_10m = (target.deaths as f64) / (minutes / 10.0).max(0.5);
+    let kda_base = (52.0 + 13.0 * kda.min(8.0).ln_1p()).clamp(38.0, 95.0);
+    let death_pen = ((deaths_per_10m - 2.2).max(0.0)) * 5.5;
+    let s_surv = (kda_base - death_pen).clamp(32.0, 96.0);
+
+    // Farming & Economy (CS/min vs 6.5 baseline + GPM vs 390 baseline)
+    let cs_per_min = (target.cs as f64) / minutes.max(1.0);
+    let gpm = target.gold_earned.max(0.0) / minutes.max(1.0);
+    let cs_score = ratio_to_score(cs_per_min / 6.5);
+    let gpm_score = ratio_to_score(gpm / 390.0);
+    let s_farm = 0.60 * cs_score + 0.40 * gpm_score;
+
+    // Objectives & Vision (support relies heavily on Vision/min vs 1.5; laners/junglers blend objectives + vision vs 0.85)
+    let pos_upper = target.team_position.trim().to_ascii_uppercase();
+    let vision_per_min = target.vision_score.max(0.0) / minutes.max(1.0);
+    let s_obj_vision = if pos_upper == "UTILITY" || pos_upper == "SUPPORT" {
+        0.75 * ratio_to_score(vision_per_min / 1.45) + 0.25 * ratio_to_score(obj_share / 0.12)
+    } else if pos_upper == "JUNGLE" {
+        0.65 * ratio_to_score(obj_share / 0.32) + 0.35 * ratio_to_score(vision_per_min / 0.90)
+    } else {
+        0.55 * ratio_to_score(obj_share / 0.22) + 0.45 * ratio_to_score(vision_per_min / 0.80)
+    };
+
+    let (mut weights, lane_label) = sr_lane_weights(&target.team_position, target.role_blend);
+    let mut lcu_shield_degraded = false;
+    if s_ally_hs.is_none() && weights[3] > 0.01 {
+        lcu_shield_degraded = target.data_source == DataSourceKind::LcuDetailFallback;
+        weights[3] = 0.0;
+    }
+    let w_sum: f64 = weights.iter().sum();
+    if w_sum > 1e-9 {
+        for w in &mut weights {
+            *w /= w_sum;
+        }
+    }
+
+    let subs = [
+        s_dmg,
+        s_tank,
+        s_cc,
+        s_ally_hs.unwrap_or(70.0),
+        s_kp,
+        s_surv,
+        s_farm,
+        s_obj_vision,
+    ];
+    let perf_score: f64 = weights
+        .iter()
+        .zip(subs.iter())
+        .map(|(w, s)| w * s)
+        .sum::<f64>()
+        .clamp(25.0, 99.0);
+
+    let core_indices = [0usize, 1, 2, 3, 6, 7];
+    let core_w_sum: f64 = core_indices.iter().map(|&i| weights[i]).sum();
+    let core_output_score = if core_w_sum > 1e-9 {
+        core_indices
+            .iter()
+            .map(|&i| (weights[i] / core_w_sum) * subs[i])
+            .sum::<f64>()
+    } else {
+        perf_score
+    };
+
+    let win_adj = if target.win { 3.5 } else { -3.5 };
+    let final_score = (perf_score + win_adj).clamp(25.0, 99.5);
+
+    Some(SingleMatchScore {
+        performance_score: (perf_score * 10.0).round() / 10.0,
+        final_score: (final_score * 10.0).round() / 10.0,
+        core_output_score: (core_output_score * 10.0).round() / 10.0,
+        kill_participation: kp,
+        turret_share,
+        gold_utilization: gold_util,
+        dominant_role: lane_label.to_string(),
+        lcu_shield_degraded,
+        win: target.win,
+    })
+}
+
 /// Evaluate Flash D/F position stability across recent matches (Flash spellId == 4).
 /// Requires minority slot >= 2 games AND >= 15% of flash games to prevent 1/19 misclick false alarms.
 pub fn audit_flash_positions(spells: &[(u32, u32)]) -> FlashAudit {
@@ -382,13 +592,13 @@ pub fn audit_flash_positions(spells: &[(u32, u32)]) -> FlashAudit {
     }
 }
 
-/// Aggregate up to 10 recent same-mode matches (ordered newest -> oldest) with recency decay,
-/// Bayesian shrinkage, and zero-deadzone 3-layer classification.
+/// Aggregate up to 20 recent same-mode matches (ordered newest -> oldest) with gentle recency decay,
+/// Bayesian shrinkage, and zero-deadzone 3-layer classification (NGA Score).
 pub fn aggregate_player_score(
     matches: &[SingleMatchScore],
     flash_spells: &[(u32, u32)],
 ) -> AggregatedPlayerEval {
-    let window = &matches[..matches.len().min(10)];
+    let window = &matches[..matches.len().min(20)];
     let n = window.len();
     let flash_audit = audit_flash_positions(flash_spells);
     let lcu_degraded_games = window.iter().filter(|m| m.lcu_shield_degraded).count();
@@ -416,7 +626,7 @@ pub fn aggregate_player_score(
     let mut turret_sum = 0.0;
 
     for (idx, m) in window.iter().enumerate() {
-        let w = 0.95_f64.powi(idx as i32);
+        let w = 0.97_f64.powi(idx as i32);
         w_sum += w;
         score_sum += w * m.final_score;
         win_sum += w * if m.win { 1.0 } else { 0.0 };
@@ -539,6 +749,10 @@ mod tests {
             spell2_id: 4,
             role_blend: role,
             data_source: src,
+            cs: 160,
+            vision_score: 22.0,
+            damage_to_objectives: 6500.0,
+            team_position: String::new(),
         }
     }
 
@@ -627,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_truncates_consistently_to_latest_10_matches() {
+    fn aggregate_truncates_consistently_to_latest_20_matches() {
         let m = SingleMatchScore {
             performance_score: 75.0,
             final_score: 75.0,
@@ -639,9 +853,45 @@ mod tests {
             lcu_shield_degraded: true,
             win: true,
         };
-        let eval = aggregate_player_score(&vec![m; 15], &[]);
-        assert_eq!(eval.sample_count, 10);
-        assert_eq!(eval.lcu_degraded_games, 10);
+        let eval = aggregate_player_score(&vec![m; 25], &[]);
+        assert_eq!(eval.sample_count, 20);
+        assert_eq!(eval.lcu_degraded_games, 20);
         assert!(!eval.low_confidence);
+    }
+
+    #[test]
+    fn sr_engine_rewards_high_vision_support_without_cs() {
+        let sup_role = RoleBlend { carry: 0.0, tank_frontline: 0.0, engage_support: 0.15, enchanter_support: 0.85, bruiser: 0.0 };
+        let carry_role = RoleBlend { carry: 1.0, tank_frontline: 0.0, engage_support: 0.0, enchanter_support: 0.0, bruiser: 0.0 };
+
+        let mut lulu = mk_player("lulu", 100, true, 1, 2, 22, 9500.0, 12000.0, 9000.0, 26.0, Some(12.0), Some(3800.0), Some(11000.0), sup_role, DataSourceKind::SgpFull);
+        lulu.game_duration_sec = 1800; // 30m
+        lulu.cs = 18; // Support has near-zero CS
+        lulu.vision_score = 72.0; // 2.4 vision/min
+        lulu.team_position = "UTILITY".to_string();
+
+        let mut adc = mk_player("adc", 100, true, 12, 3, 10, 38000.0, 15000.0, 7000.0, 8.0, Some(2.0), Some(0.0), Some(0.0), carry_role, DataSourceKind::SgpFull);
+        adc.game_duration_sec = 1800;
+        adc.cs = 255; // 8.5 cs/min
+        adc.vision_score = 26.0;
+        adc.damage_to_objectives = 14000.0;
+        adc.team_position = "BOTTOM".to_string();
+
+        let mut e1 = adc.clone();
+        e1.puuid = "e1".to_string();
+        e1.team_id = 200;
+        e1.win = false;
+        e1.kills = 4;
+        e1.deaths = 7;
+        e1.assists = 4;
+        e1.cs = 175;
+        let players = vec![lulu.clone(), adc.clone(), e1.clone(), e1.clone()];
+
+        let sup_score = score_match_for_queue(420, &lulu, &players).unwrap();
+        let adc_score = score_match_for_queue(420, &adc, &players).unwrap();
+        assert_eq!(sup_score.dominant_role, "软辅");
+        assert_eq!(adc_score.dominant_role, "下路");
+        assert!(sup_score.final_score >= 80.0, "High-vision/shield SR support should score >= 80, got {}", sup_score.final_score);
+        assert!(adc_score.final_score >= 82.0, "High-CS/dmg SR ADC should score >= 82, got {}", adc_score.final_score);
     }
 }

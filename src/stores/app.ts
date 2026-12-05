@@ -10,7 +10,7 @@ import type {
   WindowModeCheck,
 } from "@/types/ipc";
 
-export type MainTab = "match-history" | "ongoing-game" | "settings";
+export type MainTab = "match-history" | "ongoing-game" | "hex-data" | "settings";
 
 export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
   opacity: 0.86,

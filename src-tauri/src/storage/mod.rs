@@ -34,6 +34,14 @@ pub struct NormalizedParticipant {
     pub spell2_id: u32,
     pub items: [u32; 7],
     pub augments: Vec<u32>,
+    #[serde(default)]
+    pub cs: u32,
+    #[serde(default)]
+    pub vision_score: f64,
+    #[serde(default)]
+    pub damage_to_objectives: f64,
+    #[serde(default)]
+    pub team_position: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -473,6 +481,10 @@ mod tests {
                 spell2_id: 4,
                 items: [3504, 3157, 3020, 0, 0, 0, 0],
                 augments: vec![101, 202],
+                cs: 42,
+                vision_score: 0.0,
+                damage_to_objectives: 1200.0,
+                team_position: String::new(),
             }],
         }
     }
