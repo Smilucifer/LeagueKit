@@ -87,7 +87,7 @@ async function onSearchSubmit() {
 
 <template>
   <div
-    class="mac-shell grid h-screen w-screen overflow-hidden transition-[grid-template-columns] duration-200 ease-out"
+    class="mac-shell grid h-screen w-screen overflow-hidden"
     :style="{
       gridTemplateColumns: store.sidebarCollapsed ? '72px minmax(0,1fr)' : '212px minmax(0,1fr)',
     }"

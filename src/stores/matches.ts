@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, nextTick, ref } from "vue";
+import { computed, markRaw, nextTick, ref, shallowRef, triggerRef } from "vue";
 import { safeInvoke, safeListen } from "@/lib/tauri";
 import type {
   AugmentCatalogItem,
@@ -19,8 +19,9 @@ export type DetailSubTab = "overview" | "table" | "events" | "builds" | "timelin
 export interface TabUiSnapshot {
   scrollTop: number;
   expandedGameId: number | null;
-  expandedSubTab: DetailSubTab;
   queueFilter: QueueFilter;
+  page: number;
+  pageSize: number;
 }
 
 const SPELL_ID_MAP: Record<number, string> = {
@@ -35,18 +36,21 @@ const SPELL_ID_MAP: Record<number, string> = {
   14: "SummonerDot",
   21: "SummonerBarrier",
   32: "SummonerSnowball",
-  39: "SummonerSnowball",
+  39: "SummonerSnowURFSnowball_Mark",
+  2201: "SummonerCherryHold",
+  2202: "SummonerCherryFlash",
 };
 
 export const useMatchesStore = defineStore("matches", () => {
-  const ddragon = ref<DDragonCatalog>({
+  // shallowRef avoids deep Proxy overhead on large static catalogs & 300+ match lists
+  const ddragon = shallowRef<DDragonCatalog>({
     version: "16.23.1",
     champions: {},
     items: {},
   });
   const ddragonLoaded = ref(false);
 
-  const hexData = ref<HexDataSnapshot>({
+  const hexData = shallowRef<HexDataSnapshot>({
     dtstatdate: "",
     fetchedAtMs: 0,
     catalog: {},
@@ -61,17 +65,18 @@ export const useMatchesStore = defineStore("matches", () => {
   const activePuuid = ref<string | null>(null);
   const queueFilter = ref<QueueFilter>("kiwi");
 
-  // Per-tab persisted UI state (scroll position, expanded game & detail sub-tab, queue filter)
+  // Per-tab UI state (scrollTop, expandedGameId, queueFilter, pagination)
   const tabUiState = ref<Record<string, TabUiSnapshot>>({});
+  // Isolated detail sub-tab state so switching overview/table/events/builds/timeline NEVER re-renders MatchHistoryView!
+  const detailSubTabs = ref<Record<string, DetailSubTab>>({});
 
-  const overviews = ref<Record<string, PlayerMatchOverview>>({});
+  const overviews = shallowRef<Record<string, PlayerMatchOverview>>({});
   const displayLimits = ref<Record<string, number>>({});
   const loadingKeys = ref<Record<string, boolean>>({});
   const loadingMoreKeys = ref<Record<string, boolean>>({});
   const errorKeys = ref<Record<string, string | null>>({});
 
-  // On-demand match timeline cache (keyed by gameId)
-  const timelines = ref<Record<number, MatchTimelinePayload>>({});
+  const timelines = shallowRef<Record<number, MatchTimelinePayload>>({});
   const timelineLoading = ref<Record<number, boolean>>({});
   const timelineErrors = ref<Record<number, string | null>>({});
 
@@ -110,35 +115,42 @@ export const useMatchesStore = defineStore("matches", () => {
     return errorKeys.value[currentKey.value] ?? null;
   });
 
+  function ensureUiState(puuid: string): TabUiSnapshot {
+    if (!tabUiState.value[puuid]) {
+      tabUiState.value[puuid] = {
+        scrollTop: 0,
+        expandedGameId: null,
+        queueFilter: queueFilter.value,
+        page: 1,
+        pageSize: 20,
+      };
+    }
+    return tabUiState.value[puuid];
+  }
+
   const currentUiState = computed<TabUiSnapshot>(() => {
     const p = activePuuid.value;
     if (!p) {
-      return { scrollTop: 0, expandedGameId: null, expandedSubTab: "overview", queueFilter: queueFilter.value };
+      return { scrollTop: 0, expandedGameId: null, queueFilter: queueFilter.value, page: 1, pageSize: 20 };
     }
-    if (!tabUiState.value[p]) {
-      tabUiState.value[p] = {
-        scrollTop: 0,
-        expandedGameId: null,
-        expandedSubTab: "overview",
-        queueFilter: queueFilter.value,
-      };
-    }
-    return tabUiState.value[p];
+    return ensureUiState(p);
   });
+
+  function getDetailSubTab(puuid: string): DetailSubTab {
+    return detailSubTabs.value[puuid] ?? "overview";
+  }
+
+  function setDetailSubTab(puuid: string, subTab: DetailSubTab) {
+    detailSubTabs.value[puuid] = subTab;
+  }
 
   function saveCurrentScroll() {
     const p = activePuuid.value;
     if (!p) return;
     const el = document.getElementById("main-scroll-canvas");
-    const prev = tabUiState.value[p] ?? {
-      scrollTop: 0,
-      expandedGameId: null,
-      expandedSubTab: "overview" as DetailSubTab,
-      queueFilter: queueFilter.value,
-    };
+    const prev = ensureUiState(p);
     prev.scrollTop = el ? el.scrollTop : prev.scrollTop;
     prev.queueFilter = queueFilter.value;
-    tabUiState.value[p] = prev;
   }
 
   function restoreTabScroll(puuid: string) {
@@ -152,18 +164,29 @@ export const useMatchesStore = defineStore("matches", () => {
     });
   }
 
-  function setExpandedGame(gameId: number | null, subTab?: DetailSubTab) {
+  function setExpandedGame(gameId: number | null) {
     const p = activePuuid.value;
     if (!p) return;
-    const cur = currentUiState.value;
-    cur.expandedGameId = gameId;
-    if (subTab) cur.expandedSubTab = subTab;
+    ensureUiState(p).expandedGameId = gameId;
   }
 
-  function setExpandedSubTab(subTab: DetailSubTab) {
+  function setPage(nextPage: number) {
     const p = activePuuid.value;
     if (!p) return;
-    currentUiState.value.expandedSubTab = subTab;
+    const st = ensureUiState(p);
+    st.page = Math.max(1, nextPage);
+    st.expandedGameId = null;
+    const el = document.getElementById("main-scroll-canvas");
+    if (el) el.scrollTop = 0;
+  }
+
+  function setPageSize(size: number) {
+    const p = activePuuid.value;
+    if (!p) return;
+    const st = ensureUiState(p);
+    st.pageSize = size;
+    st.page = 1;
+    st.expandedGameId = null;
   }
 
   async function ensureDDragon() {
@@ -181,7 +204,7 @@ export const useMatchesStore = defineStore("matches", () => {
   async function loadDDragonMeta() {
     const meta = await safeInvoke<DDragonCatalog>("get_ddragon_meta");
     if (meta && Object.keys(meta.champions).length > 0) {
-      ddragon.value = meta;
+      ddragon.value = markRaw(meta);
       ddragonLoaded.value = true;
     }
   }
@@ -205,7 +228,7 @@ export const useMatchesStore = defineStore("matches", () => {
       await ensureDDragon();
       const snap = await safeInvoke<HexDataSnapshot>("get_hex_data", { forceRefresh });
       if (snap) {
-        hexData.value = snap;
+        hexData.value = markRaw(snap);
         if (snap.augments.length > 0 || Object.keys(snap.catalog).length > 0) {
           hexLoaded.value = true;
         }
@@ -225,7 +248,8 @@ export const useMatchesStore = defineStore("matches", () => {
         platformMatchId: platformMatchId || null,
       });
       if (res) {
-        timelines.value[gameId] = res;
+        timelines.value[gameId] = markRaw(res);
+        triggerRef(timelines);
       }
     } catch (err) {
       timelineErrors.value[gameId] = err instanceof Error ? err.message : String(err);
@@ -352,6 +376,7 @@ export const useMatchesStore = defineStore("matches", () => {
     if (idx === -1 || tabs.value[idx].isSelf) return;
     tabs.value.splice(idx, 1);
     delete tabUiState.value[puuid];
+    delete detailSubTabs.value[puuid];
     if (activePuuid.value === puuid) {
       const next = tabs.value[Math.max(0, idx - 1)] ?? tabs.value[0] ?? null;
       activePuuid.value = next ? next.puuid : null;
@@ -385,9 +410,10 @@ export const useMatchesStore = defineStore("matches", () => {
   function setQueueFilter(next: QueueFilter) {
     queueFilter.value = next;
     if (activePuuid.value) {
-      const cur = currentUiState.value;
+      const cur = ensureUiState(activePuuid.value);
       cur.queueFilter = next;
       cur.expandedGameId = null;
+      cur.page = 1;
       const key = activePuuid.value + ":" + next;
       if (!overviews.value[key]) {
         void syncPlayer(activePuuid.value, next, false);
@@ -402,7 +428,7 @@ export const useMatchesStore = defineStore("matches", () => {
     errorKeys.value[key] = null;
     try {
       await Promise.all([ensureDDragon(), ensureHexData(false)]);
-      const limit = displayLimits.value[key] ?? 80;
+      const limit = displayLimits.value[key] ?? 200;
       const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
         puuid,
         queueFilter: queue,
@@ -411,7 +437,8 @@ export const useMatchesStore = defineStore("matches", () => {
         displayLimit: limit,
       });
       if (res) {
-        overviews.value[key] = res;
+        overviews.value[key] = markRaw(res);
+        triggerRef(overviews);
         const firstMe = res.matches[0]?.me;
         const tab = tabs.value.find((t) => t.puuid === puuid);
         if (tab && firstMe) {
@@ -426,7 +453,7 @@ export const useMatchesStore = defineStore("matches", () => {
     }
   }
 
-  async function collectMoreMatches(pages = 4) {
+  async function collectMoreMatches(pages = 5) {
     if (!activePuuid.value) return;
     const puuid = activePuuid.value;
     const queue = queueFilter.value;
@@ -435,7 +462,7 @@ export const useMatchesStore = defineStore("matches", () => {
     const cur = overviews.value[key];
     const batchSize = pages * 40;
     const currentStored = cur ? cur.totalStoredInQueue : 0;
-    const nextLimit = Math.min(1000, Math.max((displayLimits.value[key] ?? 80) + batchSize, currentStored + batchSize));
+    const nextLimit = Math.min(1000, Math.max((displayLimits.value[key] ?? 200) + batchSize, currentStored + batchSize));
     loadingMoreKeys.value[key] = true;
     try {
       const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
@@ -448,7 +475,8 @@ export const useMatchesStore = defineStore("matches", () => {
       });
       if (res) {
         displayLimits.value[key] = nextLimit;
-        overviews.value[key] = res;
+        overviews.value[key] = markRaw(res);
+        triggerRef(overviews);
       }
     } catch (err) {
       errorKeys.value[key] = err instanceof Error ? err.message : String(err);
@@ -485,14 +513,17 @@ export const useMatchesStore = defineStore("matches", () => {
 
   async function savePlayerNote(puuid: string, note: string) {
     await safeInvoke("save_player_note", { puuid, note });
+    let touched = false;
     for (const key of Object.keys(overviews.value)) {
       if (key.startsWith(puuid + ":")) {
-        overviews.value[key] = {
+        overviews.value[key] = markRaw({
           ...overviews.value[key],
           playerNote: note.trim() ? note.trim() : null,
-        };
+        });
+        touched = true;
       }
     }
+    if (touched) triggerRef(overviews);
   }
 
   return {
@@ -529,7 +560,10 @@ export const useMatchesStore = defineStore("matches", () => {
     selectPlayerTab,
     setQueueFilter,
     setExpandedGame,
-    setExpandedSubTab,
+    setPage,
+    setPageSize,
+    getDetailSubTab,
+    setDetailSubTab,
     saveCurrentScroll,
     syncPlayer,
     collectMoreMatches,

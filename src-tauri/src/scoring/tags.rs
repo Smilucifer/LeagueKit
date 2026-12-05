@@ -12,7 +12,9 @@ use crate::storage::NormalizedParticipant;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const MAX_TAGS_PER_PLAYER: usize = 5;
+/// Cap applied strictly on the 10-player Ongoing Game board (excluding premade/tier/flash).
+/// Personal profile pages display ALL triggered tags sorted by priority.
+pub const ONGOING_GAME_MAX_FUN_TAGS: usize = 5;
 const MIN_VALID_SAMPLES: usize = 8;
 
 /// Known Grievous Wounds component & completed item base IDs (fallback when DDragon is uncached).
@@ -810,7 +812,6 @@ pub fn compute_player_fun_tags(
 
 fn finalize_tags(mut cands: Vec<CandidateTag>) -> Vec<PlayerFunTag> {
     cands.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.tag.id.cmp(&b.tag.id)));
-    cands.truncate(MAX_TAGS_PER_PLAYER);
     cands.into_iter().map(|c| c.tag).collect()
 }
 
@@ -966,11 +967,14 @@ mod tests {
         }
 
         let tags = compute_player_fun_tags("kiwi", &games, &[], &catalog, &hex);
-        assert_eq!(tags.len(), 5, "must cap at 5 tags, got {:?}", tags);
+        assert!(tags.len() >= 6, "personal profile must return all triggered tags, got {:?}", tags);
         assert_eq!(tags[0].id, "pentakill");
         assert!(tags.iter().any(|t| t.id == "hot_streak"));
         assert!(tags.iter().any(|t| t.id == "hex_blessed"));
         assert!(tags.iter().any(|t| t.id == "collector"));
+        assert!(tags.iter().any(|t| t.id == "hubris_stacker"));
+        assert!(tags.iter().any(|t| t.id == "team_conscience"));
+        assert!(tags.iter().any(|t| t.id == "mana_anxiety"));
     }
 
     #[test]

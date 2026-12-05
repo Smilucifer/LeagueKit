@@ -1,18 +1,17 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #111114;
-  --sidebar-bg: #161619;
+  --bg: #101013;
+  --sidebar-bg: #151518;
   --surface: #1b1b1f;
   --surface-elevated: #222227;
   --well: #141418;
-  --hud-bg: rgba(17, 17, 20, 0.92);
+  --hud-bg: rgba(16, 16, 19, 0.94);
   --hairline: rgba(255, 255, 255, 0.08);
   --hairline-strong: rgba(255, 255, 255, 0.14);
-  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --text: #f4f4f6;
-  --text-2: #a1a1aa;
-  --muted: #71717a;
+  --text: rgba(255, 255, 255, 0.92);
+  --text-2: rgba(255, 255, 255, 0.68);
+  --muted: rgba(255, 255, 255, 0.48);
   --accent: #4ade80;
   --mint: #5eead4;
   --sky: #38bdf8;
@@ -20,8 +19,8 @@
   --win: #3b82f6;
   --loss: #f43f5e;
   --warn: #ffd60a;
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
-  --font-num: "SF Pro Display", "Bahnschrift", "DIN Alternate", "Segoe UI Variable", sans-serif;
+  /* Crisp Windows ClearType native font stack (matches LeagueAkari sharpness, avoids Bahnschrift blur) */
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
 }
 
 * {
@@ -36,9 +35,9 @@ body,
   width: 100%;
   height: 100%;
   font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--text);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
   user-select: none;
 }
 
@@ -55,11 +54,10 @@ html[data-surface^="overlay-"] body {
 }
 
 .num {
-  font-family: var(--font-num);
   font-variant-numeric: tabular-nums;
 }
 
-/* Pure Obsidian Dark Materials (LeagueAkari-inspired neutral charcoal) */
+/* Pure Obsidian Neutral Dark Materials (zero backdrop-filter blur -> 60fps Windows resize) */
 .mac-shell {
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
@@ -70,48 +68,49 @@ html[data-surface^="overlay-"] body {
 }
 
 .mac-titlebar {
-  background: rgba(17, 17, 20, 0.88);
+  background: #141418;
   border-bottom: 1px solid var(--hairline);
-  backdrop-filter: blur(16px);
 }
 
 .mac-card {
   background: var(--surface);
   border: 1px solid var(--hairline);
-  border-radius: 12px;
-  box-shadow: var(--specular), 0 8px 24px -16px rgba(0, 0, 0, 0.72);
+  border-radius: 10px;
 }
 
 .mac-well {
   background: var(--well);
   border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 9px;
+  border-radius: 8px;
 }
 
 /* LeagueAkari Subtle Outcome Card Washes */
 .match-card-win {
-  background: linear-gradient(90deg, rgba(37, 99, 235, 0.16) 0%, rgba(27, 27, 31, 0.98) 58%);
-  border-color: rgba(59, 130, 246, 0.28);
+  background: linear-gradient(90deg, rgba(37, 99, 235, 0.16) 0%, #1b1b1f 55%);
+  border-color: rgba(59, 130, 246, 0.30);
+  contain: layout style;
 }
 
 .match-card-loss {
-  background: linear-gradient(90deg, rgba(190, 18, 60, 0.16) 0%, rgba(27, 27, 31, 0.98) 58%);
-  border-color: rgba(244, 63, 94, 0.28);
+  background: linear-gradient(90deg, rgba(190, 18, 60, 0.16) 0%, #1b1b1f 55%);
+  border-color: rgba(244, 63, 94, 0.30);
+  contain: layout style;
 }
 
 .match-card-remake {
-  background: linear-gradient(90deg, rgba(113, 113, 122, 0.16) 0%, rgba(27, 27, 31, 0.98) 58%);
+  background: linear-gradient(90deg, rgba(113, 113, 122, 0.16) 0%, #1b1b1f 55%);
   border-color: rgba(161, 161, 170, 0.22);
+  contain: layout style;
 }
 
-/* Segmented Tabs (fixes .mac-segmented > button & .is-active + .mac-seg-btn.active) */
+/* Segmented Tabs */
 .mac-segmented {
   display: inline-flex;
   align-items: center;
   gap: 3px;
   padding: 3px;
-  border-radius: 9px;
-  background: #131317;
+  border-radius: 8px;
+  background: #141418;
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
@@ -119,29 +118,28 @@ html[data-surface^="overlay-"] body {
 .mac-seg-btn {
   border: 1px solid transparent;
   background: transparent;
-  border-radius: 6.5px;
+  border-radius: 6px;
   padding: 5px 12px;
   font-size: 12px;
   font-weight: 500;
-  line-height: 1.2;
-  color: #a1a1aa;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  line-height: 1.25;
+  color: rgba(255, 255, 255, 0.65);
+  transition: background-color 120ms ease, color 120ms ease;
   cursor: pointer;
 }
 
 .mac-segmented > button:hover,
 .mac-seg-btn:hover {
-  color: #f4f4f6;
-  background: rgba(255, 255, 255, 0.05);
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .mac-segmented > button.is-active,
 .mac-seg-btn.active {
-  background: #27272d;
-  border-color: rgba(255, 255, 255, 0.12);
+  background: #28282f;
+  border-color: rgba(255, 255, 255, 0.14);
   color: #ffffff;
   font-weight: 600;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 
 /* Refined Range Slider */
@@ -163,18 +161,13 @@ input[type="range"].mac-range::-webkit-slider-thumb {
   border-radius: 999px;
   background: #f8fafc;
   border: 0.5px solid rgba(0, 0, 0, 0.25);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
-  transition: transform 120ms ease;
+  cursor: pointer;
 }
 
-input[type="range"].mac-range::-webkit-slider-thumb:hover {
-  transform: scale(1.1);
-}
-
-/* Ultra-thin Overlay Scrollbar */
+/* Crisp Thin Scrollbar */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -182,10 +175,10 @@ input[type="range"].mac-range::-webkit-slider-thumb:hover {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.30);
 }
