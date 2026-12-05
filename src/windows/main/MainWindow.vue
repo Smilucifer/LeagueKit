@@ -92,52 +92,38 @@ async function onSearchSubmit() {
       gridTemplateColumns: store.sidebarCollapsed ? '72px minmax(0,1fr)' : '212px minmax(0,1fr)',
     }"
   >
-    <!-- macOS Vibrancy Sidebar with Integrated Traffic Lights -->
+    <!-- Unified Dark Graphite Sidebar -->
     <aside class="mac-sidebar flex flex-col">
       <div
         data-tauri-drag-region
-        class="flex h-12 shrink-0 items-center px-3.5"
-        :class="store.sidebarCollapsed ? 'justify-center px-2' : 'justify-between'"
+        class="flex h-12 shrink-0 items-center px-3"
+        :class="store.sidebarCollapsed ? 'justify-center px-2' : 'justify-between gap-2'"
         @dblclick="onTitlebarDblClick"
       >
-        <div data-no-drag class="group flex items-center gap-2" @mousedown.stop @dblclick.stop>
-          <button
-            type="button"
-            title="隐藏到托盘"
-            class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#e0443e]/60 bg-[#ff5f57] transition-transform active:scale-90"
-            @click="closeMainWindow"
+        <div class="flex min-w-0 items-center gap-2.5">
+          <div
+            class="grid h-7 w-7 shrink-0 place-items-center rounded-[9px] border border-white/12 bg-gradient-to-b from-[#253042] to-[#171d29] shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_4px_10px_rgba(0,0,0,0.35)]"
           >
-            <svg class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100" viewBox="0 0 8 8" fill="none">
-              <path d="M1.8 1.8L6.2 6.2M6.2 1.8L1.8 6.2" stroke="rgba(77,0,0,0.78)" stroke-width="1.25" stroke-linecap="round" />
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2L20 6.8V17.2L12 22L4 17.2V6.8L12 2Z" stroke="#5EEAD4" stroke-width="2" />
+              <circle cx="12" cy="12" r="3" fill="#F5C97A" />
             </svg>
-          </button>
-          <button
-            type="button"
-            title="最小化"
-            class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#dea123]/60 bg-[#febc2e] transition-transform active:scale-90"
-            @click="minimizeMainWindow"
-          >
-            <svg class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100" viewBox="0 0 8 8" fill="none">
-              <path d="M1.6 4H6.4" stroke="rgba(110,66,0,0.82)" stroke-width="1.25" stroke-linecap="round" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            title="最大化 / 还原"
-            class="grid h-3 w-3 cursor-pointer place-items-center rounded-full border border-[#1aab29]/60 bg-[#28c840] transition-transform active:scale-90"
-            @click="toggleMaximizeMainWindow"
-          >
-            <svg class="h-2 w-2 opacity-0 transition-opacity group-hover:opacity-100" viewBox="0 0 8 8" fill="none">
-              <path d="M2 5.8V2.6H5.2M6 2.2V5.4H2.8" stroke="rgba(0,75,14,0.8)" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
+          </div>
+          <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
+            <div class="flex items-center gap-1.5">
+              <span class="truncate text-[13px] font-semibold tracking-tight text-white">LeagueKit</span>
+              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[9px] font-medium text-[#9aa5b8]">v2</span>
+            </div>
+            <div class="mt-0.5 text-[9.5px] text-[#6d788b]">KIWI &amp; Rift Companion</div>
+          </div>
         </div>
 
         <button
           v-if="!store.sidebarCollapsed"
+          data-no-drag
           type="button"
           title="收起侧栏"
-          class="grid h-7 w-7 cursor-pointer place-items-center rounded-lg text-[#8c96a8] transition-colors hover:bg-white/[0.07] hover:text-white"
+          class="grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-lg text-[#8c96a8] transition-colors hover:bg-white/[0.07] hover:text-white"
           @mousedown.stop
           @dblclick.stop
           @click="store.sidebarCollapsed = true"
@@ -146,37 +132,15 @@ async function onSearchSubmit() {
         </button>
       </div>
 
-      <!-- Brand Identity -->
-      <div class="px-3 pb-3 pt-1">
-        <div
-          class="flex items-center gap-2.5 px-1.5"
-          :class="store.sidebarCollapsed ? 'flex-col gap-2 px-0' : ''"
+      <div v-if="store.sidebarCollapsed" class="flex justify-center pb-2">
+        <button
+          type="button"
+          title="展开侧栏"
+          class="grid h-7 w-7 cursor-pointer place-items-center rounded-lg text-[#8c96a8] transition-colors hover:bg-white/[0.07] hover:text-white"
+          @click="store.sidebarCollapsed = false"
         >
-          <div
-            class="grid h-8 w-8 shrink-0 place-items-center rounded-[10px] border border-white/12 bg-gradient-to-b from-[#253042] to-[#171d29] shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_4px_10px_rgba(0,0,0,0.35)]"
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
-              <path d="M12 2L20 6.8V17.2L12 22L4 17.2V6.8L12 2Z" stroke="#5EEAD4" stroke-width="2" />
-              <circle cx="12" cy="12" r="3" fill="#F5C97A" />
-            </svg>
-          </div>
-          <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
-            <div class="flex items-center gap-1.5">
-              <span class="truncate text-[13.5px] font-semibold tracking-tight text-white">LeagueKit</span>
-              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[9px] font-medium text-[#9aa5b8]">v2</span>
-            </div>
-            <div class="mt-0.5 text-[10px] text-[#6d788b]">KIWI &amp; Rift Companion</div>
-          </div>
-          <button
-            v-else
-            type="button"
-            title="展开侧栏"
-            class="grid h-7 w-7 cursor-pointer place-items-center rounded-lg text-[#8c96a8] transition-colors hover:bg-white/[0.07] hover:text-white"
-            @click="store.sidebarCollapsed = false"
-          >
-            <PanelLeft class="h-4 w-4" />
-          </button>
-        </div>
+          <PanelLeft class="h-4 w-4" />
+        </button>
       </div>
 
       <div
@@ -273,7 +237,7 @@ async function onSearchSubmit() {
     <div class="flex min-w-0 flex-col overflow-hidden">
       <header
         data-tauri-drag-region
-        class="mac-titlebar flex h-12 shrink-0 items-center justify-between gap-3 px-4"
+        class="mac-titlebar flex h-12 shrink-0 items-center justify-between gap-3 pl-4 pr-0"
         @dblclick="onTitlebarDblClick"
       >
         <!-- Left: Multi-Player Tab Strip (on Match History) or View Title -->
@@ -411,6 +375,41 @@ async function onSearchSubmit() {
             <RefreshCw class="h-3 w-3" />
             刷新
           </button>
+
+          <!-- Windows Standard Top-Right Window Controls (Minimize / Maximize / Close) -->
+          <span class="ml-1 h-4 w-px bg-white/10" />
+          <div class="flex h-12 items-stretch">
+            <button
+              type="button"
+              title="最小化"
+              class="grid h-12 w-11 cursor-pointer place-items-center text-[#9aa5b8] transition-colors hover:bg-white/[0.08] hover:text-white active:bg-white/[0.12]"
+              @click="minimizeMainWindow"
+            >
+              <svg class="h-2.5 w-2.5" viewBox="0 0 10 10" fill="none">
+                <path d="M1 5H9" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              title="最大化 / 还原"
+              class="grid h-12 w-11 cursor-pointer place-items-center text-[#9aa5b8] transition-colors hover:bg-white/[0.08] hover:text-white active:bg-white/[0.12]"
+              @click="toggleMaximizeMainWindow"
+            >
+              <svg class="h-2.5 w-2.5" viewBox="0 0 10 10" fill="none">
+                <rect x="1.25" y="1.25" width="7.5" height="7.5" rx="1" stroke="currentColor" stroke-width="1.1" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              title="隐藏到托盘"
+              class="grid h-12 w-11 cursor-pointer place-items-center text-[#9aa5b8] transition-colors hover:bg-[#e81123] hover:text-white active:bg-[#c50f1f]"
+              @click="closeMainWindow"
+            >
+              <svg class="h-2.5 w-2.5" viewBox="0 0 10 10" fill="none">
+                <path d="M1.5 1.5L8.5 8.5M8.5 1.5L1.5 8.5" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
         </div>
       </header>
 
