@@ -2,6 +2,13 @@
 import { computed } from "vue";
 import { useMatchesStore } from "@/stores/matches";
 import { computeSingleMatchPills } from "@/lib/matchTags";
+import {
+  augmentBorderClass,
+  augmentTooltip,
+  formatSingleScore,
+  isKiwiQueue,
+  singleMatchScoreColor,
+} from "@/lib/scoreTheme";
 import MatchDetailPanel from "@/components/MatchDetailPanel.vue";
 import type { ScoredMatchItem, ScoredParticipant } from "@/types/ipc";
 import { Sparkles, ChevronDown } from "lucide-vue-next";
@@ -18,7 +25,7 @@ const emit = defineEmits<{
 
 const matchesStore = useMatchesStore();
 
-const isKiwi = computed(() => props.match.queueId === 2400 || props.match.queueId === 3270);
+const isKiwi = computed(() => isKiwiQueue(props.match.queueId));
 const blueTeam = computed<ScoredParticipant[]>(() => props.match.participants.filter((p) => p.teamId === 100));
 const redTeam = computed<ScoredParticipant[]>(() => props.match.participants.filter((p) => p.teamId === 200));
 const pills = computed(() => computeSingleMatchPills(props.match, props.match.me, 5));
@@ -66,33 +73,32 @@ const queueText = computed(() => {
 });
 
 function augBorder(augId: number): string {
-  const meta = matchesStore.augmentMeta(augId);
-  if (!meta) return "border-white/20 bg-[#27272d]";
-  if (meta.level === "kPrismatic") return "border-[#d8b4fe]/75 bg-[#581c87]/35";
-  if (meta.level === "kGold") return "border-[#f5c97a]/70 bg-[#78350f]/35";
-  return "border-[#94a3b8]/60 bg-[#334155]/35";
+  return augmentBorderClass(matchesStore.augmentMeta(augId));
 }
 
 function augTitle(augId: number): string {
-  const meta = matchesStore.augmentMeta(augId);
-  if (!meta) return "海克斯强化 #" + augId;
-  return meta.name + " [" + meta.levelZh + "]\n" + (meta.tooltip || "");
+  return augmentTooltip(augId, matchesStore.augmentMeta(augId));
+}
+
+function openPlayer(p: ScoredParticipant) {
+  if (!p.puuid) return;
+  matchesStore.openPlayerTab(p);
 }
 </script>
 
 <template>
   <div
-    class="overflow-hidden rounded-[9px] border"
+    class="@container overflow-hidden rounded-[9px] border"
     :class="match.isRemake ? 'match-card-remake' : match.me.win ? 'match-card-win' : 'match-card-loss'"
   >
-    <!-- Collapsed Akari-Style Row -->
+    <!-- Collapsed Akari-Style Row: Hero | Spells·Augments·KDA·Damage / Items·Pills | 10-Player Roster | Score | Chevron -->
     <div
-      class="flex cursor-pointer items-center gap-3 px-3.5 py-2.5 hover:bg-white/[0.025]"
+      class="flex cursor-pointer items-center gap-2.5 px-3 py-2 hover:bg-white/[0.025]"
       @click="emit('toggle', match.gameId)"
     >
       <!-- Left: Champ + Outcome + Mode/Time -->
-      <div class="flex w-[150px] shrink-0 flex-col justify-between gap-1">
-        <div class="flex items-center gap-2.5">
+      <div class="flex w-[142px] shrink-0 flex-col justify-between gap-1">
+        <div class="flex items-center gap-2">
           <div class="relative h-11 w-11 shrink-0">
             <img
               v-if="matchesStore.championMeta(match.me.championId)?.iconUrl"
@@ -124,9 +130,9 @@ function augTitle(augId: number): string {
         </div>
       </div>
 
-      <!-- Middle: Top (Spells + Fixed 4-Slot Augments + KDA + Dmg + NGA) / Bottom (Items + Akari Match Pills) -->
+      <!-- Middle-Left: Top (Spells + Fixed 4-Slot Augments + KDA + Damage) / Bottom (Items + Akari Match Pills) -->
       <div class="flex min-w-0 flex-1 flex-col gap-2">
-        <div class="flex items-center gap-3">
+        <div class="flex items-center gap-2.5">
           <!-- 2 Stacked Summoner Spells (Fixed 20px width) -->
           <div class="flex w-[20px] shrink-0 flex-col gap-0.5">
             <img
@@ -170,8 +176,8 @@ function augTitle(augId: number): string {
           </div>
 
           <!-- KDA + KP -->
-          <div class="num w-[92px] shrink-0 text-center leading-tight">
-            <div class="text-[14px] font-bold text-white">
+          <div class="num w-[88px] shrink-0 text-center leading-tight">
+            <div class="text-[13.5px] font-bold text-white">
               {{ match.me.kills }} / <span class="text-[#fb7185]">{{ match.me.deaths }}</span> / {{ match.me.assists }}
             </div>
             <div class="mt-0.5 text-[11.5px] text-white/65">
@@ -180,37 +186,16 @@ function augTitle(augId: number): string {
           </div>
 
           <!-- Damage Share + Total -->
-          <div class="num w-[92px] shrink-0 text-center leading-tight">
-            <div class="text-[14px] font-bold text-white">{{ myDamageSharePct }}%</div>
+          <div class="num w-[90px] shrink-0 text-center leading-tight">
+            <div class="text-[13.5px] font-bold text-white">{{ myDamageSharePct }}%</div>
             <div class="mt-0.5 text-[11.5px] text-white/65">
               {{ Math.round(match.me.damageToChampions).toLocaleString() }} 伤害
-            </div>
-          </div>
-
-          <!-- NGA Score -->
-          <div class="num ml-auto shrink-0 text-right leading-tight">
-            <div
-              class="text-[14.5px] font-bold"
-              :class="
-                !match.me.score
-                  ? 'text-white/45'
-                  : match.me.score.finalScore >= 79
-                    ? 'text-[#f5c97a]'
-                    : match.me.score.finalScore >= 64
-                      ? 'text-[#5eead4]'
-                      : 'text-[#fb7185]'
-              "
-            >
-              {{ match.me.score ? match.me.score.finalScore.toFixed(1) : "—" }}
-            </div>
-            <div class="text-[11px] text-white/60">
-              {{ match.me.score ? match.me.score.dominantRole : "不计分" }}
             </div>
           </div>
         </div>
 
         <!-- Bottom Half: 6 Items + Trinket + Akari Highlight Pills -->
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
           <div class="flex shrink-0 items-center gap-0.5">
             <div
               v-for="(itemId, idx) in match.me.items.slice(0, 7)"
@@ -242,17 +227,33 @@ function augTitle(augId: number): string {
         </div>
       </div>
 
-      <!-- Right: Akari 2-Column Compact 5v5 Mini Roster -->
-      <div class="hidden w-[198px] shrink-0 grid-cols-2 gap-x-2 gap-y-0.5 lg:grid" @click.stop>
-        <div v-for="(team, tIdx) in [blueTeam, redTeam]" :key="tIdx" class="flex min-w-0 flex-col gap-0.5">
+      <!-- Between Damage and Score: Akari 2-Column Compact 5v5 Roster (click name to open player search) -->
+      <div
+        class="hidden w-[212px] shrink-0 grid-cols-2 gap-x-2 border-x border-white/[0.08] px-2.5 @[720px]:grid @[880px]:w-[240px]"
+        @click.stop
+      >
+        <div
+          v-for="(team, tIdx) in [blueTeam, redTeam]"
+          :key="tIdx"
+          class="flex min-w-0 flex-col gap-[2px]"
+        >
           <button
-            v-for="p in team"
-            :key="p.puuid || p.championId + p.gameName"
+            v-for="p in team.slice(0, 5)"
+            :key="p.puuid || `${tIdx}-${p.championId}-${p.gameName}`"
             type="button"
-            class="flex min-w-0 cursor-pointer items-center gap-1 text-left text-[11px] leading-tight hover:text-[#7dd3fc]"
-            :class="p.puuid === activePuuid ? 'font-bold text-white' : 'text-white/65'"
-            :title="p.gameName + (p.tagLine ? '#' + p.tagLine : '')"
-            @click="matchesStore.openPlayerTab(p)"
+            :disabled="!p.puuid"
+            class="group flex min-w-0 items-center gap-1 text-left text-[11px] leading-[1.3] transition-colors disabled:cursor-default"
+            :class="[
+              p.puuid ? 'cursor-pointer hover:text-[#7dd3fc]' : '',
+              p.puuid === activePuuid ? 'font-bold text-white' : 'text-white/68',
+            ]"
+            :title="
+              (p.gameName || '未知') +
+              (p.tagLine ? '#' + p.tagLine : '') +
+              (matchesStore.championMeta(p.championId)?.name ? ' · ' + matchesStore.championMeta(p.championId)!.name : '') +
+              (p.puuid ? '（点击查战绩）' : '')
+            "
+            @click="openPlayer(p)"
           >
             <img
               v-if="matchesStore.championMeta(p.championId)?.iconUrl"
@@ -260,9 +261,36 @@ function augTitle(augId: number): string {
               loading="lazy"
               decoding="async"
               class="h-4 w-4 shrink-0 rounded-[3px] object-cover"
+              :class="
+                p.puuid === activePuuid
+                  ? 'ring-1 ring-[#5eead4]'
+                  : tIdx === 0
+                    ? 'ring-1 ring-[#60a5fa]/35'
+                    : 'ring-1 ring-[#fb7185]/35'
+              "
             />
-            <span class="truncate">{{ p.gameName || "未知" }}</span>
+            <span class="truncate group-hover:underline">{{ p.gameName || "未知" }}</span>
           </button>
+        </div>
+      </div>
+
+      <!-- Right of 10-Player Roster: OP.GG 10-Point Single-Match Score -->
+      <div
+        class="num w-[84px] shrink-0 text-right leading-tight"
+        :title="
+          match.me.score
+            ? '单局评分 ' + formatSingleScore(match.me.score.finalScore) + '（纯表现 ' + match.me.score.performanceScore.toFixed(2) + ' · 评级 ' + match.me.score.matchGrade + '）'
+            : '重开局不计分'
+        "
+      >
+        <div
+          class="text-[14.5px] font-bold"
+          :class="singleMatchScoreColor(match.me.score?.finalScore)"
+        >
+          {{ formatSingleScore(match.me.score?.finalScore) }}
+        </div>
+        <div class="mt-0.5 text-[11.5px] text-white/65">
+          {{ match.me.score ? match.me.score.matchGrade + " · " + match.me.score.dominantRole : "不计分" }}
         </div>
       </div>
 

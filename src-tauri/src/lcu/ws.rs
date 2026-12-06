@@ -53,6 +53,15 @@ pub fn parse_wamp_frame(raw: &str) -> Option<LcuWsEvent> {
     }
 
     if topic == "OnJsonApiEvent_lol-champ-select_v1_session" {
+        let ev_type = payload
+            .get("eventType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if ev_type.eq_ignore_ascii_case("Delete")
+            || payload.get("data").map(|d| d.is_null()).unwrap_or(true)
+        {
+            return None;
+        }
         return Some(LcuWsEvent::ChampSelectUpdated);
     }
 
@@ -62,15 +71,16 @@ pub fn parse_wamp_frame(raw: &str) -> Option<LcuWsEvent> {
 /// Spawn a background task holding one LCU WAMP WebSocket session.
 /// Aborting the returned JoinHandle cleanly terminates the connection.
 pub fn spawn_lcu_ws(
+    conn_id: u64,
     creds: LcuCredentials,
-    tx: mpsc::UnboundedSender<LcuWsEvent>,
+    tx: mpsc::UnboundedSender<(u64, LcuWsEvent)>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let url = format!("wss://127.0.0.1:{}/", creds.port);
         let mut req = match url.into_client_request() {
             Ok(r) => r,
             Err(e) => {
-                let _ = tx.send(LcuWsEvent::Disconnected(format!("ws request error: {e}")));
+                let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("ws request error: {e}"))));
                 return;
             }
         };
@@ -78,7 +88,7 @@ pub fn spawn_lcu_ws(
         let auth_val = match HeaderValue::from_str(&auth_header(&creds.token)) {
             Ok(v) => v,
             Err(e) => {
-                let _ = tx.send(LcuWsEvent::Disconnected(format!("ws auth header error: {e}")));
+                let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("ws auth header error: {e}"))));
                 return;
             }
         };
@@ -91,7 +101,7 @@ pub fn spawn_lcu_ws(
         {
             Ok(c) => c,
             Err(e) => {
-                let _ = tx.send(LcuWsEvent::Disconnected(format!("tls builder error: {e}")));
+                let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("tls builder error: {e}"))));
                 return;
             }
         };
@@ -101,7 +111,7 @@ pub fn spawn_lcu_ws(
             match connect_async_tls_with_config(req, None, false, Some(connector)).await {
                 Ok(pair) => pair,
                 Err(e) => {
-                    let _ = tx.send(LcuWsEvent::Disconnected(format!("ws connect failed: {e}")));
+                    let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("ws connect failed: {e}"))));
                     return;
                 }
             };
@@ -109,19 +119,20 @@ pub fn spawn_lcu_ws(
         let (mut write, mut read) = ws_stream.split();
         for frame in SUBSCRIBE_FRAMES {
             if let Err(e) = write.send(Message::Text(frame.to_string())).await {
-                let _ = tx.send(LcuWsEvent::Disconnected(format!("ws subscribe failed: {e}")));
+                let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("ws subscribe failed: {e}"))));
                 return;
             }
         }
 
-        let _ = tx.send(LcuWsEvent::Connected);
+        let _ = tx.send((conn_id, LcuWsEvent::Connected));
+        let mut sent_disconnect = false;
 
         while let Some(msg) = read.next().await {
             match msg {
                 Ok(Message::Text(txt)) => {
                     if let Some(ev) = parse_wamp_frame(&txt) {
-                        if tx.send(ev).is_err() {
-                            break;
+                        if tx.send((conn_id, ev)).is_err() {
+                            return;
                         }
                     }
                 }
@@ -129,15 +140,20 @@ pub fn spawn_lcu_ws(
                     let _ = write.send(Message::Pong(payload)).await;
                 }
                 Ok(Message::Close(_)) => {
-                    let _ = tx.send(LcuWsEvent::Disconnected("ws closed by LCU".to_string()));
+                    let _ = tx.send((conn_id, LcuWsEvent::Disconnected("ws closed by LCU".to_string())));
+                    sent_disconnect = true;
                     break;
                 }
                 Err(e) => {
-                    let _ = tx.send(LcuWsEvent::Disconnected(format!("ws read error: {e}")));
+                    let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("ws read error: {e}"))));
+                    sent_disconnect = true;
                     break;
                 }
                 _ => {}
             }
+        }
+        if !sent_disconnect {
+            let _ = tx.send((conn_id, LcuWsEvent::Disconnected("ws stream ended".to_string())));
         }
     })
 }

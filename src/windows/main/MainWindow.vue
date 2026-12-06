@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onErrorCaptured, ref, watch } from "vue";
 import {
   Activity,
   Users,
@@ -18,6 +18,7 @@ import {
 } from "@/lib/tauri";
 import { useAppStore, type MainTab } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
+import { formatGameflowPhase } from "@/lib/scoreTheme";
 import MatchHistoryView from "./MatchHistoryView.vue";
 import OngoingGameView from "./OngoingGameView.vue";
 import HexDataView from "./HexDataView.vue";
@@ -38,21 +39,7 @@ const activeTitle = computed(() => {
   return navItems.find((i) => i.id === store.activeTab)?.label ?? "LeagueKit";
 });
 
-const phaseLabel = computed(() => {
-  const map: Record<string, string> = {
-    Disconnected: "未检测到客户端",
-    None: "空闲",
-    Lobby: "大厅中",
-    Matchmaking: "匹配中",
-    ReadyCheck: "对局确认",
-    ChampSelect: "英雄选择中",
-    InProgress: "对局进行中",
-    WaitingForStats: "结算等待中",
-    EndOfGame: "赛后结算",
-    Unknown: "状态未知",
-  };
-  return map[store.connection.phase] ?? store.connection.phase;
-});
+const phaseLabel = computed(() => formatGameflowPhase(store.connection.phase));
 
 watch(
   () => store.connection.summoner,
@@ -64,7 +51,15 @@ watch(
   { immediate: true }
 );
 
+const viewError = ref<string | null>(null);
+
+onErrorCaptured((err) => {
+  viewError.value = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return false;
+});
+
 function selectTab(tab: MainTab) {
+  viewError.value = null;
   store.activeTab = tab;
 }
 
@@ -111,10 +106,10 @@ async function onSearchSubmit() {
           </div>
           <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
             <div class="flex items-center gap-1.5">
-              <span class="truncate text-[13px] font-semibold tracking-tight text-white">LeagueKit</span>
-              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[9px] font-medium text-[#9aa5b8]">v2</span>
+              <span class="truncate text-[13.5px] font-semibold tracking-tight text-white">LeagueKit</span>
+              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[11px] font-medium text-[#9aa5b8]">v1.0.0</span>
             </div>
-            <div class="mt-0.5 text-[9.5px] text-[#6d788b]">KIWI &amp; Rift Companion</div>
+            <div class="mt-0.5 text-[11px] text-[#7c879b]">KIWI &amp; Rift Companion</div>
           </div>
         </div>
 
@@ -344,6 +339,17 @@ async function onSearchSubmit() {
             {{ store.connection.sgpReady ? "SGP" : "LCU" }}
           </span>
 
+          <button
+            v-if="store.inTauri && store.hotkeyStatus?.riotElevated && !store.hotkeyStatus?.selfElevated"
+            type="button"
+            class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-[#f5c97a]/55 bg-[#f5c97a]/15 px-2.5 text-[11px] font-semibold text-[#fde68a] transition-colors hover:bg-[#f5c97a]/25"
+            title="检测到 WeGame / 英雄联盟以管理员权限运行；Windows UIPI 会拦截普通权限软件的局内 F6/F8 热键，点击以管理员重启即可生效"
+            @click="store.relaunchAsAdmin"
+          >
+            <ShieldAlert class="h-3.5 w-3.5" />
+            管理员重启解锁 F6/F8
+          </button>
+
           <span
             v-if="store.windowMode && store.windowMode.found && !store.windowMode.overlayCompatible"
             class="inline-flex items-center gap-1 rounded-full border border-[#ff453a]/35 bg-[#ff453a]/12 px-2 py-0.5 text-[10.5px] font-medium text-[#ff6961]"
@@ -415,7 +421,23 @@ async function onSearchSubmit() {
 
       <!-- Scrollable View Canvas -->
       <main id="main-scroll-canvas" class="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-        <MatchHistoryView v-if="store.activeTab === 'match-history'" />
+        <div
+          v-if="viewError"
+          class="mac-card mx-auto flex max-w-[640px] flex-col gap-3 border-[#fb7185]/40 p-5 text-[13px]"
+        >
+          <div class="font-semibold text-[#fda4af]">当前视图渲染异常</div>
+          <pre class="overflow-x-auto rounded-lg bg-black/40 p-3 text-[12px] text-[#e2e8f0]">{{ viewError }}</pre>
+          <div class="flex gap-2">
+            <button
+              type="button"
+              class="cursor-pointer rounded-lg border border-white/15 bg-white/[0.08] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-white/[0.15]"
+              @click="viewError = null"
+            >
+              重试渲染
+            </button>
+          </div>
+        </div>
+        <MatchHistoryView v-else-if="store.activeTab === 'match-history'" />
         <OngoingGameView v-else-if="store.activeTab === 'ongoing-game'" />
         <HexDataView v-else-if="store.activeTab === 'hex-data'" />
         <SettingsView v-else />

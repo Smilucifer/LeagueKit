@@ -3,7 +3,14 @@ import { computed, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
 import MatchRowCard from "@/components/MatchRowCard.vue";
-import type { FunTagTone, MainTier, QueueFilter, QueueRankBrief } from "@/types/ipc";
+import {
+  aggregateScoreColor,
+  formatAggregateScore,
+  formatSingleScore,
+  singleMatchScoreColor,
+  tierBadge,
+} from "@/lib/scoreTheme";
+import type { FunTagTone, QueueFilter, QueueRankBrief } from "@/types/ipc";
 import {
   Sparkles,
   Database,
@@ -89,19 +96,6 @@ function funTagDotClass(tone: FunTagTone): string {
   return "bg-[#d8b4fe]";
 }
 
-function tierBadge(tier: MainTier): { label: string; cls: string } {
-  switch (tier) {
-    case "topHorse":
-      return { label: "上等马", cls: "border-[#f5c97a]/45 bg-[#f5c97a]/14 text-[#fcd34d]" };
-    case "midHorse":
-      return { label: "中等马", cls: "border-[#38bdf8]/40 bg-[#38bdf8]/12 text-[#7dd3fc]" };
-    case "lowHorse":
-      return { label: "下等马", cls: "border-[#f43f5e]/45 bg-[#f43f5e]/12 text-[#fda4af]" };
-    default:
-      return { label: "样本不足", cls: "border-white/15 bg-white/[0.05] text-white/65" };
-  }
-}
-
 function rankWinRate(q: QueueRankBrief | null | undefined): string {
   if (!q || q.wins + q.losses === 0) return "";
   return Math.round((q.wins / (q.wins + q.losses)) * 100) + "%";
@@ -117,11 +111,18 @@ function switchQueue(q: QueueFilter) {
 
 async function commitNote() {
   if (!player.value) return;
-  await matchesStore.savePlayerNote(player.value.puuid, noteDraft.value);
-  noteSavedFlash.value = true;
-  setTimeout(() => {
-    noteSavedFlash.value = false;
-  }, 1800);
+  const trimmed = noteDraft.value.trim();
+  const prev = (overview.value?.playerNote ?? "").trim();
+  if (trimmed === prev) return;
+  try {
+    await matchesStore.savePlayerNote(player.value.puuid, trimmed);
+    noteSavedFlash.value = true;
+    setTimeout(() => {
+      noteSavedFlash.value = false;
+    }, 1800);
+  } catch {
+    // Keep draft editable if save failed
+  }
 }
 </script>
 
@@ -165,41 +166,63 @@ async function commitNote() {
         <!-- Tier & Audit Badges -->
         <div v-if="overview" class="mt-3 flex flex-wrap items-center gap-1.5">
           <span
-            class="inline-flex items-center rounded-md border px-2 py-0.5 text-[11.5px] font-semibold"
-            :class="tierBadge(overview.evaluation.mainTier).cls"
+            class="inline-flex items-center rounded-md border px-2 py-0.5 text-[12px] font-semibold"
+            :class="tierBadge(overview.evaluation.mainTier, overview.evaluation.confidence).cls"
+            :title="
+              overview.evaluation.shrunkScore !== null
+                ? '近 ' + overview.evaluation.sampleCount + ' 场纯表现综合分 ' + formatAggregateScore(overview.evaluation.shrunkScore) + (overview.evaluation.scoreCiHalf ? ' (±' + overview.evaluation.scoreCiHalf.toFixed(2) + ')' : '')
+                : '有效样本不足 5 场'
+            "
           >
-            {{ tierBadge(overview.evaluation.mainTier).label }}
+            {{ tierBadge(overview.evaluation.mainTier, overview.evaluation.confidence).label }}
           </span>
           <span
             v-if="overview.evaluation.winContrastSuffix"
-            class="inline-flex items-center rounded-md border border-white/12 bg-white/[0.06] px-2 py-0.5 text-[11px] font-medium text-white/85"
+            class="inline-flex items-center rounded-md border border-white/12 bg-white/[0.06] px-2 py-0.5 text-[12px] font-medium text-white/85"
           >
             {{ overview.evaluation.winContrastSuffix }}
           </span>
           <span
-            v-if="overview.evaluation.isHunzi"
-            class="inline-flex items-center rounded-md border border-[#ffd60a]/35 bg-[#ffd60a]/12 px-2 py-0.5 text-[11px] font-medium text-[#ffe57f]"
-            title="输出与承伤贡献显著低于平均但死亡极低"
+            v-if="overview.evaluation.momentumTag"
+            class="inline-flex items-center rounded-md border px-2 py-0.5 text-[12px] font-medium"
+            :class="
+              overview.evaluation.momentumTag === '状态飙升'
+                ? 'border-[#34d399]/40 bg-[#34d399]/12 text-[#6ee7b7]'
+                : 'border-[#fb923c]/40 bg-[#fb923c]/12 text-[#fdba74]'
+            "
           >
-            混子
+            {{ overview.evaluation.momentumTag }}
+          </span>
+          <span
+            v-if="overview.evaluation.partyRoleTag"
+            class="inline-flex items-center rounded-md border border-[#f5c97a]/35 bg-[#f5c97a]/10 px-2 py-0.5 text-[12px] font-medium text-[#fcd34d]"
+          >
+            {{ overview.evaluation.partyRoleTag }}
+          </span>
+          <span
+            v-if="overview.evaluation.isHunzi && overview.evaluation.mainTier !== 'tierD'"
+            class="inline-flex items-center rounded-md border border-[#ffd60a]/35 bg-[#ffd60a]/12 px-2 py-0.5 text-[12px] font-medium text-[#ffe57f]"
+            :title="overview.evaluation.hunziReason || '核心产出与参团均显著偏低且低死挂机 OB'"
+          >
+            划水警告
           </span>
           <span
             v-if="overview.evaluation.flashAudit.suspicious"
-            class="inline-flex items-center gap-1 rounded-md border border-[#f43f5e]/40 bg-[#f43f5e]/12 px-2 py-0.5 text-[11px] font-medium text-[#fda4af]"
+            class="inline-flex items-center gap-1 rounded-md border border-[#f43f5e]/40 bg-[#f43f5e]/12 px-2 py-0.5 text-[12px] font-medium text-[#fda4af]"
             :title="'近 ' + overview.evaluation.flashAudit.flashGames + ' 场含闪现对局中 D 键 ' + overview.evaluation.flashAudit.flashOnD + ' 场 / F 键 ' + overview.evaluation.flashAudit.flashOnF + ' 场'"
           >
-            <Zap class="h-3 w-3" />
+            <Zap class="h-3.5 w-3.5" />
             闪现位异常
           </span>
           <span
-            v-if="overview.evaluation.lowConfidence && overview.evaluation.sampleCount >= 5"
-            class="rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10.5px] text-white/55"
+            v-if="overview.evaluation.confidence === 'low'"
+            class="rounded-md border border-dashed border-white/15 bg-white/[0.04] px-2 py-0.5 text-[12px] text-white/65"
           >
-            低置信
+            低置信 · {{ overview.evaluation.sampleCount }}场
           </span>
           <span
             v-if="overview.evaluation.lcuDegradedGames > 0"
-            class="rounded-md border border-[#ffd60a]/30 bg-[#ffd60a]/10 px-1.5 py-0.5 text-[10.5px] text-[#ffe57f]"
+            class="rounded-md border border-[#ffd60a]/30 bg-[#ffd60a]/10 px-2 py-0.5 text-[12px] text-[#ffe57f]"
           >
             LCU 降级 ×{{ overview.evaluation.lcuDegradedGames }}
           </span>
@@ -213,7 +236,7 @@ async function commitNote() {
           <span
             v-for="tag in stats.funTags"
             :key="tag.id"
-            class="inline-flex cursor-help items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium"
+            class="inline-flex cursor-help items-center gap-1 rounded-md border px-2 py-0.5 text-[12px] font-medium"
             :class="funTagClass(tag.tone)"
             :title="tag.detail"
           >
@@ -229,21 +252,20 @@ async function commitNote() {
             <span class="text-[11px] text-white/50">有效对局统计</span>
           </div>
           <div class="flex flex-col gap-1.5 text-[12.5px]">
-            <div class="flex items-center justify-between">
-              <span class="text-white/60">NGA Score</span>
+            <div
+              class="flex items-center justify-between"
+              :title="
+                overview?.evaluation.shrunkScore !== null && overview?.evaluation.shrunkScore !== undefined
+                  ? '纯表现分（10分制，基准 7.00）· 原始稳健均值 ' + formatAggregateScore(overview.evaluation.rawWeightedScore) + (overview.evaluation.scoreCiHalf ? ' · 90% 置信区间 ±' + overview.evaluation.scoreCiHalf.toFixed(2) : '')
+                  : '有效对局不足 5 场'
+              "
+            >
+              <span class="text-white/60">综合评分</span>
               <span
                 class="num text-[13.5px] font-bold"
-                :class="
-                  !overview?.evaluation.shrunkScore
-                    ? 'text-white/50'
-                    : overview.evaluation.shrunkScore >= 76
-                      ? 'text-[#f5c97a]'
-                      : overview.evaluation.shrunkScore >= 65
-                        ? 'text-[#5eead4]'
-                        : 'text-[#fb7185]'
-                "
+                :class="aggregateScoreColor(overview?.evaluation.shrunkScore)"
               >
-                {{ overview?.evaluation.shrunkScore !== null && overview?.evaluation.shrunkScore !== undefined ? overview.evaluation.shrunkScore.toFixed(1) : "—" }}
+                {{ formatAggregateScore(overview?.evaluation.shrunkScore) }}
               </span>
             </div>
             <div
@@ -340,7 +362,7 @@ async function commitNote() {
             type="text"
             placeholder="记录该玩家打法特征，回车保存..."
             class="h-8 w-full rounded-lg border border-white/[0.09] bg-[#121216] px-2.5 text-[12px] text-white placeholder-white/40 outline-none focus:border-[#3b82f6]/60"
-            @keydown.enter="commitNote"
+            @keydown.enter="($event.target as HTMLInputElement).blur()"
             @blur="commitNote"
           />
         </div>
@@ -353,7 +375,7 @@ async function commitNote() {
             <Swords class="h-3.5 w-3.5 text-[#5eead4]" />
             <span>常用英雄（近 {{ stats.sampleGames }} 场）</span>
           </div>
-          <span class="text-[11px] text-white/50">胜率 / NGA</span>
+          <span class="text-[11px] text-white/50">胜率 / 评分</span>
         </div>
         <div class="flex flex-col gap-1.5">
           <div
@@ -384,9 +406,9 @@ async function commitNote() {
             </div>
             <div
               class="num w-9 text-right text-[12px] font-bold"
-              :class="!ch.avgScore ? 'text-white/45' : ch.avgScore >= 76 ? 'text-[#f5c97a]' : ch.avgScore >= 65 ? 'text-[#5eead4]' : 'text-[#fb7185]'"
+              :class="singleMatchScoreColor(ch.avgScore)"
             >
-              {{ ch.avgScore ? ch.avgScore.toFixed(1) : "—" }}
+              {{ formatSingleScore(ch.avgScore) }}
             </div>
           </div>
         </div>
@@ -495,18 +517,44 @@ async function commitNote() {
             <div class="flex items-center gap-1.5 text-[11.5px] font-medium text-white/60">
               <Sparkles class="h-3.5 w-3.5 text-[#c084fc]" />
               <span>预估海斗隐藏分</span>
-              <span class="rounded bg-white/[0.08] px-1 text-[10px] text-white/65">非官方</span>
+              <span
+                v-if="overview.haidouMmr?.available && overview.haidouMmr.confidenceLevel"
+                class="rounded px-1 text-[10px] font-semibold"
+                :class="
+                  overview.haidouMmr.confidenceLevel === 'high'
+                    ? 'bg-[#10b981]/18 text-[#6ee7b7]'
+                    : overview.haidouMmr.confidenceLevel === 'medium'
+                      ? 'bg-[#38bdf8]/18 text-[#7dd3fc]'
+                      : 'bg-[#f59e0b]/18 text-[#fde68a]'
+                "
+              >
+                {{
+                  overview.haidouMmr.confidenceLevel === "high"
+                    ? "高置信"
+                    : overview.haidouMmr.confidenceLevel === "medium"
+                      ? "中置信"
+                      : "低置信"
+                }}
+              </span>
+              <span v-else class="rounded bg-white/[0.08] px-1 text-[10px] text-white/65">非官方</span>
             </div>
             <div class="mt-0.5 flex items-baseline gap-1.5">
               <template v-if="overview.haidouMmr?.available">
                 <span class="num text-[16px] font-bold text-white">{{ overview.haidouMmr.estimatedScore }}</span>
                 <span class="num text-[11.5px] text-white/60">±{{ overview.haidouMmr.confidenceHalfWidth }}</span>
+                <span
+                  v-if="overview.haidouMmr.performanceDelta && overview.haidouMmr.performanceDelta !== 0"
+                  class="num text-[11px] font-semibold"
+                  :class="overview.haidouMmr.performanceDelta > 0 ? 'text-[#6ee7b7]' : 'text-[#fda4af]'"
+                >
+                  {{ overview.haidouMmr.performanceDelta > 0 ? "+" : "" }}{{ overview.haidouMmr.performanceDelta }}
+                </span>
               </template>
               <span v-else class="text-[13px] font-medium text-white/45">锚点不足</span>
             </div>
             <div class="num mt-0.5 truncate text-[11px] text-white/55">
               <template v-if="overview.haidouMmr?.available">
-                {{ overview.haidouMmr.validKiwiGames }} 局 · {{ overview.haidouMmr.rankedAnchors }} 锚点 ({{ overview.haidouMmr.coveragePct.toFixed(0) }}%)
+                近{{ overview.haidouMmr.validKiwiGames }}局 · {{ overview.haidouMmr.rankedAnchors }}锚点<template v-if="overview.haidouMmr.prevSeasonAnchors">(含{{ overview.haidouMmr.prevSeasonAnchors }}往季)</template><template v-if="(overview.haidouMmr.partyGamePct ?? 0) >= 40"> · 组排{{ Math.round(overview.haidouMmr.partyGamePct ?? 0) }}%</template>
               </template>
               <template v-else>{{ overview.haidouMmr?.reason ?? "暂无海斗样本" }}</template>
             </div>
@@ -659,16 +707,17 @@ async function commitNote() {
               本地已存 {{ overview.totalStoredInQueue }} 场
             </span>
             <button
-              v-if="overview.canLoadMore || overview.matches.length < overview.totalStoredInQueue || appStore.connection.sgpReady"
+              v-if="overview.canLoadMore || overview.matches.length < overview.totalStoredInQueue"
               type="button"
-              class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-white/14 bg-white/[0.06] px-3 text-[11.5px] font-medium text-white hover:bg-white/[0.12] disabled:opacity-50"
+              class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-white/14 bg-white/[0.06] px-3 text-[12px] font-medium text-white hover:bg-white/[0.12] disabled:opacity-50"
               :disabled="matchesStore.isCurrentLoadingMore || matchesStore.isCurrentLoading"
-              @click="matchesStore.collectMoreMatches(4)"
+              @click="matchesStore.collectMoreMatches(5)"
             >
               <RefreshCw v-if="matchesStore.isCurrentLoadingMore" class="h-3.5 w-3.5 animate-spin text-[#5eead4]" />
               <Download v-else class="h-3.5 w-3.5 text-[#5eead4]" />
-              <span>{{ matchesStore.isCurrentLoadingMore ? "正在分页收集..." : "继续收集更多 (+160 局)" }}</span>
+              <span>{{ matchesStore.isCurrentLoadingMore ? "正在分页收集..." : "继续收集更多 (+200 局)" }}</span>
             </button>
+            <span v-else class="text-[12px] text-white/50">已加载全部可用历史</span>
           </div>
         </div>
       </div>

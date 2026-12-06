@@ -1907,7 +1907,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leaguekit"
-version = "2.0.0-alpha.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
@@ -1924,6 +1924,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
 ]
 

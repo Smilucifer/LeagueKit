@@ -1,11 +1,9 @@
-//! Data Dragon metadata loader with version-bound disk cache & soft 5-role convex inference.
+//! Data Dragon metadata loader with version-bound disk cache.
 
-use crate::scoring::RoleBlend;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 const FALLBACK_VERSION: &str = "16.23.1";
 
@@ -20,12 +18,14 @@ pub struct ChampionMeta {
     pub icon_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemMeta {
     pub id: u32,
     pub name: String,
     pub gold_total: u32,
+    #[serde(default)]
+    pub from: Vec<u32>,
     pub tags: Vec<String>,
     pub icon_url: String,
     pub heal_shield_power: f64,
@@ -40,6 +40,16 @@ pub struct ItemMeta {
     pub has_mana: bool,
     #[serde(default)]
     pub has_grievous_wounds: bool,
+    #[serde(default)]
+    pub has_pct_armor_pen: bool,
+    #[serde(default)]
+    pub has_pct_magic_pen: bool,
+    #[serde(default)]
+    pub has_life_steal_or_vamp: bool,
+    #[serde(default)]
+    pub has_shield_effect: bool,
+    #[serde(default)]
+    pub has_tenacity_or_qss: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +60,82 @@ pub struct DDragonCatalog {
     pub items: HashMap<u32, ItemMeta>,
 }
 
+/// Slim IPC DTO for frontend rendering (omits 10 backend-only item scoring stats, cutting IPC JSON ~60%).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendItemMeta {
+    pub id: u32,
+    pub name: String,
+    pub gold_total: u32,
+    pub tags: Vec<String>,
+    pub icon_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendDDragonCatalog {
+    pub version: String,
+    pub champions: HashMap<i64, ChampionMeta>,
+    pub items: HashMap<u32, FrontendItemMeta>,
+}
+
+impl DDragonCatalog {
+    /// Lookup an item by exact ID, falling back to `id % 10000` for Arena/KIWI/Ornn variants.
+    pub fn get_item(&self, id: u32) -> Option<&ItemMeta> {
+        if id == 0 {
+            return None;
+        }
+        self.items
+            .get(&id)
+            .or_else(|| self.items.get(&(id % 10000)))
+    }
+
+    /// Resolve champion numeric ID from localized name, title, or ASCII key (ignores spaces/apostrophes).
+    pub fn find_champion_id(&self, raw_name: &str) -> Option<i64> {
+        let q = raw_name.trim();
+        if q.is_empty() {
+            return None;
+        }
+        let q_ascii: String = q
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        self.champions
+            .values()
+            .find(|c| {
+                c.name == q
+                    || c.title == q
+                    || c.key.eq_ignore_ascii_case(q)
+                    || (!q_ascii.is_empty() && c.key.to_ascii_lowercase() == q_ascii)
+            })
+            .map(|c| c.id)
+    }
+
+    pub fn to_frontend_dto(&self) -> FrontendDDragonCatalog {
+        FrontendDDragonCatalog {
+            version: self.version.clone(),
+            champions: self.champions.clone(),
+            items: self
+                .items
+                .iter()
+                .map(|(&id, it)| {
+                    (
+                        id,
+                        FrontendItemMeta {
+                            id: it.id,
+                            name: it.name.clone(),
+                            gold_total: it.gold_total,
+                            tags: it.tags.clone(),
+                            icon_url: it.icon_url.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 impl Default for DDragonCatalog {
     fn default() -> Self {
         Self {
@@ -58,149 +144,6 @@ impl Default for DDragonCatalog {
             items: HashMap::new(),
         }
     }
-}
-
-impl DDragonCatalog {
-    /// Compute soft 5-role convex tendency vector (sum = 1.0) by blending
-    /// champion.json tag priors (55%) with completed item.json stat telemetry (45%).
-    /// Eliminates max() Winner's Curse inflation on hybrid champions.
-    pub fn infer_role_blend(&self, champion_id: i64, item_ids: &[u32]) -> RoleBlend {
-        let prior = self
-            .champions
-            .get(&champion_id)
-            .map(|c| tags_to_prior(&c.tags))
-            .unwrap_or(RoleBlend {
-                carry: 0.35,
-                tank_frontline: 0.15,
-                engage_support: 0.10,
-                enchanter_support: 0.10,
-                bruiser: 0.30,
-            });
-
-        let mut carry = 0.0;
-        let mut tank = 0.0;
-        let mut engage = 0.0;
-        let mut enchanter = 0.0;
-        let mut bruiser = 0.0;
-        let mut completed_count: f64 = 0.0;
-
-        for &item_id in item_ids {
-            if item_id == 0 {
-                continue;
-            }
-            let Some(item) = self.items.get(&item_id) else {
-                continue;
-            };
-            // Ignore boots, potions, and cheap components (< 1800g) for role telemetry
-            if item.gold_total < 1800 || item.tags.iter().any(|t| t == "Boots") {
-                continue;
-            }
-            completed_count += 1.0;
-
-            let is_offense_ad = item.ad >= 30.0 || item.crit > 0.0 || item.attack_speed >= 0.20;
-            let is_offense_ap = item.ap >= 50.0;
-            let is_defensive = item.armor >= 30.0 || item.mr >= 30.0 || item.hp >= 350.0;
-            let is_enchanter_item = item.heal_shield_power > 0.0
-                || item.tags.iter().any(|t| t == "ManaRegen" && item.ap > 0.0);
-
-            if is_enchanter_item {
-                enchanter += 1.25;
-                if is_offense_ap {
-                    carry += 0.25;
-                }
-            } else if is_defensive && (item.ad >= 25.0 || item.ap >= 45.0) {
-                bruiser += 1.0;
-                tank += 0.25;
-                if is_offense_ap {
-                    carry += 0.20;
-                }
-            } else if is_defensive {
-                tank += 0.85;
-                engage += 0.40;
-            } else if is_offense_ad || is_offense_ap {
-                carry += 1.15;
-            } else {
-                engage += 0.5;
-                bruiser += 0.5;
-            }
-        }
-
-        if completed_count < 1.0 {
-            return prior.normalized();
-        }
-
-        let item_blend = RoleBlend {
-            carry,
-            tank_frontline: tank,
-            engage_support: engage,
-            enchanter_support: enchanter,
-            bruiser,
-        }
-        .normalized();
-
-        // More completed items smoothly increase item telemetry weight up to 48%
-        let item_weight = (0.20 + 0.07 * completed_count).min(0.48);
-        let prior_weight = 1.0 - item_weight;
-
-        RoleBlend {
-            carry: prior_weight * prior.carry + item_weight * item_blend.carry,
-            tank_frontline: prior_weight * prior.tank_frontline
-                + item_weight * item_blend.tank_frontline,
-            engage_support: prior_weight * prior.engage_support
-                + item_weight * item_blend.engage_support,
-            enchanter_support: prior_weight * prior.enchanter_support
-                + item_weight * item_blend.enchanter_support,
-            bruiser: prior_weight * prior.bruiser + item_weight * item_blend.bruiser,
-        }
-        .normalized()
-    }
-}
-
-fn tags_to_prior(tags: &[String]) -> RoleBlend {
-    if tags.is_empty() {
-        return RoleBlend {
-            carry: 0.35,
-            tank_frontline: 0.15,
-            engage_support: 0.10,
-            enchanter_support: 0.10,
-            bruiser: 0.30,
-        };
-    }
-
-    let mut acc = RoleBlend {
-        carry: 0.0,
-        tank_frontline: 0.0,
-        engage_support: 0.0,
-        enchanter_support: 0.0,
-        bruiser: 0.0,
-    };
-
-    // Primary tag gets 0.68 weight, secondary tag gets 0.32 weight
-    let weights: &[f64] = if tags.len() == 1 { &[1.0] } else { &[0.68, 0.32] };
-    for (tag, &w) in tags.iter().zip(weights.iter()) {
-        let v = match tag.as_str() {
-            "Marksman" => RoleBlend { carry: 0.92, tank_frontline: 0.0, engage_support: 0.0, enchanter_support: 0.0, bruiser: 0.08 },
-            "Mage" => RoleBlend { carry: 0.78, tank_frontline: 0.0, engage_support: 0.06, enchanter_support: 0.14, bruiser: 0.02 },
-            "Assassin" => RoleBlend { carry: 0.80, tank_frontline: 0.0, engage_support: 0.0, enchanter_support: 0.0, bruiser: 0.20 },
-            "Fighter" => RoleBlend { carry: 0.16, tank_frontline: 0.18, engage_support: 0.04, enchanter_support: 0.0, bruiser: 0.62 },
-            "Tank" => RoleBlend { carry: 0.02, tank_frontline: 0.64, engage_support: 0.24, enchanter_support: 0.0, bruiser: 0.10 },
-            "Support" => {
-                // Distinguish tank-support (Tank+Support) from enchanter/mage support
-                if tags.iter().any(|t| t == "Tank") {
-                    RoleBlend { carry: 0.02, tank_frontline: 0.32, engage_support: 0.58, enchanter_support: 0.08, bruiser: 0.0 }
-                } else {
-                    RoleBlend { carry: 0.08, tank_frontline: 0.02, engage_support: 0.16, enchanter_support: 0.74, bruiser: 0.0 }
-                }
-            }
-            _ => RoleBlend { carry: 0.25, tank_frontline: 0.20, engage_support: 0.15, enchanter_support: 0.15, bruiser: 0.25 },
-        };
-        acc.carry += w * v.carry;
-        acc.tank_frontline += w * v.tank_frontline;
-        acc.engage_support += w * v.engage_support;
-        acc.enchanter_support += w * v.enchanter_support;
-        acc.bruiser += w * v.bruiser;
-    }
-    acc.normalized()
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -230,6 +173,8 @@ struct RawItemFile {
 #[derive(Deserialize)]
 struct RawItem {
     name: String,
+    #[serde(default)]
+    from: Vec<String>,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -289,12 +234,40 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
             let has_mana = item.stats.get("FlatMPPoolMod").copied().unwrap_or(0.0) > 0.0;
             let has_grievous_wounds = item.description.contains("重伤")
                 || item.description.contains("Grievous Wounds");
+            let base_id = id % 10000;
+            let has_pct_armor_pen = item.description.contains("%</attention>护甲穿透")
+                || item.description.contains("%</attention> Armor Penetration")
+                || base_id == 3302 // 界弓 (Terminus passive % dual pen)
+                || base_id == 3071; // 黑色切割者 (Black Cleaver % armor shred)
+            let has_pct_magic_pen = item.description.contains("%</attention>法术穿透")
+                || item.description.contains("%</attention> Magic Penetration")
+                || base_id == 3302 // 界弓 (Terminus passive % dual pen)
+                || base_id == 8010; // 放血者的诅咒 (Bloodletter's Curse % MR shred)
+            let has_life_steal_or_vamp = item.tags.iter().any(|t| t == "LifeSteal" || t == "SpellVamp")
+                || item.description.contains("全能吸血")
+                || item.description.contains("生命偷取")
+                || item.description.contains("Omnivamp")
+                || item.description.contains("Life Steal");
+            let has_shield_effect = (item.description.contains("护盾")
+                || item.description.contains("Shield"))
+                && item.gold.total >= 2000
+                && !item.description.contains("护盾强度");
+            let has_tenacity_or_qss = item.description.contains("韧性")
+                || item.description.contains("Tenacity")
+                || item.description.contains("移除所有")
+                || item.description.contains("Quicksilver");
+            let from: Vec<u32> = item
+                .from
+                .iter()
+                .filter_map(|s| s.parse::<u32>().ok())
+                .collect();
             items.insert(
                 id,
                 ItemMeta {
                     id,
                     name: item.name,
                     gold_total: item.gold.total,
+                    from,
                     tags: item.tags,
                     icon_url,
                     heal_shield_power: hs,
@@ -307,6 +280,11 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
                     hp: item.stats.get("FlatHPPoolMod").copied().unwrap_or(0.0),
                     has_mana,
                     has_grievous_wounds,
+                    has_pct_armor_pen,
+                    has_pct_magic_pen,
+                    has_life_steal_or_vamp,
+                    has_shield_effect,
+                    has_tenacity_or_qss,
                 },
             );
         }
@@ -319,29 +297,66 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
     })
 }
 
-/// Load Data Dragon catalog, preferring version-bound disk cache and refreshing automatically on patch bump.
-pub async fn load_or_fetch_catalog() -> DDragonCatalog {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .ok();
+fn parse_semver_key(ver: &str) -> (u32, u32, u32) {
+    let mut parts = ver.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
 
-    let version = if let Some(ref c) = client {
-        match c
-            .get("https://ddragon.leagueoflegends.com/api/versions.json")
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Vec<String>>()
-                .await
-                .ok()
-                .and_then(|v| v.into_iter().next())
-                .unwrap_or_else(|| FALLBACK_VERSION.to_string()),
-            _ => FALLBACK_VERSION.to_string(),
+fn load_latest_cached_catalog() -> Option<DDragonCatalog> {
+    let root = cache_dir()?;
+    let entries = std::fs::read_dir(&root).ok()?;
+    let mut candidates: Vec<((u32, u32, u32), String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let p = entry.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let ver = entry.file_name().to_string_lossy().into_owned();
+            Some((parse_semver_key(&ver), ver, p))
+        })
+        .collect();
+    candidates.sort_by_key(|b| std::cmp::Reverse(b.0));
+
+    for (_, ver, p) in candidates {
+        if let (Ok(cj), Ok(ij)) = (
+            std::fs::read_to_string(p.join("champion.json")),
+            std::fs::read_to_string(p.join("item.json")),
+        ) {
+            if let Ok(cat) = parse_catalog(&ver, &cj, &ij) {
+                return Some(cat);
+            }
         }
-    } else {
-        FALLBACK_VERSION.to_string()
+    }
+    None
+}
+
+/// Load Data Dragon catalog, preferring version-bound disk cache and refreshing automatically on patch bump.
+pub async fn load_or_fetch_catalog(client: &Client) -> DDragonCatalog {
+    let remote_version = match client
+        .get("https://ddragon.leagueoflegends.com/api/versions.json")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Vec<String>>()
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().next()),
+        _ => None,
+    };
+
+    // Offline / versions.json timeout: immediately use the newest local cached version
+    // instead of blocking another full timeout trying to download FALLBACK_VERSION.
+    let Some(version) = remote_version else {
+        if let Some(cat) = load_latest_cached_catalog() {
+            return cat;
+        }
+        return DDragonCatalog::default();
     };
 
     let version_dir = cache_dir().map(|d| d.join(&version));
@@ -356,47 +371,34 @@ pub async fn load_or_fetch_catalog() -> DDragonCatalog {
         }
     }
 
-    if let Some(ref c) = client {
-        let champ_url = format!(
-            "https://ddragon.leagueoflegends.com/cdn/{version}/data/zh_CN/champion.json"
-        );
-        let item_url = format!(
-            "https://ddragon.leagueoflegends.com/cdn/{version}/data/zh_CN/item.json"
-        );
+    let champ_url = format!(
+        "https://ddragon.leagueoflegends.com/cdn/{version}/data/zh_CN/champion.json"
+    );
+    let item_url = format!(
+        "https://ddragon.leagueoflegends.com/cdn/{version}/data/zh_CN/item.json"
+    );
 
-        let (champ_res, item_res) = tokio::join!(c.get(&champ_url).send(), c.get(&item_url).send());
-        if let (Ok(cr), Ok(ir)) = (champ_res, item_res) {
-            if cr.status().is_success() && ir.status().is_success() {
-                if let (Ok(cj), Ok(ij)) = (cr.text().await, ir.text().await) {
-                    if let Ok(cat) = parse_catalog(&version, &cj, &ij) {
-                        if let (Some(dir), Some(cp), Some(ip)) = (&version_dir, &champ_path, &item_path) {
-                            let _ = std::fs::create_dir_all(dir);
-                            let _ = std::fs::write(cp, &cj);
-                            let _ = std::fs::write(ip, &ij);
-                        }
-                        return cat;
+    let (champ_res, item_res) =
+        tokio::join!(client.get(&champ_url).send(), client.get(&item_url).send());
+    if let (Ok(cr), Ok(ir)) = (champ_res, item_res) {
+        if cr.status().is_success() && ir.status().is_success() {
+            if let (Ok(cj), Ok(ij)) = (cr.text().await, ir.text().await) {
+                if let Ok(cat) = parse_catalog(&version, &cj, &ij) {
+                    if let (Some(dir), Some(cp), Some(ip)) =
+                        (&version_dir, &champ_path, &item_path)
+                    {
+                        let _ = std::fs::create_dir_all(dir);
+                        let _ = std::fs::write(cp, &cj);
+                        let _ = std::fs::write(ip, &ij);
                     }
+                    return cat;
                 }
             }
         }
     }
 
-    // Fallback: try any previously cached version on disk
-    if let Some(root) = cache_dir() {
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let ver = entry.file_name().to_string_lossy().into_owned();
-                if let (Ok(cj), Ok(ij)) = (
-                    std::fs::read_to_string(p.join("champion.json")),
-                    std::fs::read_to_string(p.join("item.json")),
-                ) {
-                    if let Ok(cat) = parse_catalog(&ver, &cj, &ij) {
-                        return cat;
-                    }
-                }
-            }
-        }
+    if let Some(cat) = load_latest_cached_catalog() {
+        return cat;
     }
 
     DDragonCatalog {
@@ -410,42 +412,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn infers_soft_convex_role_blend_for_enchanter_and_tank() {
-        let mut cat = DDragonCatalog::default();
-        cat.champions.insert(
-            25,
-            ChampionMeta {
-                id: 25,
-                key: "Morgana".to_string(),
-                name: "莫甘娜".to_string(),
-                title: "堕落天使".to_string(),
-                tags: vec!["Support".to_string(), "Mage".to_string()],
-                icon_url: String::new(),
-            },
-        );
-        cat.items.insert(
-            3504,
-            ItemMeta {
-                id: 3504,
-                name: "炽热香炉".to_string(),
-                gold_total: 2300,
-                tags: vec!["SpellDamage".to_string(), "ManaRegen".to_string()],
-                icon_url: String::new(),
-                heal_shield_power: 0.10,
-                ad: 0.0,
-                ap: 50.0,
-                attack_speed: 0.0,
-                crit: 0.0,
-                armor: 0.0,
-                mr: 0.0,
-                hp: 0.0,
-                has_mana: false,
-                has_grievous_wounds: false,
-            },
-        );
-        let blend = cat.infer_role_blend(25, &[3504]);
-        let sum = blend.carry + blend.tank_frontline + blend.engage_support + blend.enchanter_support + blend.bruiser;
-        assert!((sum - 1.0).abs() < 1e-6);
-        assert!(blend.enchanter_support > 0.55, "enchanter support should dominate, got {:?}", blend);
+    fn default_catalog_starts_empty_with_fallback_version() {
+        let cat = DDragonCatalog::default();
+        assert!(!cat.version.is_empty());
+        assert!(cat.champions.is_empty());
+        assert!(cat.items.is_empty());
     }
 }

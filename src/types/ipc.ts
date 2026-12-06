@@ -58,6 +58,9 @@ export interface HotkeyBindStatus {
   sideCombo: string;
   sideBound: boolean;
   sideError: number;
+  rawInputActive?: boolean;
+  selfElevated?: boolean;
+  riotElevated?: boolean;
 }
 
 export interface WindowModeCheck {
@@ -77,10 +80,24 @@ export interface OverlayBox {
   enabled: boolean;
 }
 
+export interface SpecialBuildRule {
+  id: string;
+  enabled: boolean;
+  title: string;
+  augmentKeywords: string[];
+  tooltipAllKeywords: string[];
+  recommendedItemIds: number[];
+  advice: string;
+  priorityBeforeCore: boolean;
+}
+
 export interface OverlayLayoutConfig {
+  layoutSchemaVersion?: number;
   opacity: number;
   ocrHotkey: string;
   toggleSideHotkey: string;
+  autoDetectAugments: boolean;
+  specialBuildRules: SpecialBuildRule[];
   augments: OverlayBox;
   death: OverlayBox;
   build: OverlayBox;
@@ -106,7 +123,8 @@ export interface OcrTriggerEvent {
 
 export type QueueFilter = "kiwi" | "ranked" | "aram";
 export type DataSourceKind = "sgpFull" | "lcuDetailFallback";
-export type MainTier = "insufficientSample" | "topHorse" | "midHorse" | "lowHorse";
+export type MainTier = "insufficientSample" | "tierS" | "tierA" | "tierB" | "tierC" | "tierD";
+export type ConfidenceLevel = "insufficient" | "low" | "normal" | "high";
 
 export interface ChampionMeta {
   id: number;
@@ -134,12 +152,11 @@ export interface DDragonCatalog {
 export interface SingleMatchScore {
   performanceScore: number;
   finalScore: number;
-  coreOutputScore: number;
   killParticipation: number;
-  turretShare: number;
-  goldUtilization: number;
   dominantRole: string;
-  lcuShieldDegraded: boolean;
+  matchGrade: string;
+  isMvp: boolean;
+  isSvp: boolean;
   win: boolean;
 }
 
@@ -154,11 +171,14 @@ export interface AggregatedPlayerEval {
   sampleCount: number;
   shrunkScore: number | null;
   rawWeightedScore: number | null;
-  shrunkWinRate: number | null;
+  scoreCiHalf: number | null;
   mainTier: MainTier;
+  confidence: ConfidenceLevel;
   winContrastSuffix: string | null;
+  momentumTag: string | null;
+  partyRoleTag: string | null;
   isHunzi: boolean;
-  lowConfidence: boolean;
+  hunziReason: string | null;
   lcuDegradedGames: number;
   flashAudit: FlashAudit;
 }
@@ -247,6 +267,12 @@ export interface HaidouMmrEstimate {
   coveragePct: number;
   pendingLookups: number;
   reason: string;
+  lobbyBaselineScore?: number | null;
+  performanceDelta?: number;
+  soloAnchors?: number;
+  prevSeasonAnchors?: number;
+  partyGamePct?: number;
+  confidenceLevel?: "high" | "medium" | "low" | "insufficient" | string;
 }
 
 export interface ChampionUsageStat {
@@ -400,6 +426,7 @@ export interface HexHeroRankRow {
   rank: number;
   rankChange: string;
   tierLabel: string;
+  grade?: string;
   winRate: number;
   pickRate: number;
   partners: HexSynergyPartner[];
@@ -421,4 +448,245 @@ export interface PlayerTab {
   summonerLevel: number;
   profileIconId: number;
   isSelf: boolean;
+}
+
+export interface HexHeroAugmentPick {
+  augmentId: number;
+  rank: number;
+  level: string;
+  tier: string;
+  pickRate: number;
+  grade: string;
+}
+
+export interface HexBuildItemRow {
+  itemIds: number[];
+  pickRate: number | null;
+  winRate: number | null;
+}
+
+export interface HexSkillPlan {
+  qwe: string[];
+  seq: string[];
+  pickRate: number | null;
+  winRate: number | null;
+}
+
+export interface HexHeroBuildDetail {
+  championId: number;
+  dtstatdate: string;
+  fetchedAtMs: number;
+  augments: HexHeroAugmentPick[];
+  starter: HexBuildItemRow[];
+  boots: HexBuildItemRow[];
+  core: HexBuildItemRow[];
+  firstItems: HexBuildItemRow[];
+  situational: HexBuildItemRow[];
+  skills: HexSkillPlan[];
+  partners: HexSynergyPartner[];
+  notice: string | null;
+}
+
+export interface LiveRecentMatch {
+  gameId: number;
+  queueId: number;
+  gameCreationMs: number;
+  gameDurationSec: number;
+  championId: number;
+  win: boolean;
+  isRemake: boolean;
+  kills: number;
+  deaths: number;
+  assists: number;
+  finalScore: number | null;
+  isMvp: boolean;
+  isSvp: boolean;
+}
+
+export interface LivePlayerCard {
+  teamId: number;
+  cellId: number;
+  puuid: string;
+  gameName: string;
+  tagLine: string;
+  championId: number;
+  assignedPosition: string;
+  spell1Id: number;
+  spell2Id: number;
+  isSelf: boolean;
+  isLoading: boolean;
+  premadeGroup: number | null;
+  cachedRankedTier: string | null;
+  playerNote: string | null;
+  recentWins: number;
+  recentLosses: number;
+  totalStored: number;
+  evaluation: AggregatedPlayerEval | null;
+  funTags: PlayerFunTag[];
+  recentMatches: LiveRecentMatch[];
+}
+
+export interface LiveGameSnapshot {
+  phase: GameflowPhase;
+  queueId: number | null;
+  queueFilter: QueueFilter | string;
+  modeLabel: string;
+  myTeamId: number;
+  localPuuid: string | null;
+  localChampionId: number;
+  offeredChampionIds?: number[];
+  benchChampionIds: number[];
+  myBans?: number[];
+  theirBans?: number[];
+  blueTeam: LivePlayerCard[];
+  redTeam: LivePlayerCard[];
+  loadingPlayers: boolean;
+  updatedAtMs: number;
+}
+
+export interface LiveClientPlayerState {
+  riotId: string;
+  gameName: string;
+  tagLine: string;
+  championName: string;
+  team: string;
+  level: number;
+  isDead: boolean;
+  respawnTimer: number;
+  kills: number;
+  deaths: number;
+  assists: number;
+  creepScore: number;
+  itemIds: number[];
+}
+
+export interface NextItemGoal {
+  itemId: number;
+  itemName: string;
+  iconUrl: string;
+  totalCost: number;
+  goldDeficit: number;
+}
+
+export type KiwiArchetype = "tank" | "bruiser" | "assassin" | "pokeMage" | "marksman" | "enchanter";
+export type DamageProfile = "ap" | "ad" | "hybrid" | "tank";
+
+export interface LiveTeamTactics {
+  allySummary: string;
+  enemySummary: string;
+  enemyDamageHint: string;
+  selfArchetype: KiwiArchetype;
+  selfDamageProfile: DamageProfile;
+  selfArchetypeLabel: string;
+  enemyTanks: number;
+  enemyBruisers: number;
+  enemySquishies: number;
+  enemyPoke: number;
+  enemyEnchanters: number;
+  enemyApCount: number;
+  enemyAdCount: number;
+  enemyStackedArmor: number;
+  enemyStackedMr: number;
+  allyFrontlineCount: number;
+  enemySustainCount?: number;
+  enemyHpStackers?: number;
+  enemyShieldCount?: number;
+  enemyCritCount?: number;
+  enemyCcCount?: number;
+  enemyArmorNames?: string[];
+  enemyMrNames?: string[];
+  enemySustainNames?: string[];
+  enemyShieldNames?: string[];
+  enemyCritNames?: string[];
+  threatTags?: string[];
+}
+
+export interface BuildAdvisory {
+  id: string;
+  kind:
+    | "special"
+    | "augment_synergy"
+    | "penetration"
+    | "hp_shred"
+    | "grievous"
+    | "anti_shield"
+    | "defense"
+    | string;
+  title: string;
+  detail: string;
+  itemIds: number[];
+  priorityBeforeCore: boolean;
+  satisfied: boolean;
+  urgency?: "high" | "medium" | "info" | string;
+  triggerSource?: "augment" | "death_audit" | "enemy_items" | string;
+}
+
+export interface LiveClientSnapshot {
+  connected: boolean;
+  gameTime: number;
+  gameMode: string;
+  activeRiotId: string;
+  activeChampionName: string;
+  activeChampionId: number;
+  activeLevel: number;
+  currentGold: number;
+  isDead: boolean;
+  respawnTimer: number;
+  ownedItemIds: number[];
+  nextItemGoal: NextItemGoal | null;
+  tactics: LiveTeamTactics | null;
+  buildAdvisories: BuildAdvisory[];
+  pickedAugments: number[];
+  currentRound: number;
+  deathAuditCount?: number;
+  lastDeathAuditTime?: number;
+  players: LiveClientPlayerState[];
+  updatedAtMs: number;
+}
+
+export interface OcrAugmentSlot {
+  slotIndex: number;
+  rawText: string;
+  matched: boolean;
+  matchConfidence: number;
+  augmentId: number | null;
+  name: string | null;
+  level: string | null;
+  levelZh: string | null;
+  iconUrl: string | null;
+  tooltip: string | null;
+  globalValueTier: string | null;
+  globalWinRate: number | null;
+  globalPickRate: number | null;
+  heroRank: number | null;
+  heroGrade: string | null;
+  heroPickRate: number | null;
+  verdict: "strong" | "good" | "conflict" | "late_trap" | "neutral" | string;
+  verdictLabel: string;
+  isBestPick: boolean;
+  stageWinRate: number | null;
+  stagePickRate: number | null;
+  stageTier: string | null;
+  stageSampleCount: number;
+  synergyReason: string;
+  specialBuildHint: string | null;
+  equivalentGold?: number;
+  baseGoldValue?: number;
+  bonusGoldValue?: number;
+  bonusGoldNote?: string | null;
+}
+
+export interface OcrAugmentResultEvent {
+  timestampMs: number;
+  elapsedMs: number;
+  source: string;
+  windowFound: boolean;
+  heroChampionId: number;
+  currentRound: number;
+  bigDataMatches: number;
+  enemySummary: string | null;
+  selfArchetypeLabel: string | null;
+  error: string | null;
+  cardCount?: number;
+  slots: OcrAugmentSlot[];
 }

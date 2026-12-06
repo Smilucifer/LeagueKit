@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useMatchesStore } from "@/stores/matches";
+import { hexRarityBadgeClass, hexValueTierClass } from "@/lib/scoreTheme";
 import type { HexAugmentRankRow, HexHeroRankRow } from "@/types/ipc";
-import { Sparkles, Search, RefreshCw, ArrowUpDown, Trophy, Flame, Info } from "lucide-vue-next";
+import { Sparkles, Search, RefreshCw, ArrowUpDown, Trophy, Flame, Info, ChevronLeft, ChevronRight } from "lucide-vue-next";
 
 const matchesStore = useMatchesStore();
 
@@ -18,13 +19,11 @@ const rarityFilter = ref<RarityFilter>("all");
 const tierFilter = ref<TierFilter>("all");
 const augSortKey = ref<AugSortKey>("winRate");
 const augSortDesc = ref(true);
-const heroSortKey = ref<HeroSortKey>("rank");
-const heroSortDesc = ref(false);
+const heroSortKey = ref<HeroSortKey>("winRate");
+const heroSortDesc = ref(true);
 const expandedAugId = ref<number | null>(null);
-
-onMounted(() => {
-  void matchesStore.ensureHexData(false);
-});
+const page = ref(1);
+const pageSize = 40;
 
 const snap = computed(() => matchesStore.hexData);
 
@@ -81,6 +80,39 @@ const filteredHeroes = computed<HexHeroRankRow[]>(() => {
   return list;
 });
 
+const totalItems = computed(() =>
+  subMode.value === "augments" ? filteredAugments.value.length : filteredHeroes.value.length
+);
+const totalPages = computed(() => Math.max(1, Math.ceil(totalItems.value / pageSize)));
+const safePage = computed(() => Math.min(page.value, totalPages.value));
+
+watch(subMode, () => {
+  query.value = "";
+  page.value = 1;
+  expandedAugId.value = null;
+});
+
+watch([query, rarityFilter, tierFilter, augSortKey, augSortDesc, heroSortKey, heroSortDesc], () => {
+  page.value = 1;
+});
+
+watch(totalPages, (tp) => {
+  if (page.value > tp) page.value = tp;
+});
+
+const pagedAugments = computed(() => {
+  const start = (safePage.value - 1) * pageSize;
+  return filteredAugments.value.slice(start, start + pageSize);
+});
+const pagedHeroes = computed(() => {
+  const start = (safePage.value - 1) * pageSize;
+  return filteredHeroes.value.slice(start, start + pageSize);
+});
+
+onMounted(() => {
+  void matchesStore.ensureHexData(false);
+});
+
 function toggleAugSort(key: AugSortKey) {
   if (augSortKey.value === key) {
     augSortDesc.value = !augSortDesc.value;
@@ -100,20 +132,7 @@ function toggleHeroSort(key: HeroSortKey) {
 }
 
 function valueTierBadgeClass(tier: string): string {
-  switch (tier) {
-    case "夯":
-      return "border-[#f59e0b]/55 bg-gradient-to-r from-[#f59e0b]/25 to-[#ef4444]/20 text-[#fcd34d] shadow-[0_0_12px_rgba(245,158,11,0.18)]";
-    case "顶级":
-      return "border-[#c084fc]/50 bg-[#c084fc]/16 text-[#e9d5ff]";
-    case "人上人":
-      return "border-[#38bdf8]/40 bg-[#38bdf8]/14 text-[#7dd3fc]";
-    case "NPC":
-      return "border-white/12 bg-white/[0.06] text-[#a3aec0]";
-    case "拉完了":
-      return "border-[#ff453a]/40 bg-[#ff453a]/14 text-[#ff8a80]";
-    default:
-      return "border-white/10 bg-white/[0.04] text-[#8d98ab]";
-  }
+  return hexValueTierClass(tier);
 }
 
 function rarityBorderClass(level: string): string {
@@ -123,9 +142,7 @@ function rarityBorderClass(level: string): string {
 }
 
 function rarityPillClass(level: string): string {
-  if (level === "kPrismatic") return "border-[#d8b4fe]/35 bg-[#a855f7]/15 text-[#e9d5ff]";
-  if (level === "kGold") return "border-[#f5c97a]/35 bg-[#f5c97a]/12 text-[#f5c97a]";
-  return "border-white/12 bg-white/[0.06] text-[#cbd5e1]";
+  return hexRarityBadgeClass(level);
 }
 
 function heroTierClass(tier: string): string {
@@ -317,7 +334,7 @@ function formatDate(d: string): string {
       </div>
 
       <div v-else class="divide-y divide-white/[0.05]">
-        <div v-for="row in filteredAugments" :key="row.augmentId">
+        <div v-for="row in pagedAugments" :key="row.augmentId">
           <div
             class="grid cursor-pointer grid-cols-[minmax(220px,1.4fr)_86px_104px_104px_92px_minmax(190px,1fr)] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-white/[0.03]"
             @click="expandedAugId = expandedAugId === row.augmentId ? null : row.augmentId"
@@ -340,13 +357,13 @@ function formatDate(d: string): string {
                 <div class="flex items-center gap-1.5">
                   <span class="truncate text-[13px] font-semibold text-white">{{ row.name }}</span>
                   <span
-                    class="shrink-0 rounded border px-1.5 py-0.2 text-[9.5px] font-medium"
+                    class="shrink-0 rounded border px-1.5 py-0.5 text-[11px] font-medium leading-none"
                     :class="rarityPillClass(row.level)"
                   >
                     {{ row.levelZh }}
                   </span>
                 </div>
-                <div class="mt-0.5 truncate text-[10.5px] text-[#7c879b]">
+                <div class="mt-0.5 truncate text-[12px] text-[#8d98ab]">
                   {{ row.tooltip || "暂无效果说明" }}
                 </div>
               </div>
@@ -354,7 +371,7 @@ function formatDate(d: string): string {
 
             <div class="flex justify-center">
               <span
-                class="inline-flex min-w-[54px] justify-center rounded-md border px-2 py-0.5 text-[11.5px] font-bold tracking-wide"
+                class="inline-flex min-w-[54px] justify-center rounded-md border px-2 py-0.5 text-[12px] font-bold tracking-wide"
                 :class="valueTierBadgeClass(row.valueTier)"
               >
                 {{ row.valueTier }}
@@ -388,7 +405,7 @@ function formatDate(d: string): string {
             </div>
 
             <div class="flex items-center gap-1.5">
-              <span class="num w-7 shrink-0 text-[10.5px] text-[#7c879b]">{{ row.coveredHeroCount }} 席</span>
+              <span class="num min-w-[48px] shrink-0 whitespace-nowrap text-[12px] text-[#8d98ab]">{{ row.coveredHeroCount }} 席</span>
               <div class="flex items-center gap-1">
                 <template v-for="cid in row.bestHeroIds.slice(0, 6)" :key="cid">
                   <img
@@ -475,7 +492,7 @@ function formatDate(d: string): string {
 
       <div v-else class="divide-y divide-white/[0.05]">
         <div
-          v-for="row in filteredHeroes"
+          v-for="row in pagedHeroes"
           :key="row.championId"
           class="grid grid-cols-[64px_minmax(190px,1.2fr)_72px_104px_96px_minmax(240px,1.5fr)] items-center gap-3 px-4 py-2.5 transition-colors hover:bg-white/[0.03]"
         >
@@ -495,7 +512,7 @@ function formatDate(d: string): string {
               <div class="truncate text-[13px] font-semibold text-white">
                 {{ matchesStore.championMeta(row.championId)?.name ?? ("英雄 #" + row.championId) }}
               </div>
-              <div class="truncate text-[10.5px] text-[#7c879b]">
+              <div class="truncate text-[12px] text-[#8d98ab]">
                 {{ matchesStore.championMeta(row.championId)?.title ?? "" }}
               </div>
             </div>
@@ -503,7 +520,7 @@ function formatDate(d: string): string {
 
           <div class="flex justify-center">
             <span
-              class="num inline-flex min-w-[38px] justify-center rounded-md border px-2 py-0.5 text-[11px] font-bold"
+              class="num inline-flex min-w-[38px] justify-center rounded-md border px-2 py-0.5 text-[12px] font-bold"
               :class="heroTierClass(row.tierLabel)"
             >
               {{ row.tierLabel }}
@@ -542,10 +559,37 @@ function formatDate(d: string): string {
                 loading="lazy"
                 class="h-5 w-5 rounded object-cover"
               />
-              <span class="num text-[10.5px] text-[#c7d0de]">{{ (p.winRate * 100).toFixed(1) }}%</span>
+              <span class="num text-[12px] text-[#c7d0de]">{{ (p.winRate * 100).toFixed(1) }}%</span>
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <div
+      v-if="totalPages > 1"
+      class="mac-card flex items-center justify-between px-4 py-2.5 text-[12px] text-[#9aa5b8]"
+    >
+      <span class="num">共 {{ totalItems }} 条 · 第 {{ safePage }} / {{ totalPages }} 页（每页 {{ pageSize }} 条）</span>
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[12px] text-white/85 transition-colors hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-40"
+          :disabled="safePage <= 1"
+          @click="page = Math.max(1, safePage - 1)"
+        >
+          <ChevronLeft class="h-3.5 w-3.5" />
+          上一页
+        </button>
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[12px] text-white/85 transition-colors hover:bg-white/[0.1] disabled:cursor-not-allowed disabled:opacity-40"
+          :disabled="safePage >= totalPages"
+          @click="page = Math.min(totalPages, safePage + 1)"
+        >
+          下一页
+          <ChevronRight class="h-3.5 w-3.5" />
+        </button>
       </div>
     </div>
   </div>

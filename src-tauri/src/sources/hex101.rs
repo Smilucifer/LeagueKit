@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 const BASE_101: &str = "https://mlol.qt.qq.com";
 const GTIMG_CATALOG_URL: &str = "https://game.gtimg.cn/images/lol/act/img/js/kiwi/kiwi_augments.json";
@@ -74,6 +73,9 @@ pub struct HexHeroRankRow {
     pub rank: u32,
     pub rank_change: String,
     pub tier_label: String,
+    /// HexBox-style S/A/B/C/D letter grade derived from 101 rank percentile
+    #[serde(default)]
+    pub grade: String,
     pub win_rate: f64,
     pub pick_rate: f64,
     pub partners: Vec<HexSynergyPartner>,
@@ -87,6 +89,51 @@ pub struct HexDataSnapshot {
     pub catalog: HashMap<u32, AugmentCatalogItem>,
     pub augments: Vec<HexAugmentRankRow>,
     pub heroes: Vec<HexHeroRankRow>,
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexHeroAugmentPick {
+    pub augment_id: u32,
+    pub rank: u32,
+    pub level: String,
+    pub tier: String,
+    pub pick_rate: f64,
+    pub grade: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexBuildItemRow {
+    pub item_ids: Vec<u32>,
+    pub pick_rate: Option<f64>,
+    pub win_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexSkillPlan {
+    pub qwe: Vec<String>,
+    pub seq: Vec<String>,
+    pub pick_rate: Option<f64>,
+    pub win_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexHeroBuildDetail {
+    pub champion_id: i64,
+    pub dtstatdate: String,
+    pub fetched_at_ms: u64,
+    pub augments: Vec<HexHeroAugmentPick>,
+    pub starter: Vec<HexBuildItemRow>,
+    pub boots: Vec<HexBuildItemRow>,
+    pub core: Vec<HexBuildItemRow>,
+    pub first_items: Vec<HexBuildItemRow>,
+    pub situational: Vec<HexBuildItemRow>,
+    pub skills: Vec<HexSkillPlan>,
+    pub partners: Vec<HexSynergyPartner>,
     pub notice: Option<String>,
 }
 
@@ -106,18 +153,50 @@ fn read_disk_cache(key: &str) -> Option<DiskCacheEnvelope> {
     serde_json::from_str(&text).ok()
 }
 
+#[derive(Serialize)]
+struct DiskCacheWriteRef<'a> {
+    fetched_at_ms: u64,
+    payload: &'a Value,
+}
+
 fn write_disk_cache(key: &str, payload: &Value) {
     let Some(dir) = cache_dir() else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
-    let env = DiskCacheEnvelope {
+    let env = DiskCacheWriteRef {
         fetched_at_ms: now_ms(),
-        payload: payload.clone(),
+        payload,
     };
     if let Ok(body) = serde_json::to_string(&env) {
-        let _ = std::fs::write(dir.join(format!("{key}.json")), body);
+        let final_path = dir.join(format!("{key}.json"));
+        let tmp_path = dir.join(format!("{key}.json.tmp"));
+        if std::fs::write(&tmp_path, body).is_ok() {
+            let _ = std::fs::rename(&tmp_path, &final_path);
+        }
     }
+}
+
+fn is_valid_101_payload(key: &str, val: &Value) -> bool {
+    if key == "kiwi-catalog" {
+        return val.as_array().map(|a| !a.is_empty()).unwrap_or(false)
+            || val
+                .get("augments")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+    }
+    if let Some(code) = val.get("code").and_then(|v| v.as_i64()) {
+        if code != 0 {
+            return false;
+        }
+    }
+    if let Some(status) = val.get("status").and_then(|v| v.as_i64()) {
+        if status != 0 {
+            return false;
+        }
+    }
+    val.get("data").is_some()
 }
 
 async fn fetch_json_cached(
@@ -131,7 +210,8 @@ async fn fetch_json_cached(
     let now = now_ms();
     if !force_refresh {
         if let Some(ref c) = cached {
-            if now.saturating_sub(c.fetched_at_ms) < ttl_ms {
+            if now.saturating_sub(c.fetched_at_ms) < ttl_ms && is_valid_101_payload(key, &c.payload)
+            {
                 return Ok(c.payload.clone());
             }
         }
@@ -144,14 +224,28 @@ async fn fetch_json_cached(
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => {
-            let val: Value = resp
-                .json()
-                .await
-                .map_err(|e| format!("{key} JSON parse error: {e}"))?;
-            write_disk_cache(key, &val);
-            Ok(val)
-        }
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(val) if is_valid_101_payload(key, &val) => {
+                write_disk_cache(key, &val);
+                Ok(val)
+            }
+            Ok(_) => {
+                if let Some(c) = cached {
+                    tracing::warn!("{key}: 101 payload rejected, falling back to cached copy");
+                    Ok(c.payload)
+                } else {
+                    Err(format!("{key} invalid payload"))
+                }
+            }
+            Err(e) => {
+                if let Some(c) = cached {
+                    tracing::warn!("{key} JSON parse error ({e}), falling back to cached copy");
+                    Ok(c.payload)
+                } else {
+                    Err(format!("{key} JSON parse error: {e}"))
+                }
+            }
+        },
         Ok(resp) => {
             if let Some(c) = cached {
                 Ok(c.payload)
@@ -402,48 +496,55 @@ pub fn parse_hero_rank_v2(root: &Value) -> Vec<HexHeroRankRow> {
             rank,
             rank_change,
             tier_label: "T2".to_string(),
+            grade: "B".to_string(),
             win_rate,
             pick_rate,
             partners,
         });
     }
 
-    rows.sort_by_key(|r| if r.rank == 0 { u32::MAX } else { r.rank });
+    // Compute S/A/B/C/D (T0..T4) strictly by win-rate percentile so the hero grade badge,
+    // displayed winRate, and ★ best-pick star are 100% monotonic and never contradict each other.
+    let mut wr_order: Vec<usize> = (0..rows.len()).collect();
+    wr_order.sort_by(|&a, &b| {
+        rows[b]
+            .win_rate
+            .total_cmp(&rows[a].win_rate)
+            .then_with(|| rows[b].pick_rate.total_cmp(&rows[a].pick_rate))
+            .then_with(|| rows[a].champion_id.cmp(&rows[b].champion_id))
+    });
     let total = rows.len().max(1) as f64;
-    for (idx, row) in rows.iter_mut().enumerate() {
-        let pct = (idx as f64) / total;
-        row.tier_label = if pct < 0.10 {
-            "T0".to_string()
-        } else if pct < 0.30 {
-            "T1".to_string()
-        } else if pct < 0.60 {
-            "T2".to_string()
-        } else if pct < 0.85 {
-            "T3".to_string()
+    for (wr_idx, row_idx) in wr_order.into_iter().enumerate() {
+        let pct = (wr_idx as f64) / total;
+        let (tier, grade) = if pct < 0.12 {
+            ("T0", "S")
+        } else if pct < 0.35 {
+            ("T1", "A")
+        } else if pct < 0.65 {
+            ("T2", "B")
+        } else if pct < 0.88 {
+            ("T3", "C")
         } else {
-            "T4".to_string()
+            ("T4", "D")
         };
+        rows[row_idx].tier_label = tier.to_string();
+        rows[row_idx].grade = grade.to_string();
     }
+    rows.sort_by(|a, b| {
+        b.win_rate
+            .total_cmp(&a.win_rate)
+            .then_with(|| a.rank.cmp(&b.rank))
+    });
     rows
 }
 
-pub async fn load_or_fetch_hex_data(force_refresh: bool) -> HexDataSnapshot {
-    let client = match Client::builder().timeout(Duration::from_secs(10)).build() {
-        Ok(c) => c,
-        Err(e) => {
-            return HexDataSnapshot {
-                notice: Some(format!("HTTP 客户端初始化失败：{e}")),
-                ..Default::default()
-            };
-        }
-    };
-
+pub async fn load_or_fetch_hex_data(client: &Client, force_refresh: bool) -> HexDataSnapshot {
     let aug_url = format!(
         "{BASE_101}/go/battle_info/odp_proxy/fuwen_aram_rune_rank_v2?augmentid_level=255"
     );
     let (cat_res, aug_res) = tokio::join!(
-        fetch_json_cached(&client, "kiwi-catalog", GTIMG_CATALOG_URL, TTL_CATALOG_MS, force_refresh),
-        fetch_json_cached(&client, "global-augments", &aug_url, TTL_RANK_MS, force_refresh),
+        fetch_json_cached(client, "kiwi-catalog", GTIMG_CATALOG_URL, TTL_CATALOG_MS, force_refresh),
+        fetch_json_cached(client, "global-augments", &aug_url, TTL_RANK_MS, force_refresh),
     );
 
     let mut notices = Vec::new();
@@ -467,13 +568,15 @@ pub async fn load_or_fetch_hex_data(force_refresh: bool) -> HexDataSnapshot {
         let hero_url = format!(
             "{BASE_101}/go/battle_info/odp_proxy/fuwen_aram_hero_rank_v2?dtstatdate={dtstatdate}"
         );
-        match fetch_json_cached(&client, "global-heroes", &hero_url, TTL_RANK_MS, force_refresh).await {
+        match fetch_json_cached(client, "global-heroes", &hero_url, TTL_RANK_MS, force_refresh).await {
             Ok(v) => parse_hero_rank_v2(&v),
             Err(e) => {
                 notices.push(format!("英雄强度榜拉取失败({e})"));
                 Vec::new()
             }
         }
+    } else if let Some(cached) = read_disk_cache("global-heroes") {
+        parse_hero_rank_v2(&cached.payload)
     } else {
         Vec::new()
     };
@@ -488,6 +591,380 @@ pub async fn load_or_fetch_hex_data(force_refresh: bool) -> HexDataSnapshot {
             None
         } else {
             Some(notices.join(" · "))
+        },
+    }
+}
+
+fn parse_basis_ratio(v: Option<&Value>) -> Option<f64> {
+    let raw = v?.as_f64().or_else(|| v?.as_str()?.parse::<f64>().ok())?;
+    if !raw.is_finite() || raw < 0.0 {
+        return None;
+    }
+    let ratio = if raw > 1.0 { raw / 10000.0 } else { raw };
+    Some((ratio * 10000.0).round() / 10000.0)
+}
+
+fn split_101_pipe_records(raw: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for chunk in raw.split('#') {
+        let mut s = chunk.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some((head, rest)) = s.split_once(':') {
+            if !head.is_empty() && head.len() <= 12 {
+                s = rest.trim();
+            }
+        }
+        let fields: Vec<String> = s.split('|').map(|f| f.trim().to_string()).collect();
+        if fields.len() >= 4 {
+            out.push(fields);
+        }
+    }
+    out
+}
+
+fn parse_hero_augment_rows(raw: &str) -> Vec<HexHeroAugmentPick> {
+    let mut rows = Vec::new();
+    for fields in split_101_pipe_records(raw) {
+        if fields.len() < 5 {
+            continue;
+        }
+        let rank = fields[0].parse::<u32>().unwrap_or(0);
+        let Ok(augment_id) = fields[2].parse::<u32>() else {
+            continue;
+        };
+        let level = fields[3].clone();
+        let tier = match level.as_str() {
+            "kSilver" => "silver",
+            "kGold" => "gold",
+            "kPrismatic" => "prismatic",
+            _ => "",
+        }
+        .to_string();
+        let pick_rate = fields[4].parse::<f64>().unwrap_or(0.0);
+        let grade = fields.get(5).cloned().unwrap_or_default();
+        rows.push(HexHeroAugmentPick {
+            augment_id,
+            rank,
+            level,
+            tier,
+            pick_rate,
+            grade,
+        });
+    }
+    rows
+}
+
+fn parse_pipe_item_rows(raw: &str) -> Vec<HexBuildItemRow> {
+    let mut rows = Vec::new();
+    for chunk in raw.split('#') {
+        let s = chunk.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = s.split('$').collect();
+        let item_ids: Vec<u32> = parts[0]
+            .split(',')
+            .filter_map(|x| x.trim().parse::<u32>().ok())
+            .collect();
+        if item_ids.is_empty() {
+            continue;
+        }
+        let pick_rate = parts.get(1).and_then(|p| p.trim().parse::<f64>().ok());
+        let win_rate = parts.get(2).and_then(|p| p.trim().parse::<f64>().ok());
+        rows.push(HexBuildItemRow {
+            item_ids,
+            pick_rate,
+            win_rate,
+        });
+    }
+    rows
+}
+
+fn extract_json_map(raw: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
+    match raw {
+        Some(Value::Object(m)) => Some(m.clone()),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .ok()
+            .and_then(|v| v.as_object().cloned()),
+        _ => None,
+    }
+}
+
+fn parse_json_item_rows(raw: Option<&Value>, key: &str) -> Vec<HexBuildItemRow> {
+    let Some(obj) = extract_json_map(raw) else {
+        return Vec::new();
+    };
+
+    let mut ordered: Vec<(usize, HexBuildItemRow)> = Vec::new();
+    for (order, val) in &obj {
+        let Some(item) = val.as_object() else {
+            continue;
+        };
+        let ids_str = item.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        let item_ids: Vec<u32> = ids_str
+            .replace(',', "&")
+            .split('&')
+            .filter_map(|x| x.trim().parse::<u32>().ok())
+            .collect();
+        if item_ids.is_empty() {
+            continue;
+        }
+        let idx = order.parse::<usize>().unwrap_or(ordered.len() + 1);
+        ordered.push((
+            idx,
+            HexBuildItemRow {
+                item_ids,
+                win_rate: parse_basis_ratio(item.get("winrate")),
+                pick_rate: parse_basis_ratio(item.get("showrate")),
+            },
+        ));
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    ordered.into_iter().map(|(_, row)| row).collect()
+}
+
+fn map_skill_token(tok: &str) -> String {
+    match tok.trim() {
+        "1" => "Q".to_string(),
+        "2" => "W".to_string(),
+        "3" => "E".to_string(),
+        "4" => "R".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_skill_plans(raw: Option<&Value>) -> Vec<HexSkillPlan> {
+    let Some(obj) = extract_json_map(raw) else {
+        return Vec::new();
+    };
+
+    let mut plans = Vec::new();
+    for val in obj.values() {
+        let Some(plan) = val.as_object() else {
+            continue;
+        };
+        let qwe: Vec<String> = plan
+            .get("qwe")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .split('&')
+            .filter(|s| !s.trim().is_empty())
+            .map(map_skill_token)
+            .collect();
+        if qwe.is_empty() {
+            continue;
+        }
+        let mut best_seq: Vec<String> = Vec::new();
+        let mut best_wr = -1.0_f64;
+        if let Some(sks) = plan.get("sks").and_then(|v| v.as_object()) {
+            for sub in sks.values() {
+                let Some(sub_obj) = sub.as_object() else {
+                    continue;
+                };
+                let seq: Vec<String> = sub_obj
+                    .get("sk")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .split('&')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(map_skill_token)
+                    .collect();
+                let wr = parse_basis_ratio(sub_obj.get("sk_w")).unwrap_or(0.0);
+                if !seq.is_empty() && wr > best_wr {
+                    best_wr = wr;
+                    best_seq = seq;
+                }
+            }
+        }
+        plans.push(HexSkillPlan {
+            qwe,
+            seq: best_seq,
+            pick_rate: parse_basis_ratio(plan.get("qwe_s")),
+            win_rate: parse_basis_ratio(plan.get("qwe_w")),
+        });
+    }
+    plans.sort_by(|a, b| {
+        b.pick_rate
+            .unwrap_or(0.0)
+            .total_cmp(&a.pick_rate.unwrap_or(0.0))
+    });
+    plans
+}
+
+fn parse_hero_partners(raw: &str) -> Vec<HexSynergyPartner> {
+    let mut rows = Vec::new();
+    for chunk in raw.split('#') {
+        let fields: Vec<&str> = chunk.trim().split('|').collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let Ok(champion_id) = fields[0].trim().parse::<i64>() else {
+            continue;
+        };
+        rows.push(HexSynergyPartner {
+            champion_id,
+            win_rate: fields[1].trim().parse::<f64>().unwrap_or(0.0),
+            pick_rate: fields[2].trim().parse::<f64>().unwrap_or(0.0),
+            rank: fields[3].trim().parse::<u32>().unwrap_or(0),
+        });
+    }
+    rows.sort_by_key(|r| if r.rank == 0 { u32::MAX } else { r.rank });
+    rows
+}
+
+/// Parse 101 `itemover_rec` full 6-item build rows:
+/// `"1_3009,3116,3742,4401,6653,6657_0.0753_0.4452;2_..."`
+/// Falls back to `parse_pipe_item_rows` if payload uses `#`/`$` delimiters instead.
+fn parse_itemover_rows(raw: &str) -> Vec<HexBuildItemRow> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains('_') && trimmed.contains(',') {
+        let mut rows = Vec::new();
+        for chunk in trimmed.split(';') {
+            let parts: Vec<&str> = chunk.trim().split('_').collect();
+            if parts.len() < 4 {
+                continue;
+            }
+            let item_ids: Vec<u32> = parts[1]
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .filter(|&id| id > 0)
+                .collect();
+            if item_ids.is_empty() {
+                continue;
+            }
+            let pick_rate = parts[2].trim().parse::<f64>().ok();
+            let win_rate = parts[3].trim().parse::<f64>().ok();
+            rows.push(HexBuildItemRow {
+                item_ids,
+                pick_rate,
+                win_rate,
+            });
+        }
+        if !rows.is_empty() {
+            // Sort by win_rate descending (tie-break pick_rate descending) so top late-game builds surface first
+            rows.sort_by(|a, b| {
+                b.win_rate
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.win_rate.unwrap_or(0.0))
+                    .then_with(|| {
+                        b.pick_rate
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.pick_rate.unwrap_or(0.0))
+                    })
+            });
+            return rows;
+        }
+    }
+    parse_pipe_item_rows(trimmed)
+}
+
+/// Parse 101 `fuwen_hero_rank?championid=<id>` response into structured build, skills, and hero-specific augment ranks.
+pub fn parse_hero_build_detail(root: &Value, champion_id: i64) -> HexHeroBuildDetail {
+    let Some(inner) = extract_101_inner_json(root) else {
+        return HexHeroBuildDetail {
+            champion_id,
+            fetched_at_ms: now_ms(),
+            notice: Some("未解析到该英雄 101 出装与强化数据".to_string()),
+            ..Default::default()
+        };
+    };
+
+    let dtstatdate = inner
+        .get("dtstatdate")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let irank_raw = inner
+        .get("augment_json_irank")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let tiered_raw = inner
+        .get("augment_json")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let mut irank = parse_hero_augment_rows(irank_raw);
+    let tiered = parse_hero_augment_rows(tiered_raw);
+    if irank.is_empty() {
+        irank = tiered.clone();
+    }
+    let tiered_map: HashMap<u32, &HexHeroAugmentPick> =
+        tiered.iter().map(|r| (r.augment_id, r)).collect();
+
+    let mut deduped: HashMap<u32, HexHeroAugmentPick> = HashMap::new();
+    for mut row in irank {
+        if row.tier.is_empty() {
+            if let Some(extra) = tiered_map.get(&row.augment_id) {
+                row.tier = extra.tier.clone();
+                if row.level.is_empty() {
+                    row.level = extra.level.clone();
+                }
+            }
+        }
+        let replace = deduped
+            .get(&row.augment_id)
+            .map(|prev| {
+                let nr = if row.rank == 0 { u32::MAX } else { row.rank };
+                let pr = if prev.rank == 0 { u32::MAX } else { prev.rank };
+                nr < pr
+            })
+            .unwrap_or(true);
+        if replace {
+            deduped.insert(row.augment_id, row);
+        }
+    }
+    let mut augments: Vec<HexHeroAugmentPick> = deduped.into_values().collect();
+    augments.sort_by_key(|r| if r.rank == 0 { u32::MAX } else { r.rank });
+
+    HexHeroBuildDetail {
+        champion_id,
+        dtstatdate,
+        fetched_at_ms: now_ms(),
+        augments,
+        starter: parse_pipe_item_rows(inner.get("itemout").and_then(|v| v.as_str()).unwrap_or("")),
+        boots: parse_pipe_item_rows(inner.get("itemshoes").and_then(|v| v.as_str()).unwrap_or("")),
+        core: parse_json_item_rows(inner.get("itemcore_json"), "itemcore"),
+        first_items: parse_json_item_rows(inner.get("itemone_json"), "itemone"),
+        situational: parse_itemover_rows(
+            inner
+                .get("itemover_rec")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        ),
+        skills: parse_skill_plans(inner.get("skill_json")),
+        partners: parse_hero_partners(
+            inner
+                .get("championid_json")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        ),
+        notice: None,
+    }
+}
+
+pub async fn load_or_fetch_hero_build(
+    client: &Client,
+    champion_id: i64,
+    force_refresh: bool,
+) -> HexHeroBuildDetail {
+    if champion_id <= 0 {
+        return HexHeroBuildDetail::default();
+    }
+    let key = format!("hero-{champion_id}");
+    let url = format!("{BASE_101}/go/battle_info/odp_proxy/fuwen_hero_rank?championid={champion_id}");
+    match fetch_json_cached(client, &key, &url, TTL_RANK_MS, force_refresh).await {
+        Ok(val) => parse_hero_build_detail(&val, champion_id),
+        Err(e) => HexHeroBuildDetail {
+            champion_id,
+            fetched_at_ms: now_ms(),
+            notice: Some(format!("101 本英雄出装拉取失败({e})")),
+            ..Default::default()
         },
     }
 }
@@ -527,15 +1004,59 @@ mod tests {
             "code": 0,
             "data": {
                 "_fieldValues": {
-                    "R15380": r#"{"listcollect":"223_1_未变化_0.5443_0.1445_4,0.0566,0.6075,1&157,0.0532,0.6112,2#104_2_+1_0.5100_0.0900_25,0.04,0.55,1"}"#
+                    "R15380": r#"{"listcollect":"223_1_未变化_0.5443_0.1445_4,0.0566,0.6075,1&157,0.0532,0.6112,2#104_2_+1_0.5100_0.0900_25,0.04,0.55,1#29_92_0_0.4750_0.0807#711_132_0_0.4922_0.0213"}"#
                 }
             }
         });
         let heroes = parse_hero_rank_v2(&raw);
-        assert_eq!(heroes.len(), 2);
+        assert_eq!(heroes.len(), 4);
+        // Sorted strictly by win_rate descending so higher WR always gets equal or better grade
         assert_eq!(heroes[0].champion_id, 223);
         assert_eq!(heroes[0].tier_label, "T0");
+        assert_eq!(heroes[0].grade, "S");
         assert_eq!(heroes[0].partners.len(), 2);
         assert_eq!(heroes[0].partners[0].champion_id, 4);
+        // Vex (711, 49.22%) MUST rank above Twitch (29, 47.50%) despite Twitch's higher 101 popularity rank
+        let vex = heroes.iter().find(|h| h.champion_id == 711).unwrap();
+        let twitch = heroes.iter().find(|h| h.champion_id == 29).unwrap();
+        assert!(vex.win_rate > twitch.win_rate);
+        assert_ne!(vex.grade, "D");
+        assert!(matches!(
+            (vex.grade.as_str(), twitch.grade.as_str()),
+            ("A" | "B", "C" | "D") | ("B", "B")
+        ));
+    }
+
+    #[test]
+    fn parses_101_hero_build_detail_augments_items_skills() {
+        let inner = serde_json::json!({
+            "dtstatdate": "20261206",
+            "augment_json_irank": "kPrismatic:1|223|1004|kPrismatic|0.2450|S#kGold:2|223|1022|kGold|0.1810|A",
+            "itemout": "3112,2003$0.6120$0.5410",
+            "itemshoes": "3111$0.4800$0.5320",
+            "itemcore_json": r#"{"1":{"itemcore":"3084&3083&3075","winrate":"5820","showrate":"3140"}}"#,
+            "itemone_json": r#"{"1":{"itemone":"3084","winrate":"5610","showrate":"6200"}}"#,
+            "itemover_rec": "1_3009,3116,3742,4401,6653,6657_0.0753_0.4452;2_3009,3116,4401,4633,6653,6657_0.0072_0.5421",
+            "skill_json": r#"{"1":{"qwe":"1&3&2","qwe_s":"6800","qwe_w":"5420","sks":{"1":{"sk":"1&2&3&1&1&4","sk_s":"4200","sk_w":"5500"}}}}"#,
+            "championid_json": "4|0.6075|0.0566|1#157|0.5900|0.0410|2"
+        });
+        let raw = serde_json::json!({
+            "code": 0,
+            "data": { "_fieldValues": { "R1": inner.to_string() } }
+        });
+        let detail = parse_hero_build_detail(&raw, 223);
+        assert_eq!(detail.champion_id, 223);
+        assert_eq!(detail.augments.len(), 2);
+        assert_eq!(detail.situational.len(), 2);
+        // Sorted by win_rate descending: 0.5421 row comes first with all 6 items parsed
+        assert_eq!(detail.situational[0].item_ids, vec![3009, 3116, 4401, 4633, 6653, 6657]);
+        assert!((detail.situational[0].win_rate.unwrap() - 0.5421).abs() < 1e-4);
+        assert_eq!(detail.augments[0].augment_id, 1004);
+        assert_eq!(detail.augments[0].grade, "S");
+        assert_eq!(detail.core[0].item_ids, vec![3084, 3083, 3075]);
+        assert!((detail.core[0].win_rate.unwrap() - 0.582).abs() < 1e-4);
+        assert_eq!(detail.skills[0].qwe, vec!["Q", "E", "W"]);
+        assert_eq!(detail.skills[0].seq, vec!["Q", "W", "E", "Q", "Q", "R"]);
+        assert_eq!(detail.partners.len(), 2);
     }
 }

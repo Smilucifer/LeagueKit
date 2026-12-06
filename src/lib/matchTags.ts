@@ -1,4 +1,5 @@
 import type { ScoredMatchItem, ScoredParticipant } from "@/types/ipc";
+import { isSrRankedQueue } from "@/lib/scoreTheme";
 
 export interface SingleMatchPill {
   key: string;
@@ -39,11 +40,33 @@ export function computeSingleMatchPills(
 
   const pills: SingleMatchPill[] = [];
 
-  // 1. Multi-kills (deduct higher streaks from lower, matching LeagueAkari)
+  // 0. Score-driven MVP / SVP badges (highest visual priority)
+  if (p.score?.isMvp) {
+    pills.push({
+      key: "mvp",
+      label: "MVP",
+      cls: "bg-[#f5c97a] text-[#141418] font-bold",
+      title: "本局胜方评分第一（纯表现分 " + p.score.performanceScore.toFixed(2) + "）",
+      priority: 30000,
+    });
+  } else if (p.score?.isSvp) {
+    pills.push({
+      key: "svp",
+      label: "SVP",
+      cls: "bg-[#7c3aed] text-white font-bold",
+      title: "本局败方评分第一（纯表现分 " + p.score.performanceScore.toFixed(2) + "）",
+      priority: 25000,
+    });
+  }
+
+  // 1. Multi-kills (Riot counters are inclusive, take direct non-negative diffs)
   const penta = p.pentaKills ?? 0;
-  const quadra = Math.max(0, (p.quadraKills ?? 0) - penta);
-  const triple = Math.max(0, (p.tripleKills ?? 0) - quadra - penta);
-  const dbl = Math.max(0, (p.doubleKills ?? 0) - triple - quadra - penta);
+  const rawQuadra = p.quadraKills ?? 0;
+  const rawTriple = p.tripleKills ?? 0;
+  const rawDouble = p.doubleKills ?? 0;
+  const quadra = Math.max(0, rawQuadra - penta);
+  const triple = Math.max(0, rawTriple - rawQuadra);
+  const dbl = Math.max(0, rawDouble - rawTriple);
   if (penta > 0) {
     pills.push({ key: "penta", label: fmtTimes("五杀", penta), cls: "bg-[#9f1239] text-white", title: "本局五杀", priority: 20000 });
   } else if (quadra > 0) {
@@ -147,7 +170,7 @@ export function computeSingleMatchPills(
     pills.push({ key: "hook", label: fmtTimes("好勾", p.knockEnemyIntoTeamAndKill), cls: "bg-[#6b21a8] text-white", title: "将敌人拉/推入己方阵型并击杀 " + p.knockEnemyIntoTeamAndKill + " 次", priority: 1690 });
   }
   const durMins = Math.max(1, m.gameDurationSec / 60);
-  const isSr = m.queueId === 420 || m.queueId === 440;
+  const isSr = isSrRankedQueue(m.queueId);
   if ((p.killsNearEnemyTurret ?? 0) >= durMins / (isSr ? 5 : 1.5)) {
     pills.push({ key: "dive", label: fmtTimes("越塔", p.killsNearEnemyTurret), cls: "bg-[#be123c] text-white", title: "敌方防御塔附近击杀 " + p.killsNearEnemyTurret + " 次", priority: 1660 });
   }

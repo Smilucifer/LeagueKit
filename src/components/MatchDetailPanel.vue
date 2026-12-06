@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { useMatchesStore, type DetailSubTab } from "@/stores/matches";
+import {
+  augmentBorderClass,
+  augmentTooltip,
+  formatSingleScore,
+  isKiwiQueue,
+  singleMatchScoreColor,
+} from "@/lib/scoreTheme";
 import type { ScoredMatchItem, ScoredParticipant } from "@/types/ipc";
 import { Sparkles, RefreshCw, ArrowRight } from "lucide-vue-next";
 
@@ -41,7 +48,7 @@ watch(
   { immediate: true }
 );
 
-const isKiwi = computed(() => props.match.queueId === 2400 || props.match.queueId === 3270);
+const isKiwi = computed(() => isKiwiQueue(props.match.queueId));
 const durMins = computed(() => Math.max(1, props.match.gameDurationSec / 60));
 
 const maxDmg = computed(() => Math.max(1, ...props.match.participants.map((p) => p.damageToChampions)));
@@ -89,17 +96,11 @@ function fmtMinSec(ms: number): string {
 }
 
 function augBorder(augId: number): string {
-  const meta = matchesStore.augmentMeta(augId);
-  if (!meta) return "border-white/20 bg-[#27272d]";
-  if (meta.level === "kPrismatic") return "border-[#d8b4fe]/75 bg-[#581c87]/35";
-  if (meta.level === "kGold") return "border-[#f5c97a]/70 bg-[#78350f]/35";
-  return "border-[#94a3b8]/60 bg-[#334155]/35";
+  return augmentBorderClass(matchesStore.augmentMeta(augId));
 }
 
 function augTitle(augId: number): string {
-  const meta = matchesStore.augmentMeta(augId);
-  if (!meta) return "海克斯强化 #" + augId;
-  return meta.name + " [" + meta.levelZh + "]\n" + (meta.tooltip || "");
+  return augmentTooltip(augId, matchesStore.augmentMeta(augId));
 }
 
 function participantById(pid: number): ScoredParticipant | null {
@@ -128,15 +129,26 @@ const filteredEvents = computed(() => {
 const tableRows = computed(() => {
   if (activeSubTab.value !== "table") return [];
   const ps = props.match.participants;
-  const makeRow = (label: string, fn: (p: ScoredParticipant) => number, fmt: (v: number) => string) => {
+  const makeRow = (
+    label: string,
+    fn: (p: ScoredParticipant) => number,
+    fmt: (v: number) => string,
+    highlight: "max" | "min" | "none" = "max"
+  ) => {
     const vals = ps.map(fn);
-    const maxV = Math.max(...vals);
-    return { label, vals, maxV, fmt };
+    const bestV =
+      highlight === "max"
+        ? Math.max(...vals)
+        : highlight === "min"
+          ? Math.min(...vals)
+          : Number.NaN;
+    return { label, vals, bestV, highlight, fmt };
   };
   return [
-    makeRow("NGA Score", (p) => p.score?.finalScore ?? 0, (v) => (v > 0 ? v.toFixed(1) : "—")),
+    makeRow("单局评分", (p) => p.score?.finalScore ?? 0, (v) => (v > 0 ? v.toFixed(1) : "—")),
+    makeRow("纯表现分", (p) => p.score?.performanceScore ?? 0, (v) => (v > 0 ? v.toFixed(2) : "—")),
     makeRow("击杀", (p) => p.kills, (v) => String(v)),
-    makeRow("阵亡", (p) => p.deaths, (v) => String(v)),
+    makeRow("阵亡", (p) => p.deaths, (v) => String(v), "none"),
     makeRow("助攻", (p) => p.assists, (v) => String(v)),
     makeRow("参团率", (p) => kpPct(p), (v) => v + "%"),
     makeRow("对英雄总伤害", (p) => p.damageToChampions, fmtNum),
@@ -211,7 +223,8 @@ const chartData = computed(() => {
       <div
         v-for="teamId in [100, 200]"
         :key="teamId"
-        class="min-w-[740px] overflow-hidden rounded-lg border border-white/[0.07] bg-[#19191e]"
+        class="overflow-hidden rounded-lg border border-white/[0.07] bg-[#19191e]"
+        :class="isKiwi ? 'min-w-[832px]' : 'min-w-[728px]'"
       >
         <!-- Team Banner -->
         <div
@@ -228,12 +241,12 @@ const chartData = computed(() => {
             </span>
             <span class="num text-white/65">{{ fmtK(teamStats(teamId).gold) }}</span>
           </div>
-          <div class="w-[88px] shrink-0 text-center text-[11px] text-white/50">KDA</div>
-          <div v-if="isKiwi" class="w-[96px] shrink-0 text-center text-[11px] text-white/50">海克斯强化</div>
-          <div class="w-[132px] shrink-0 text-center text-[11px] text-white/50">伤害 / 承伤</div>
-          <div class="w-[64px] shrink-0 text-right text-[11px] text-white/50">经济</div>
-          <div class="w-[162px] shrink-0 text-center text-[11px] text-white/50">装备</div>
-          <div class="w-[38px] shrink-0 text-right text-[11px] text-white/50">NGA</div>
+          <div class="w-[100px] shrink-0 text-center text-[12px] text-white/60">KDA</div>
+          <div v-if="isKiwi" class="w-[96px] shrink-0 text-center text-[12px] text-white/60">海克斯强化</div>
+          <div class="w-[132px] shrink-0 text-center text-[12px] text-white/60">伤害 / 承伤</div>
+          <div class="w-[64px] shrink-0 text-right text-[12px] text-white/60">经济</div>
+          <div class="w-[162px] shrink-0 text-center text-[12px] text-white/60">装备</div>
+          <div class="w-[46px] shrink-0 text-right text-[12px] text-white/60">评分</div>
         </div>
 
         <!-- Compact 5 Player Rows (Every Non-Name Column Has Strict Fixed Width!) -->
@@ -288,13 +301,13 @@ const chartData = computed(() => {
               </button>
             </div>
 
-            <!-- KDA + KP (Fixed 88px) -->
-            <div class="num w-[88px] shrink-0 text-center leading-tight">
-              <div class="text-[12px] font-semibold text-white">
+            <!-- KDA + KP (Fixed 100px to prevent ARAM high-kill wrap) -->
+            <div class="num w-[100px] shrink-0 text-center leading-tight">
+              <div class="whitespace-nowrap text-[12px] font-semibold text-white">
                 {{ p.kills }}/{{ p.deaths }}/{{ p.assists }}
-                <span class="text-[10.5px] font-normal text-white/60">({{ kpPct(p) }}%)</span>
+                <span class="text-[11px] font-normal text-white/60">({{ kpPct(p) }}%)</span>
               </div>
-              <div class="text-[10.5px] text-white/50">{{ kdaRatio(p) }} KDA</div>
+              <div class="text-[11px] text-white/55">{{ kdaRatio(p) }} KDA</div>
             </div>
 
             <!-- KIWI Augments (STRICT Fixed 96px 4-slot grid -> 100% column alignment!) -->
@@ -366,20 +379,33 @@ const chartData = computed(() => {
               </div>
             </div>
 
-            <!-- NGA Single Score (Fixed 38px, guaranteed zero clipping!) -->
+            <!-- OP.GG 10-Point Single Score + MVP/SVP (Fixed 46px) -->
             <div
-              class="num w-[38px] shrink-0 text-right text-[12.5px] font-bold"
-              :class="
-                !p.score
-                  ? 'text-white/40'
-                  : p.score.finalScore >= 79
-                    ? 'text-[#f5c97a]'
-                    : p.score.finalScore >= 64
-                      ? 'text-[#5eead4]'
-                      : 'text-[#fb7185]'
+              class="num flex w-[46px] shrink-0 flex-col items-end justify-center leading-tight"
+              :title="
+                p.score
+                  ? p.score.dominantRole + ' · 评级 ' + p.score.matchGrade + '（纯表现 ' + p.score.performanceScore.toFixed(2) + '）'
+                  : '不计分'
               "
             >
-              {{ p.score ? p.score.finalScore.toFixed(0) : "—" }}
+              <div
+                class="text-[12.5px] font-bold"
+                :class="singleMatchScoreColor(p.score?.finalScore)"
+              >
+                {{ formatSingleScore(p.score?.finalScore) }}
+              </div>
+              <span
+                v-if="p.score?.isMvp"
+                class="mt-0.5 rounded bg-[#f5c97a] px-1 text-[9.5px] font-bold leading-[14px] text-[#141418]"
+              >
+                MVP
+              </span>
+              <span
+                v-else-if="p.score?.isSvp"
+                class="mt-0.5 rounded bg-[#7c3aed] px-1 text-[9.5px] font-bold leading-[14px] text-white"
+              >
+                SVP
+              </span>
             </div>
           </div>
         </div>
@@ -423,7 +449,7 @@ const chartData = computed(() => {
               class="num px-1.5 py-1.5 text-center"
               :class="[
                 match.participants[idx]?.puuid === activePuuid ? 'bg-[#3b82f6]/[0.08]' : '',
-                val > 0 && val === row.maxV ? 'font-bold text-[#fcd34d]' : 'text-white/85',
+                row.highlight !== 'none' && val > 0 && val === row.bestV ? 'font-bold text-[#fcd34d]' : 'text-white/85',
               ]"
             >
               {{ row.fmt(val) }}
@@ -471,6 +497,9 @@ const chartData = computed(() => {
           </span>
         </div>
         <div class="max-h-[300px] divide-y divide-white/[0.045] overflow-y-auto rounded-lg border border-white/[0.07] bg-[#18181d]">
+          <div v-if="filteredEvents.length === 0" class="py-8 text-center text-[12px] text-white/55">
+            当前筛选分类下暂无事件记录
+          </div>
           <div
             v-for="(ev, idx) in filteredEvents"
             :key="idx"
@@ -538,6 +567,9 @@ const chartData = computed(() => {
         <span>正在加载技能加点与出装顺序...</span>
       </div>
       <div v-else-if="tlError" class="py-6 text-center text-[12.5px] text-[#fb7185]">{{ tlError }}</div>
+      <div v-else-if="timeline && timeline.builds.length === 0" class="py-8 text-center text-[12px] text-white/55">
+        该对局暂无技能加点与出装时间线数据
+      </div>
       <div v-else-if="timeline" class="flex max-h-[340px] flex-col gap-2 overflow-y-auto">
         <div
           v-for="b in timeline.builds"

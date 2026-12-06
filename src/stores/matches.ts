@@ -212,7 +212,7 @@ export const useMatchesStore = defineStore("matches", () => {
   async function ensureHexData(forceRefresh = false) {
     if (!hexListenerBound) {
       hexListenerBound = true;
-      await safeListen<string>("hexdata:ready", () => {
+      await safeListen<boolean>("hexdata:ready", () => {
         void fetchHexData(false);
       });
     }
@@ -248,6 +248,10 @@ export const useMatchesStore = defineStore("matches", () => {
         platformMatchId: platformMatchId || null,
       });
       if (res) {
+        const keys = Object.keys(timelines.value);
+        if (keys.length >= 30) {
+          delete timelines.value[Number(keys[0])];
+        }
         timelines.value[gameId] = markRaw(res);
         triggerRef(timelines);
       }
@@ -377,6 +381,29 @@ export const useMatchesStore = defineStore("matches", () => {
     tabs.value.splice(idx, 1);
     delete tabUiState.value[puuid];
     delete detailSubTabs.value[puuid];
+    const prefix = puuid + ":";
+    for (const k of Object.keys(overviews.value)) {
+      if (k.startsWith(prefix)) delete overviews.value[k];
+    }
+    triggerRef(overviews);
+    for (const k of Object.keys(displayLimits.value)) {
+      if (k.startsWith(prefix)) delete displayLimits.value[k];
+    }
+    for (const k of Object.keys(errorKeys.value)) {
+      if (k.startsWith(prefix)) delete errorKeys.value[k];
+    }
+    for (const k of Object.keys(loadingKeys.value)) {
+      if (k.startsWith(prefix)) {
+        delete loadingKeys.value[k];
+        reqSeq[k] = (reqSeq[k] ?? 0) + 1;
+      }
+    }
+    for (const k of Object.keys(loadingMoreKeys.value)) {
+      if (k.startsWith(prefix)) {
+        delete loadingMoreKeys.value[k];
+        reqSeq[k] = (reqSeq[k] ?? 0) + 1;
+      }
+    }
     if (activePuuid.value === puuid) {
       const next = tabs.value[Math.max(0, idx - 1)] ?? tabs.value[0] ?? null;
       activePuuid.value = next ? next.puuid : null;
@@ -421,9 +448,12 @@ export const useMatchesStore = defineStore("matches", () => {
     }
   }
 
+  const reqSeq: Record<string, number> = {};
+
   async function syncPlayer(puuid: string, queue: QueueFilter, forceRefresh: boolean) {
     const key = puuid + ":" + queue;
-    if (loadingKeys.value[key]) return;
+    if (loadingKeys.value[key] || loadingMoreKeys.value[key]) return;
+    const seq = (reqSeq[key] = (reqSeq[key] ?? 0) + 1);
     loadingKeys.value[key] = true;
     errorKeys.value[key] = null;
     try {
@@ -436,6 +466,7 @@ export const useMatchesStore = defineStore("matches", () => {
         pages: 3,
         displayLimit: limit,
       });
+      if (seq !== reqSeq[key]) return;
       if (res) {
         overviews.value[key] = markRaw(res);
         triggerRef(overviews);
@@ -447,9 +478,13 @@ export const useMatchesStore = defineStore("matches", () => {
         }
       }
     } catch (err) {
-      errorKeys.value[key] = err instanceof Error ? err.message : String(err);
+      if (seq === reqSeq[key]) {
+        errorKeys.value[key] = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      loadingKeys.value[key] = false;
+      if (seq === reqSeq[key]) {
+        loadingKeys.value[key] = false;
+      }
     }
   }
 
@@ -459,6 +494,7 @@ export const useMatchesStore = defineStore("matches", () => {
     const queue = queueFilter.value;
     const key = puuid + ":" + queue;
     if (loadingMoreKeys.value[key] || loadingKeys.value[key]) return;
+    const seq = (reqSeq[key] = (reqSeq[key] ?? 0) + 1);
     const cur = overviews.value[key];
     const batchSize = pages * 40;
     const currentStored = cur ? cur.totalStoredInQueue : 0;
@@ -473,15 +509,20 @@ export const useMatchesStore = defineStore("matches", () => {
         pages,
         displayLimit: nextLimit,
       });
+      if (seq !== reqSeq[key]) return;
       if (res) {
         displayLimits.value[key] = nextLimit;
         overviews.value[key] = markRaw(res);
         triggerRef(overviews);
       }
     } catch (err) {
-      errorKeys.value[key] = err instanceof Error ? err.message : String(err);
+      if (seq === reqSeq[key]) {
+        errorKeys.value[key] = err instanceof Error ? err.message : String(err);
+      }
     } finally {
-      loadingMoreKeys.value[key] = false;
+      if (seq === reqSeq[key]) {
+        loadingMoreKeys.value[key] = false;
+      }
     }
   }
 

@@ -5,7 +5,7 @@
 //! real-time streaks (>= 4 W/L) and concrete Pentakills are exempt from the sample floor.
 
 use crate::lcu::matches::{RecentTeammateStat, ScoredMatchItem};
-use crate::scoring::DataSourceKind;
+use crate::scoring::{DataSourceKind, AGGREGATION_WINDOW};
 use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::HexDataSnapshot;
 use crate::storage::NormalizedParticipant;
@@ -21,11 +21,17 @@ const MIN_VALID_SAMPLES: usize = 8;
 const KNOWN_GW_BASE_IDS: &[u32] = &[3123, 3916, 3076, 3165, 3033, 3075, 6609, 3011];
 const SERPENTS_FANG_ID: u32 = 6695;
 const COLLECTOR_ID: u32 = 6676;
-const HEARTSTEEL_ID: u32 = 3084;
 const WARMOG_ID: u32 = 3083;
-const HUBRIS_ID: u32 = 6697;
 const ZHONYA_ID: u32 = 3157;
 const BURN_BASE_IDS: &[u32] = &[6653, 2503, 3118];
+/// Permanent stacking items (excluding Tear of the Goddess series):
+/// 心之钢 (3084), 狂妄 (6697), 黑暗封印 (1082), 梅贾的窃魂卷 (3041),
+/// 时光之杖 (6657 / 3027).
+const STACKING_BASE_IDS: &[u32] = &[3084, 6697, 1082, 3041, 6657, 3027];
+/// Tear of the Goddess series (水滴系列):
+/// 女神之泪 (3070), 大天使/炽天使 (3003/3040), 魔宗/魔切 (3004/3042),
+/// 凛冬/末日寒冬 (3119/3121), 耳语头环/歌之权冠 (2526/2530).
+const TEAR_BASE_IDS: &[u32] = &[3070, 3003, 3040, 3004, 3042, 3119, 3121, 2526, 2530];
 
 const SPELL_EXHAUST: u32 = 3;
 const SPELL_SNOWBALL: u32 = 32;
@@ -109,7 +115,7 @@ pub fn compute_player_fun_tags(
     let valid: Vec<&ScoredMatchItem> = scored_matches
         .iter()
         .filter(|m| !m.is_remake)
-        .take(20)
+        .take(AGGREGATION_WINDOW)
         .collect();
     let n = valid.len();
     if n == 0 {
@@ -186,9 +192,9 @@ pub fn compute_player_fun_tags(
 
     // Accumulators across valid matches (<= 20)
     let mut collector_games = 0usize;
-    let mut heartsteel_games = 0usize;
+    let mut stacking_games = 0usize;
+    let mut tear_games = 0usize;
     let mut warmog_games = 0usize;
-    let mut hubris_games = 0usize;
     let mut burn_games = 0usize;
     let mut zhonya_games = 0usize;
     let mut conscience_games = 0usize;
@@ -242,14 +248,14 @@ pub fn compute_player_fun_tags(
         if has_base_item(&me.items, COLLECTOR_ID) {
             collector_games += 1;
         }
-        if has_base_item(&me.items, HEARTSTEEL_ID) {
-            heartsteel_games += 1;
+        if has_any_base_item(&me.items, STACKING_BASE_IDS) {
+            stacking_games += 1;
+        }
+        if has_any_base_item(&me.items, TEAR_BASE_IDS) {
+            tear_games += 1;
         }
         if has_base_item(&me.items, WARMOG_ID) {
             warmog_games += 1;
-        }
-        if has_base_item(&me.items, HUBRIS_ID) {
-            hubris_games += 1;
         }
         if has_any_base_item(&me.items, BURN_BASE_IDS) {
             burn_games += 1;
@@ -343,7 +349,13 @@ pub fn compute_player_fun_tags(
 
         if is_ranked {
             let pos = me.team_position.trim().to_ascii_uppercase();
-            let is_sup = pos == "UTILITY" || pos == "SUPPORT";
+            let role_is_sup = m
+                .me
+                .score
+                .as_ref()
+                .map(|s| matches!(s.dominant_role.as_str(), "软辅" | "硬辅" | "法游辅"))
+                .unwrap_or(false);
+            let is_sup = pos == "UTILITY" || pos == "SUPPORT" || (pos.is_empty() && role_is_sup);
             let vis_pm = me.vision_score.max(0.0) / mins;
             if is_sup {
                 sr_sup_games += 1;
@@ -401,15 +413,15 @@ pub fn compute_player_fun_tags(
         });
     }
 
-    // #2 心之钢赌狗 (KIWI / ARAM)
-    if is_aram_like && heartsteel_games >= 3 && (heartsteel_games as f64 / nf) >= 0.25 {
-        let pct = (heartsteel_games as f64 / nf * 100.0).round() as u32;
+    // #2 叠层狂魔（合并心之钢/狂妄/黑暗封印/杀人书/时光之杖/育恩塔尔等叠层装备，不含水滴系列）
+    if stacking_games >= 3 && (stacking_games as f64 / nf) >= 0.25 {
+        let pct = (stacking_games as f64 / nf * 100.0).round() as u32;
         cands.push(CandidateTag {
             tag: PlayerFunTag {
-                id: "heartsteel".to_string(),
-                label: "心之钢赌狗".to_string(),
+                id: "stacking_maniac".to_string(),
+                label: "叠层狂魔".to_string(),
                 tone: FunTagTone::Meme,
-                detail: format!("近 {n} 场中有 {heartsteel_games} 场出心之钢（{pct}%），叮叮当当"),
+                detail: format!("近 {n} 场中有 {stacking_games} 场出心之钢/狂妄/杀人书/时光等叠层装（{pct}%）"),
             },
             priority: 87 + (pct / 10),
         });
@@ -429,15 +441,15 @@ pub fn compute_player_fun_tags(
         });
     }
 
-    // #13 狂妄叠层狂 (KIWI / ARAM)
-    if is_aram_like && hubris_games >= 3 && (hubris_games as f64 / nf) >= 0.20 {
-        let pct = (hubris_games as f64 / nf * 100.0).round() as u32;
+    // #13 我真要哭了（水滴系列：女神之泪/大天使/炽天使/魔宗/魔切/凛冬/末日寒冬/耳语头环/歌之权冠）
+    if tear_games >= 3 && (tear_games as f64 / nf) >= 0.25 {
+        let pct = (tear_games as f64 / nf * 100.0).round() as u32;
         cands.push(CandidateTag {
             tag: PlayerFunTag {
-                id: "hubris_stacker".to_string(),
-                label: "狂妄叠层狂".to_string(),
+                id: "tear_stacker".to_string(),
+                label: "我真要哭了".to_string(),
                 tone: FunTagTone::Meme,
-                detail: format!("近 {n} 场中有 {hubris_games} 场出狂妄（{pct}%）"),
+                detail: format!("近 {n} 场中有 {tear_games} 场出女神之泪系列装备（{pct}%）"),
             },
             priority: 85 + (pct / 12),
         });
@@ -894,18 +906,9 @@ mod tests {
             id,
             name: format!("Item{id}"),
             gold_total: 2800,
-            tags: vec![],
-            icon_url: String::new(),
-            heal_shield_power: 0.0,
-            ad: 0.0,
-            ap: 0.0,
-            attack_speed: 0.0,
-            crit: 0.0,
-            armor: 0.0,
-            mr: 0.0,
-            hp: 0.0,
             has_mana,
             has_grievous_wounds: has_gw,
+            ..Default::default()
         }
     }
 
@@ -972,9 +975,48 @@ mod tests {
         assert!(tags.iter().any(|t| t.id == "hot_streak"));
         assert!(tags.iter().any(|t| t.id == "hex_blessed"));
         assert!(tags.iter().any(|t| t.id == "collector"));
-        assert!(tags.iter().any(|t| t.id == "hubris_stacker"));
+        assert!(tags.iter().any(|t| t.id == "stacking_maniac" && t.label == "叠层狂魔"));
+        assert!(!tags.iter().any(|t| t.id == "tear_stacker"));
         assert!(tags.iter().any(|t| t.id == "team_conscience"));
         assert!(tags.iter().any(|t| t.id == "mana_anxiety"));
+    }
+
+    #[test]
+    fn stacking_maniac_merges_stacking_items_and_excludes_tear_series() {
+        let catalog = DDragonCatalog::default();
+        // 10 games: 1 Heartsteel (3084), 1 KIWI Hubris (126697), 1 RoA (6657) -> 3/10 = 30% >= 25%
+        // Plus 4 games with Tear series (3070, 3040, 3042, 2530) -> 4/10 = 40% >= 25%
+        let items_seq: [[u32; 7]; 10] = [
+            [3084, 0, 0, 0, 0, 0, 0],
+            [126697, 0, 0, 0, 0, 0, 0],
+            [6657, 0, 0, 0, 0, 0, 0],
+            [3070, 0, 0, 0, 0, 0, 0],
+            [3040, 0, 0, 0, 0, 0, 0],
+            [3042, 0, 0, 0, 0, 0, 0],
+            [2530, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+        ];
+        let games: Vec<ScoredMatchItem> = items_seq
+            .iter()
+            .enumerate()
+            .map(|(i, &it)| mk_scored_match((i + 1) as i64, i % 2 == 0, it, DataSourceKind::SgpFull))
+            .collect();
+        let tags = compute_player_fun_tags("kiwi", &games, &[], &catalog, &HexDataSnapshot::default());
+        assert!(tags.iter().any(|t| t.id == "stacking_maniac" && t.label == "叠层狂魔"));
+        assert!(tags.iter().any(|t| t.id == "tear_stacker" && t.label == "我真要哭了"));
+
+        // Tear-only games must trigger "我真要哭了" and must NOT trigger "叠层狂魔"
+        let tear_only: Vec<ScoredMatchItem> = (0..10)
+            .map(|i| {
+                let it = if i < 4 { [3121, 0, 0, 0, 0, 0, 0] } else { [0; 7] };
+                mk_scored_match((i + 1) as i64, i % 2 == 0, it, DataSourceKind::SgpFull)
+            })
+            .collect();
+        let tear_tags = compute_player_fun_tags("ranked", &tear_only, &[], &catalog, &HexDataSnapshot::default());
+        assert!(tear_tags.iter().any(|t| t.id == "tear_stacker" && t.label == "我真要哭了"));
+        assert!(!tear_tags.iter().any(|t| t.id == "stacking_maniac"));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted } from "vue";
 import { useAppStore } from "@/stores/app";
+import { useLiveStore } from "@/stores/live";
+import { useMatchesStore } from "@/stores/matches";
 import type { SurfaceName } from "@/types/ipc";
 import MainWindow from "@/windows/main/MainWindow.vue";
 import OverlayAugments from "@/windows/overlays/OverlayAugments.vue";
@@ -11,10 +13,25 @@ import OverlayDraft from "@/windows/overlays/OverlayDraft.vue";
 
 const props = defineProps<{ surface: SurfaceName }>();
 const store = useAppStore();
+const liveStore = useLiveStore();
+const matchesStore = useMatchesStore();
 
 onMounted(() => {
+  void liveStore.bootstrap();
   if (props.surface === "main") {
     void store.bootstrap();
+  } else {
+    // Only preload DDragon / HexData on overlay WebViews that actually render them
+    if (
+      props.surface === "overlay-build" ||
+      props.surface === "overlay-players" ||
+      props.surface === "overlay-draft"
+    ) {
+      void matchesStore.ensureDDragon();
+    }
+    if (props.surface === "overlay-draft" || props.surface === "overlay-build") {
+      void matchesStore.ensureHexData(false);
+    }
   }
 });
 </script>

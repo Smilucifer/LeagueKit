@@ -24,12 +24,73 @@ pub struct OverlayBox {
     pub enabled: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SpecialBuildRule {
+    pub id: String,
+    pub enabled: bool,
+    pub title: String,
+    /// Match augment CN name if any keyword is contained (e.g. "装甲冲击", "暴击飞弹")
+    pub augment_keywords: Vec<String>,
+    /// Optional tooltip semantic match: all groups in an entry must match (e.g. ["攻击", "魔法伤害"])
+    #[serde(default)]
+    pub tooltip_all_keywords: Vec<String>,
+    pub recommended_item_ids: Vec<u32>,
+    pub advice: String,
+    /// When true, prioritize recommended item in death gold-deficit guidance before completing core items
+    #[serde(default)]
+    pub priority_before_core: bool,
+}
+
+pub fn default_special_build_rules() -> Vec<SpecialBuildRule> {
+    vec![
+        SpecialBuildRule {
+            id: "armor_crash_chain_vest".to_string(),
+            enabled: true,
+            title: "装甲冲击 → 多锁子甲开局".to_string(),
+            augment_keywords: vec!["装甲冲击".to_string()],
+            tooltip_all_keywords: Vec::new(),
+            recommended_item_ids: vec![1031], // 锁子甲 (800G)
+            advice: "抓到「装甲冲击」先连买 2~3 件锁子甲 (800G) 拉满护甲收益，再转反甲/日炎/兰顿".to_string(),
+            priority_before_core: true,
+        },
+        SpecialBuildRule {
+            id: "onhit_magic_terminus".to_string(),
+            enabled: true,
+            title: "攻击附带法伤 / 飞弹 → 推荐界弓".to_string(),
+            augment_keywords: vec![
+                "暴击飞弹".to_string(),
+                "点亮他们".to_string(),
+                "注魔".to_string(),
+                "嗡嗡怪兽".to_string(),
+                "鼓声暴起".to_string(),
+                "深红钴蓝闪光".to_string(),
+                "将他们放倒".to_string(),
+            ],
+            tooltip_all_keywords: vec!["攻击".to_string(), "魔法伤害".to_string()],
+            recommended_item_ids: vec![3302], // 界弓 (3000G)
+            advice: "拥有攻击附带法伤/飞弹类强化，推荐出「界弓」(3000G) 吃满攻速与双穿".to_string(),
+            priority_before_core: false,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct OverlayLayoutConfig {
+    #[serde(default)]
+    pub layout_schema_version: u32,
     pub opacity: f64,
     pub ocr_hotkey: String,
     pub toggle_side_hotkey: String,
+    #[serde(default = "default_true")]
+    pub auto_detect_augments: bool,
+    #[serde(default = "default_special_build_rules")]
+    pub special_build_rules: Vec<SpecialBuildRule>,
     pub augments: OverlayBox,
     pub death: OverlayBox,
     pub build: OverlayBox,
@@ -40,16 +101,19 @@ pub struct OverlayLayoutConfig {
 impl Default for OverlayLayoutConfig {
     fn default() -> Self {
         Self {
-            opacity: 0.86,
+            layout_schema_version: 5,
+            opacity: 0.94,
             ocr_hotkey: "F8".to_string(),
             toggle_side_hotkey: "F6".to_string(),
+            auto_detect_augments: true,
+            special_build_rules: default_special_build_rules(),
             augments: OverlayBox {
-                // Horizontally centered 1094x104 on 1920x1080 (0.215 + 0.57/2 = 0.500),
-                // positioned ~10px directly above the 3 centered native augment cards.
-                x: 0.215,
-                y: 0.165,
-                w: 0.57,
-                h: 0.096,
+                // Horizontally centered ~1132x145 on 1920x1080 (0.205 + 0.59/2 = 0.500),
+                // raised cleanly above the 3 native augment cards & coin piles (bottom 0.182 < native card top ~0.19).
+                x: 0.205,
+                y: 0.048,
+                w: 0.59,
+                h: 0.134,
                 enabled: true,
             },
             death: OverlayBox {
@@ -60,24 +124,27 @@ impl Default for OverlayLayoutConfig {
                 enabled: true,
             },
             build: OverlayBox {
-                x: 0.768,
-                y: 0.18,
-                w: 0.216,
-                h: 0.42,
+                // HexBox+ right-side dynamic build card (~372x459 on 1920x1080; bottom 0.570 well above minimap)
+                x: 0.796,
+                y: 0.145,
+                w: 0.194,
+                h: 0.425,
                 enabled: true,
             },
             players: OverlayBox {
-                x: 0.768,
-                y: 0.62,
-                w: 0.216,
-                h: 0.253,
-                enabled: true,
+                // Disabled by default per user preference (keep right-side build only; opt-in via Settings)
+                x: 0.012,
+                y: 0.045,
+                w: 0.195,
+                h: 0.275,
+                enabled: false,
             },
             draft: OverlayBox {
-                x: 0.04,
-                y: 0.10,
-                w: 0.92,
-                h: 0.80,
+                // Transparent full-client canvas anchored 1:1 to RCLIENT; only micro-badges paint
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
                 enabled: true,
             },
         }
@@ -138,33 +205,125 @@ pub fn config_file_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("LeagueKit").join("overlay_layout.json"))
 }
 
+fn sanitize_box(b: &mut OverlayBox) {
+    if !b.x.is_finite() { b.x = 0.0; }
+    if !b.y.is_finite() { b.y = 0.0; }
+    if !b.w.is_finite() { b.w = 0.2; }
+    if !b.h.is_finite() { b.h = 0.1; }
+    b.x = b.x.clamp(0.0, 0.95);
+    b.y = b.y.clamp(0.0, 0.95);
+    b.w = b.w.clamp(0.05, 1.0);
+    b.h = b.h.clamp(0.03, 1.0);
+}
+
+pub fn sanitize_layout_config(cfg: &mut OverlayLayoutConfig) {
+    if !cfg.opacity.is_finite() {
+        cfg.opacity = 0.86;
+    }
+    cfg.opacity = cfg.opacity.clamp(0.35, 1.0);
+    sanitize_box(&mut cfg.augments);
+    sanitize_box(&mut cfg.death);
+    sanitize_box(&mut cfg.build);
+    sanitize_box(&mut cfg.players);
+    sanitize_box(&mut cfg.draft);
+}
+
 pub fn load_layout_config() -> OverlayLayoutConfig {
     let Some(path) = config_file_path() else {
         return OverlayLayoutConfig::default();
     };
-    let mut cfg = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|txt| serde_json::from_str::<OverlayLayoutConfig>(&txt).ok())
-        .unwrap_or_default();
+    let mut cfg = match std::fs::read_to_string(&path) {
+        Ok(txt) => match serde_json::from_str::<OverlayLayoutConfig>(&txt) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                tracing::warn!("overlay_layout.json parse failed ({e}); falling back to default");
+                OverlayLayoutConfig::default()
+            }
+        },
+        Err(_) => OverlayLayoutConfig::default(),
+    };
+    sanitize_layout_config(&mut cfg);
 
-    // Auto-migrate legacy off-center default augments box (x=0.15) to centered 16:9 alignment (x=0.215)
-    if (cfg.augments.x - 0.15).abs() < 0.002 && (cfg.augments.w - 0.57).abs() < 0.002 {
-        let def = OverlayLayoutConfig::default();
-        cfg.augments.x = def.augments.x;
+    let def = OverlayLayoutConfig::default();
+    let mut migrated = false;
+
+    // Guard legacy unversioned geometry resets to schema < 2 so user-customized boxes are never wiped on restart
+    if cfg.layout_schema_version < 2 {
+        // Auto-migrate legacy cramped/off-center augments box (h <= 0.105) to HexBox-legible size
+        if cfg.augments.h <= 0.105 {
+            cfg.augments.x = def.augments.x;
+            cfg.augments.y = def.augments.y;
+            cfg.augments.w = def.augments.w;
+            cfg.augments.h = def.augments.h;
+            migrated = true;
+        }
+        // Auto-migrate legacy bottom-right players box to top-left default
+        if cfg.players.x >= 0.70 && cfg.players.y >= 0.55 {
+            cfg.players.x = def.players.x;
+            cfg.players.y = def.players.y;
+            cfg.players.w = def.players.w;
+            cfg.players.h = def.players.h;
+            migrated = true;
+        }
+        // Auto-migrate legacy oversized build box to compact right card
+        if cfg.build.w >= 0.21 && cfg.build.h >= 0.40 {
+            cfg.build.x = def.build.x;
+            cfg.build.y = def.build.y;
+            cfg.build.w = def.build.w;
+            cfg.build.h = def.build.h;
+            migrated = true;
+        }
+        // Auto-migrate legacy giant opaque-center draft slab (0.04, 0.10, 0.92, 0.80) to full transparent canvas
+        if (cfg.draft.x - 0.04).abs() < 0.01 && (cfg.draft.w - 0.92).abs() < 0.02 {
+            cfg.draft.x = def.draft.x;
+            cfg.draft.y = def.draft.y;
+            cfg.draft.w = def.draft.w;
+            cfg.draft.h = def.draft.h;
+            migrated = true;
+        }
+    }
+    // One-time schema v3 migration: disable in-game 10-player overlay by default (keep right-side build only)
+    if cfg.layout_schema_version < 3 {
+        cfg.players.enabled = false;
+        cfg.layout_schema_version = 3;
+        migrated = true;
+    }
+    // One-time schema v4 migration: raise augments overlay cleanly above native cards/coins & lift washed-out opacity
+    if cfg.layout_schema_version < 4 {
         cfg.augments.y = def.augments.y;
         cfg.augments.h = def.augments.h;
+        if cfg.opacity < 0.80 {
+            cfg.opacity = def.opacity;
+        }
+        cfg.layout_schema_version = 4;
+        migrated = true;
+    }
+    // One-time schema v5 migration: expand right-side build card geometry while preserving user's enabled toggle
+    if cfg.layout_schema_version < 5 {
+        cfg.build.x = def.build.x;
+        cfg.build.y = def.build.y;
+        cfg.build.w = def.build.w;
+        cfg.build.h = def.build.h;
+        cfg.layout_schema_version = 5;
+        migrated = true;
+    }
+    if migrated {
         let _ = save_layout_config(&cfg);
     }
     cfg
 }
 
 pub fn save_layout_config(cfg: &OverlayLayoutConfig) -> Result<(), String> {
+    let mut clean = cfg.clone();
+    sanitize_layout_config(&mut clean);
     let path = config_file_path().ok_or_else(|| "无法解析本地配置目录".to_string())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let body = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(path, body).map_err(|e| e.to_string())
+    let body = serde_json::to_string_pretty(&clean).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, body)).map_err(|e| e.to_string())
 }
 
 /// Apply Win32 click-through, topmost, toolwindow, no-activate extended styles to all 5 overlay windows.
@@ -220,8 +379,9 @@ pub fn position_and_show_overlay(
 
     let _ = win.set_ignore_cursor_events(true);
     apply_win32_overlay_styles(&win);
-    let _ = win.set_size(PhysicalSize::new(rect.width as u32, rect.height as u32));
+    // Position before size so moving onto a different-DPI monitor applies target DPI before resizing
     let _ = win.set_position(PhysicalPosition::new(rect.x, rect.y));
+    let _ = win.set_size(PhysicalSize::new(rect.width as u32, rect.height as u32));
     let _ = win.show();
     true
 }
@@ -251,13 +411,15 @@ pub fn primary_monitor_rect(app: &AppHandle) -> ScreenRect {
 fn find_window_client_rect_by_class(class: &str, min_w: i32, min_h: i32) -> Option<ScreenRect> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetClientRect, IsWindowVisible};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetClientRect, IsIconic, IsWindowVisible,
+    };
 
     let mut class_name: Vec<u16> = class.encode_utf16().collect();
     class_name.push(0);
     unsafe {
         let hwnd = FindWindowW(class_name.as_ptr(), std::ptr::null());
-        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 {
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return None;
         }
         let mut rect: RECT = std::mem::zeroed();
@@ -307,9 +469,9 @@ pub fn find_riot_lobby_client_rect() -> Option<ScreenRect> {
 #[cfg(windows)]
 fn apply_win32_overlay_styles(win: &tauri::WebviewWindow) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     if let Ok(hwnd) = win.hwnd() {
@@ -326,12 +488,12 @@ fn apply_win32_overlay_styles(win: &tauri::WebviewWindow) {
                 SetWindowLongPtrW(raw, GWL_EXSTYLE, target);
                 SetWindowPos(
                     raw,
-                    std::ptr::null_mut(),
+                    HWND_TOPMOST,
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
             }
         }
@@ -341,9 +503,12 @@ fn apply_win32_overlay_styles(win: &tauri::WebviewWindow) {
 #[cfg(not(windows))]
 fn apply_win32_overlay_styles(_win: &tauri::WebviewWindow) {}
 
-/// Non-destructive Win32 RegisterHotKey + UnregisterHotKey conflict probe.
+/// Non-destructive Win32 RegisterHotKey + UnregisterHotKey conflict probe (single source of truth).
 #[cfg(windows)]
-pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
+pub(crate) fn probe_hotkey_conflicts_with_owned(
+    bound_ocr: Option<(u32, u32)>,
+    bound_side: Option<(u32, u32)>,
+) -> Vec<HotkeyProbeItem> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT,
@@ -364,6 +529,7 @@ pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
         Spec { id: "alt-backtick", label: "左手速按备选", combo: "Alt+`", mods: MOD_ALT | MOD_NOREPEAT, vk: 0xC0, role: Some("OCR 备选"), hint: None },
         Spec { id: "f7", label: "HexBox 同位备选", combo: "F7", mods: MOD_NOREPEAT, vk: 0x76, role: Some("OCR 备选"), hint: Some("若与 HexBox 双开冲突") },
         Spec { id: "f6", label: "十人/流派显隐", combo: "F6", mods: MOD_NOREPEAT, vk: 0x75, role: Some("侧栏显隐"), hint: None },
+        Spec { id: "f9", label: "侧栏备选热键", combo: "F9", mods: MOD_NOREPEAT, vk: 0x78, role: Some("侧栏备选"), hint: None },
         Spec { id: "alt-a", label: "常见冲突对照", combo: "Alt+A", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x41, role: None, hint: Some("微信默认截图") },
         Spec { id: "alt-q", label: "常见冲突对照", combo: "Alt+Q", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x51, role: None, hint: Some("QQ/LoL自施法") },
         Spec { id: "f12", label: "常见冲突对照", combo: "F12", mods: MOD_NOREPEAT, vk: 0x7B, role: None, hint: Some("Steam/LoL截图") },
@@ -372,6 +538,20 @@ pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
 
     let mut out = Vec::with_capacity(specs.len());
     for (idx, s) in specs.iter().enumerate() {
+        let pair = (s.mods, s.vk);
+        if bound_ocr == Some(pair) || bound_side == Some(pair) {
+            out.push(HotkeyProbeItem {
+                id: s.id.to_string(),
+                label: s.label.to_string(),
+                key_combo: s.combo.to_string(),
+                free: true,
+                owned_by_self: true,
+                win32_error: 0,
+                recommended_role: s.role.map(|r| r.to_string()),
+                conflict_hint: s.hint.map(|h| h.to_string()),
+            });
+            continue;
+        }
         let probe_id = 0x5A00 + idx as i32;
         unsafe {
             let ok = RegisterHotKey(std::ptr::null_mut(), probe_id, s.mods, s.vk);
@@ -394,6 +574,11 @@ pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
         }
     }
     out
+}
+
+#[cfg(windows)]
+pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
+    probe_hotkey_conflicts_with_owned(None, None)
 }
 
 #[cfg(not(windows))]

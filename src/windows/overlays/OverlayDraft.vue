@@ -1,22 +1,541 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
+import { useLiveStore } from "@/stores/live";
+import { useMatchesStore } from "@/stores/matches";
+import { aggregateScoreColor, formatAggregateScore, tierBadge } from "@/lib/scoreTheme";
+import type { HexHeroRankRow, LivePlayerCard } from "@/types/ipc";
 
 const { layout } = useOverlayLayout();
+const liveStore = useLiveStore();
+const matchesStore = useMatchesStore();
+
+const myTeam = computed(() => liveStore.myTeam);
+const enemyTeam = computed(() => liveStore.enemyTeam);
+
+// Strictly split two distinct ChampSelect overlay paradigms:
+// 1. ARAM / KIWI (2400 / 3270 / 450) -> Zero-obstruction HexBox micro-badges anchored beneath cards / bench
+// 2. Summoner's Rift Ranked / Normal (420 / 440 / 400 / 430 / 490) -> Role-based BP strip
+const isKiwi = computed(() => {
+  const qid = liveStore.game.queueId;
+  return qid === 2400 || qid === 3270 || liveStore.game.queueFilter === "kiwi";
+});
+
+const isAramOrKiwi = computed(() => {
+  const qid = liveStore.game.queueId;
+  if (qid === 2400 || qid === 3270 || qid === 450) return true;
+  if (qid === 420 || qid === 440 || qid === 400 || qid === 430 || qid === 490) return false;
+  return liveStore.game.queueFilter === "kiwi" || liveStore.game.queueFilter === "aram";
+});
+
+const heroRankMap = computed(() => {
+  const m = new Map<number, HexHeroRankRow>();
+  for (const h of matchesStore.hexData.heroes) {
+    m.set(h.championId, h);
+  }
+  return m;
+});
+
+function heroGradeFromRow(row?: HexHeroRankRow): string {
+  if (!row) return "—";
+  if (row.grade && ["S", "A", "B", "C", "D"].includes(row.grade)) return row.grade;
+  switch (row.tierLabel) {
+    case "T0":
+      return "S";
+    case "T1":
+      return "A";
+    case "T2":
+      return "B";
+    case "T3":
+      return "C";
+    case "T4":
+      return "D";
+    default:
+      return "B";
+  }
+}
+
+function gradeBadgeCls(grade: string): string {
+  switch (grade) {
+    case "S":
+      return "border-[#f5c97a]/85 bg-gradient-to-b from-[#f5c97a]/35 to-[#d97706]/30 text-[#fde68a] shadow-[0_0_12px_rgba(245,201,122,0.35)]";
+    case "A":
+      return "border-[#34d399]/75 bg-[#10b981]/24 text-[#6ee7b7]";
+    case "B":
+      return "border-[#38bdf8]/70 bg-[#0284c7]/24 text-[#7dd3fc]";
+    case "C":
+      return "border-[#fb923c]/70 bg-[#ea580c]/22 text-[#fdba74]";
+    case "D":
+      return "border-[#fb7185]/70 bg-[#e11d48]/22 text-[#fda4af]";
+    default:
+      return "border-white/20 bg-white/[0.08] text-[#94a3b8]";
+  }
+}
+
+function gradeWinColor(grade: string, wr: number | null): string {
+  if (wr !== null && wr >= 0.53) return "text-[#fde68a]";
+  if (grade === "S") return "text-[#fde68a]";
+  if (grade === "A") return "text-[#6ee7b7]";
+  if (grade === "B") return "text-[#7dd3fc]";
+  if (grade === "C") return "text-[#fdba74]";
+  if (grade === "D") return "text-[#fda4af]";
+  return "text-[#cbd5e1]";
+}
+
+interface CandidateHeroView {
+  slotIndex: number;
+  championId: number;
+  name: string;
+  iconUrl: string;
+  grade: string;
+  rank: number | null;
+  winRate: number | null;
+}
+
+function buildHeroView(id: number, slotIndex: number): CandidateHeroView {
+  const meta = matchesStore.championMeta(id);
+  const r = heroRankMap.value.get(id);
+  return {
+    slotIndex,
+    championId: id,
+    name: meta?.name ?? `#${id}`,
+    iconUrl: meta?.iconUrl ?? "",
+    grade: heroGradeFromRow(r),
+    rank: r && r.rank > 0 ? r.rank : null,
+    winRate: r ? r.winRate : null,
+  };
+}
+
+// Pre-pick «选择你的英雄» Champion Cards (exact left-to-right slot order from LCU / WinRT OCR!)
+const prePickMode = computed(() => liveStore.game.localChampionId <= 0);
+
+const offeredCardsInOrder = computed<CandidateHeroView[]>(() => {
+  const ids = liveStore.game.offeredChampionIds || [];
+  return ids.map((id, idx) => buildHeroView(id, idx));
+});
+
+const validOfferedCards = computed(() =>
+  offeredCardsInOrder.value.filter((c) => c.championId > 0)
+);
+
+const bestOfferedChampId = computed<number | null>(() => {
+  const valid = validOfferedCards.value.filter((c) => c.winRate !== null);
+  if (valid.length === 0) return null;
+  let best = valid[0];
+  for (const c of valid) {
+    if ((c.winRate ?? 0) > (best.winRate ?? 0)) best = c;
+  }
+  return best.championId;
+});
+
+// Exact 1:1 anchor positions DIRECTLY BENEATH each Riot Champion Card (measured on live 1920x1080 client)
+// Zero overlap with card art, top bench bar, left teammates, bottom chat, or right LeagueAkari/window controls!
+function cardBadgeStyle(slotIdx: number, totalCards: number): Record<string, string> {
+  if (totalCards >= 3) {
+    const lefts = ["25.6%", "42.5%", "59.5%"];
+    return { left: lefts[slotIdx] ?? "42.5%", top: "67.8%", width: "14.9%" };
+  }
+  const lefts = ["34.1%", "51.0%"];
+  return { left: lefts[slotIdx] ?? "34.1%", top: "67.8%", width: "14.9%" };
+}
+
+// Post-pick bench champions kept in EXACT Riot LCU slot order (slot 0..9) so each badge sits 1:1
+// directly underneath its corresponding champion icon in the top bench bar!
+const benchSlotsInOrder = computed<CandidateHeroView[]>(() => {
+  const ids = (liveStore.game.benchChampionIds || []).slice(0, 10);
+  return ids.map((id, idx) => buildHeroView(id, idx));
+});
+
+const bestBenchId = computed<number | null>(() => {
+  const valid = benchSlotsInOrder.value.filter((h) => h.championId > 0 && h.winRate !== null);
+  if (valid.length === 0) return null;
+  let best = valid[0];
+  for (const h of valid) {
+    if ((h.winRate ?? 0) > (best.winRate ?? 0)) best = h;
+  }
+  return best.championId;
+});
+
+// Pixel-exact 1:1 anchor directly beneath Riot's 10 bench squares (measured on live 1920x1080 RCLIENT:
+// Slot 0 = 527..601px, pitch = 88px, Slot 9 = 1319..1393px, bottom edge = 89px).
+// Slightly wider pill (4.38% = 84px) centered horizontally on each 75px icon for larger legible text!
+function benchSlotBadgeStyle(slotIdx: number): Record<string, string> {
+  const iconCenterPct = (564.0 + slotIdx * 88.0) / 1920.0 * 100.0;
+  const pillWidthPct = 4.38;
+  return {
+    left: `${(iconCenterPct - pillWidthPct / 2).toFixed(3)}%`,
+    top: "8.45%",
+    width: `${pillWidthPct}%`,
+  };
+}
+
+const localChampView = computed<CandidateHeroView | null>(() => {
+  const cid = liveStore.game.localChampionId;
+  if (!cid || cid <= 0) return null;
+  return buildHeroView(cid, 0);
+});
+
+const localBuild = computed(() => {
+  const b = liveStore.heroBuild;
+  const cid = liveStore.game.localChampionId;
+  if (!b || cid <= 0 || b.championId !== cid) return null;
+  return b;
+});
+
+const topHeroAugments = computed(() => {
+  if (!isKiwi.value || !localBuild.value) return [];
+  return localBuild.value.augments.slice(0, 3).map((a) => {
+    const meta = matchesStore.augmentMeta(a.augmentId);
+    return {
+      augmentId: a.augmentId,
+      name: meta?.name ?? `#${a.augmentId}`,
+      iconUrl: meta?.iconUrl ?? "",
+      grade: a.grade || "S",
+    };
+  });
+});
+
+// ========================
+// Summoner's Rift Ranked Mode Helpers
+// ========================
+const POSITION_ORDER = ["top", "jungle", "middle", "bottom", "utility"] as const;
+
+function positionZh(pos: string): string {
+  switch ((pos || "").toLowerCase()) {
+    case "top":
+      return "上单";
+    case "jungle":
+      return "打野";
+    case "middle":
+    case "mid":
+      return "中单";
+    case "bottom":
+    case "adc":
+      return "下路";
+    case "utility":
+    case "support":
+      return "辅助";
+    default:
+      return "补位";
+  }
+}
+
+const orderedRiftMyTeam = computed<LivePlayerCard[]>(() => {
+  const team = [...myTeam.value];
+  const hasPos = team.some((p) => p.assignedPosition);
+  if (!hasPos) return team.slice(0, 5);
+  return team
+    .sort((a, b) => {
+      const ia = POSITION_ORDER.indexOf(a.assignedPosition.toLowerCase() as (typeof POSITION_ORDER)[number]);
+      const ib = POSITION_ORDER.indexOf(b.assignedPosition.toLowerCase() as (typeof POSITION_ORDER)[number]);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    })
+    .slice(0, 5);
+});
+
+const riftCompSummary = computed(() => {
+  let ap = 0;
+  let ad = 0;
+  let tank = 0;
+  let picked = 0;
+  for (const p of myTeam.value) {
+    if (!p.championId || p.championId <= 0) continue;
+    picked += 1;
+    const tags = matchesStore.championMeta(p.championId)?.tags ?? [];
+    if (tags.includes("Tank")) tank += 1;
+    if (tags.includes("Mage")) ap += 1;
+    if (tags.includes("Marksman") || tags.includes("Fighter") || tags.includes("Assassin")) ad += 1;
+  }
+  const alerts: { text: string; cls: string }[] = [];
+  if (picked >= 3 && ap === 0) {
+    alerts.push({
+      text: "⚠ 偏全物理，建议补 AP",
+      cls: "border-[#f59e0b]/55 bg-[#f59e0b]/18 text-[#fde68a]",
+    });
+  } else if (picked >= 3 && ad === 0) {
+    alerts.push({
+      text: "⚠ 偏全法伤，易被魔抗克制",
+      cls: "border-[#c084fc]/55 bg-[#a855f7]/18 text-[#e9d5ff]",
+    });
+  }
+  if (picked >= 3 && tank === 0) {
+    alerts.push({
+      text: "🛡 缺少前排开团",
+      cls: "border-[#38bdf8]/50 bg-[#0284c7]/18 text-[#7dd3fc]",
+    });
+  }
+  if (picked >= 3 && alerts.length === 0) {
+    alerts.push({
+      text: `✓ 阵容均衡（前排 ${tank} · 法核 ${ap}）`,
+      cls: "border-[#34d399]/45 bg-[#10b981]/16 text-[#6ee7b7]",
+    });
+  }
+  return { alerts };
+});
+
+function champIcon(id: number): string {
+  return matchesStore.championMeta(id)?.iconUrl ?? "";
+}
+
+function champName(id: number): string {
+  return id > 0 ? (matchesStore.championMeta(id)?.name ?? `#${id}`) : "选人中";
+}
+
+function itemIcon(id: number): string {
+  return matchesStore.itemMeta(id)?.iconUrl ?? "";
+}
+
+function premadeLetter(group: number | null): string {
+  if (!group) return "";
+  return String.fromCharCode(64 + ((group - 1) % 26) + 1);
+}
+
+function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
+  if (!p.evaluation || p.evaluation.sampleCount < 5) {
+    return {
+      label: p.isLoading ? "…" : "—",
+      cls: "border-white/15 bg-white/[0.05] text-[#94a3b8]",
+    };
+  }
+  return tierBadge(p.evaluation.mainTier, p.evaluation.confidence);
+}
 </script>
 
 <template>
-  <div
-    class="flex h-full w-full flex-col justify-between rounded-2xl border border-[#38d9e8]/40 bg-[#0b1018]/90 p-4 shadow-2xl backdrop-blur-md"
-    :style="{ opacity: layout.opacity }"
-  >
-    <div class="flex items-center justify-between border-b border-white/10 pb-2">
-      <span class="rounded border border-[#38d9e8]/45 bg-[#38d9e8]/15 px-2.5 py-0.5 text-[11px] font-bold text-[#38d9e8]">
-        选人覆盖层 · overlay-draft
-      </span>
-      <span class="text-xs text-[#a9b5c6]">ChampSelect 自动呼出 · 与局内四面互斥</span>
-    </div>
-    <div class="flex flex-1 items-center justify-center text-sm text-[#a9b5c6]">
-      进入选人阶段后显示我方 5 槽 + 备战席 101 海斗胜率排序（峡谷自动切 10 人分路板）
-    </div>
+  <!-- 100% transparent root canvas anchored 1:1 over RCLIENT — ZERO obstruction of cards, bench, controls, or LeagueAkari -->
+  <div class="pointer-events-none relative h-full w-full overflow-hidden bg-transparent select-none">
+    <!-- ======================================================================= -->
+    <!-- MODE A: 海克斯大乱斗 (KIWI) & 极地大乱斗 (ARAM) — Zero-Obstruction HexBox -->
+    <!-- ======================================================================= -->
+    <template v-if="isAramOrKiwi">
+      <!-- PHASE 1 (BEFORE PICKING 1st HERO): Floating HexBox Rating Pills DIRECTLY BENEATH each card! -->
+      <template v-if="prePickMode">
+        <template v-for="card in offeredCardsInOrder" :key="card.slotIndex">
+          <div
+            v-if="card.championId > 0"
+            class="absolute flex items-center justify-between gap-2 rounded-xl border px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.78)]"
+            :style="cardBadgeStyle(card.slotIndex, offeredCardsInOrder.length)"
+            :class="
+              card.championId === bestOfferedChampId
+                ? 'border-[#f5c97a]/90 bg-[#1a150b]/[0.96] ring-1 ring-[#f5c97a]/50'
+                : 'border-white/20 bg-[#0c111b]/[0.95]'
+            "
+          >
+            <div class="flex items-center gap-2">
+              <span
+                class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-[16px] font-black leading-none"
+                :class="gradeBadgeCls(card.grade)"
+              >
+                {{ card.grade }}
+              </span>
+              <div class="leading-tight">
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="num text-[17px] font-black leading-none"
+                    :class="gradeWinColor(card.grade, card.winRate)"
+                  >
+                    {{ card.winRate !== null ? (card.winRate * 100).toFixed(1) + "%" : "—" }}
+                  </span>
+                </div>
+                <div class="num mt-0.5 text-[10.5px] text-[#94a3b8]">
+                  {{ isKiwi ? "海斗胜率" : "乱斗胜率" }}
+                  <template v-if="card.rank">· #{{ card.rank }}</template>
+                </div>
+              </div>
+            </div>
+
+            <span
+              v-if="card.championId === bestOfferedChampId"
+              class="shrink-0 rounded-md bg-[#f5c97a] px-2 py-1 text-[11px] font-black leading-none text-[#14110b]"
+            >
+              ★ 优先选
+            </span>
+          </div>
+        </template>
+      </template>
+
+      <!-- PHASE 2 (AFTER PICKING): Pixel-exact 1:1 Bench Badges directly underneath each Riot bench slot icon! -->
+      <template v-if="!prePickMode && benchSlotsInOrder.length > 0">
+        <template v-for="h in benchSlotsInOrder" :key="`${h.slotIndex}-${h.championId}`">
+          <div
+            v-if="h.championId > 0"
+            class="absolute flex flex-col items-center justify-center rounded-lg border px-1 py-1 shadow-[0_6px_18px_rgba(0,0,0,0.82)] backdrop-blur-md"
+            :style="benchSlotBadgeStyle(h.slotIndex)"
+            :class="
+              h.championId === bestBenchId
+                ? 'border-[#f5c97a]/90 bg-[#1e170b]/95 ring-1 ring-[#f5c97a]/55'
+                : 'border-white/20 bg-[#090e17]/94'
+            "
+          >
+            <div class="flex items-center gap-1 leading-none">
+              <span
+                class="flex h-5 min-w-[20px] items-center justify-center rounded border px-1 text-[12.5px] font-black leading-none"
+                :class="gradeBadgeCls(h.grade)"
+              >
+                {{ h.grade }}
+              </span>
+              <span
+                v-if="h.championId === bestBenchId && benchSlotsInOrder.length > 1"
+                class="text-[11px] font-black leading-none text-[#fde68a]"
+              >
+                ★
+              </span>
+            </div>
+            <span
+              class="num mt-1 text-[13.5px] font-black leading-none tracking-tight"
+              :class="gradeWinColor(h.grade, h.winRate)"
+            >
+              {{ h.winRate !== null ? (h.winRate * 100).toFixed(1) + "%" : "—" }}
+            </span>
+          </div>
+        </template>
+      </template>
+
+      <!-- COMPACT CURRENT HERO QUICK INTEL (Post-pick ONLY, tucked neatly in empty lower-left above chat; NEVER touches right edge!) -->
+      <div
+        v-if="!prePickMode && localChampView"
+        class="absolute bottom-[13.5%] left-[1.0%] w-[23.5%] rounded-xl border border-[#38d9e8]/45 bg-[#090e17]/93 p-3 shadow-2xl backdrop-blur-md"
+      >
+        <div class="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+          <div class="flex min-w-0 items-center gap-2">
+            <img
+              v-if="localChampView.iconUrl"
+              :src="localChampView.iconUrl"
+              :alt="localChampView.name"
+              class="h-8 w-8 shrink-0 rounded-lg border border-[#38d9e8]/55 object-cover"
+            />
+            <div class="min-w-0 leading-tight">
+              <div class="truncate text-[14px] font-bold text-white">{{ localChampView.name }}</div>
+              <div class="num text-[11px] text-[#94a3b8]">
+                <template v-if="localChampView.rank">#{{ localChampView.rank }} · </template>{{ isKiwi ? "海斗 101" : "大乱斗" }}
+              </div>
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <span
+              class="flex h-7 w-7 items-center justify-center rounded-md border text-[14px] font-black"
+              :class="gradeBadgeCls(localChampView.grade)"
+            >
+              {{ localChampView.grade }}
+            </span>
+            <span
+              class="num text-[15px] font-black"
+              :class="gradeWinColor(localChampView.grade, localChampView.winRate)"
+            >
+              {{ localChampView.winRate !== null ? (localChampView.winRate * 100).toFixed(1) + "%" : "—" }}
+            </span>
+          </div>
+        </div>
+
+        <div v-if="localBuild" class="mt-2 flex flex-col gap-1.5 text-[12px]">
+          <div v-if="localBuild.skills.length" class="flex items-center justify-between">
+            <span class="text-[#94a3b8]">加点</span>
+            <span class="num font-bold text-[#7dd3fc]">{{ localBuild.skills[0].qwe.join(" > ") }}</span>
+          </div>
+          <div v-if="localBuild.core.length" class="flex items-center justify-between gap-2">
+            <span class="text-[#94a3b8]">核心</span>
+            <div class="flex items-center gap-1">
+              <template v-for="iid in localBuild.core[0].itemIds.slice(0, 3)" :key="iid">
+                <img
+                  v-if="itemIcon(iid)"
+                  :src="itemIcon(iid)"
+                  alt=""
+                  class="h-6 w-6 rounded border border-white/15 object-cover"
+                />
+              </template>
+            </div>
+          </div>
+          <div v-if="isKiwi && topHeroAugments.length" class="mt-0.5 flex flex-wrap gap-1.5 border-t border-white/8 pt-1.5">
+            <span
+              v-for="aug in topHeroAugments"
+              :key="aug.augmentId"
+              class="inline-flex items-center gap-1 rounded bg-white/[0.07] px-1.5 py-0.5 text-[11.5px] font-medium text-[#fde68a]"
+            >
+              <img v-if="aug.iconUrl" :src="aug.iconUrl" alt="" class="h-4 w-4 rounded object-cover" />
+              {{ aug.name }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- ======================================================================= -->
+    <!-- MODE B: 召唤师峡谷排位 / 匹配 (420/440/400/430/490) — 无遮挡 BP 紧凑条    -->
+    <!-- ======================================================================= -->
+    <template v-else>
+      <div
+        v-if="orderedRiftMyTeam.length > 0"
+        class="absolute left-[22%] right-[22%] top-[8.8%] rounded-xl border border-[#38bdf8]/45 bg-[#090e17]/92 px-2.5 py-1.5 shadow-2xl backdrop-blur-md"
+      >
+        <div class="mb-1 flex items-center justify-between gap-2">
+          <div class="flex min-w-0 items-center gap-1.5">
+            <span class="shrink-0 rounded bg-[#0284c7]/25 px-1.5 py-0.5 text-[11px] font-extrabold text-[#7dd3fc]">
+              峡谷 BP
+            </span>
+            <span
+              v-for="(al, i) in riftCompSummary.alerts"
+              :key="i"
+              class="rounded border px-1.5 py-0.5 text-[10.5px] font-semibold leading-none"
+              :class="al.cls"
+            >
+              {{ al.text }}
+            </span>
+          </div>
+          <span class="num shrink-0 text-[10.5px] text-[#94a3b8]">{{ layout.toggleSideHotkey }} 显隐</span>
+        </div>
+
+        <div class="grid grid-cols-5 gap-1.5">
+          <div
+            v-for="(p, idx) in orderedRiftMyTeam"
+            :key="p.puuid || idx"
+            class="flex flex-col gap-0.5 rounded-lg border px-1.5 py-1"
+            :class="p.isSelf ? 'border-[#5eead4]/60 bg-[#0e2024]/92' : 'border-white/10 bg-[#111826]/90'"
+          >
+            <div class="flex items-center justify-between gap-1 text-[10px]">
+              <span class="font-bold text-[#7dd3fc]">{{ positionZh(p.assignedPosition) }}</span>
+              <div class="flex items-center gap-0.5">
+                <span v-if="p.premadeGroup" class="rounded bg-[#a855f7]/30 px-1 font-bold text-[#e9d5ff]">
+                  {{ premadeLetter(p.premadeGroup) }}
+                </span>
+                <span v-if="p.evaluation?.flashAudit.suspicious" class="font-bold text-[#fcd34d]">⚡</span>
+              </div>
+            </div>
+            <div class="truncate text-[11px] font-semibold text-white">
+              {{ p.gameName || "队友" + (idx + 1) }}
+            </div>
+            <div class="flex items-center justify-between gap-1">
+              <span class="rounded border px-1 text-[9.5px] font-bold leading-tight" :class="shortSkillTier(p).cls">
+                {{ shortSkillTier(p).label.slice(0, 1) }}
+              </span>
+              <span
+                v-if="p.evaluation && p.evaluation.sampleCount >= 5"
+                class="num text-[11px] font-bold"
+                :class="aggregateScoreColor(p.evaluation.shrunkScore)"
+              >
+                {{ formatAggregateScore(p.evaluation.shrunkScore) }}
+              </span>
+              <span v-else class="truncate text-[10px] text-[#94a3b8]">
+                {{ p.cachedRankedTier || champName(p.championId) }}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="enemyTeam.some((e) => e.championId > 0)"
+          class="mt-1 flex items-center gap-1.5 border-t border-white/8 pt-1 text-[10.5px] text-[#fda4af]"
+        >
+          <span class="font-semibold">敌方已选</span>
+          <template v-for="(e, idx) in enemyTeam" :key="idx">
+            <img
+              v-if="e.championId > 0 && champIcon(e.championId)"
+              :src="champIcon(e.championId)"
+              :alt="champName(e.championId)"
+              class="h-4 w-4 rounded border border-[#fb7185]/45 object-cover"
+            />
+          </template>
+        </div>
+      </div>
+    </template>
   </div>
 </template>

@@ -1,5 +1,6 @@
 pub mod fsm;
 pub mod lcu;
+pub mod ocr;
 pub mod overlay;
 pub mod scoring;
 pub mod single_instance;
@@ -7,10 +8,12 @@ pub mod sources;
 pub mod storage;
 
 use fsm::AppRuntimeState;
+use lcu::live::{LiveClientSnapshot, LiveGameSnapshot};
 use lcu::matches::PlayerMatchOverview;
-use lcu::{ConnectionSnapshot, SummonerBrief};
-use sources::ddragon::DDragonCatalog;
-use sources::hex101::HexDataSnapshot;
+use lcu::{ConnectionSnapshot, GameflowPhase, SummonerBrief};
+use ocr::OcrAugmentResultEvent;
+use sources::ddragon::FrontendDDragonCatalog;
+use sources::hex101::{HexDataSnapshot, HexHeroBuildDetail};
 use overlay::hotkeys::HotkeyBindStatus;
 use overlay::{HotkeyProbeItem, OverlayLayoutConfig, WindowModeCheck};
 use std::sync::atomic::Ordering;
@@ -31,18 +34,40 @@ async fn get_connection_snapshot(
 }
 
 #[tauri::command]
-fn probe_hotkey_conflicts(state: State<'_, ManagedState>) -> Vec<HotkeyProbeItem> {
-    state.0.hotkeys.probe_conflicts()
+async fn probe_hotkey_conflicts(
+    state: State<'_, ManagedState>,
+) -> Result<Vec<HotkeyProbeItem>, String> {
+    let hk = Arc::clone(&state.0.hotkeys);
+    tokio::task::spawn_blocking(move || hk.probe_conflicts())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_hotkey_status(state: State<'_, ManagedState>) -> HotkeyBindStatus {
-    state.0.hotkeys.status()
+async fn get_hotkey_status(state: State<'_, ManagedState>) -> Result<HotkeyBindStatus, String> {
+    let hk = Arc::clone(&state.0.hotkeys);
+    tokio::task::spawn_blocking(move || hk.status())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn check_game_window_mode() -> WindowModeCheck {
-    overlay::check_game_window_mode()
+async fn relaunch_as_admin(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+) -> Result<(), String> {
+    overlay::hotkeys::relaunch_as_admin()?;
+    state.0.hotkeys.shutdown();
+    overlay::hide_all_overlays(&app);
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_game_window_mode() -> Result<WindowModeCheck, String> {
+    tokio::task::spawn_blocking(overlay::check_game_window_mode)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -56,8 +81,9 @@ async fn get_overlay_layout(
 async fn save_overlay_layout(
     app: AppHandle,
     state: State<'_, ManagedState>,
-    config: OverlayLayoutConfig,
+    mut config: OverlayLayoutConfig,
 ) -> Result<OverlayLayoutConfig, String> {
+    overlay::sanitize_layout_config(&mut config);
     overlay::save_layout_config(&config)?;
     {
         let mut guard = state.0.layout.write().await;
@@ -70,6 +96,7 @@ async fn save_overlay_layout(
         .rebind(&config.ocr_hotkey, &config.toggle_side_hotkey);
     let _ = app.emit("overlay:layout", &config);
     let _ = app.emit("hotkeys:status", &bind_status);
+    state.0.refresh_live_client_advisories(&app).await;
     Ok(config)
 }
 
@@ -80,11 +107,13 @@ async fn preview_overlays(
     seconds: Option<u64>,
     config: Option<OverlayLayoutConfig>,
 ) -> Result<(), String> {
+    state.0.dismiss_augments_watch();
     let secs = seconds.unwrap_or(8).clamp(2, 30);
     let anchor = overlay::find_riot_game_client_rect()
         .unwrap_or_else(|| overlay::primary_monitor_rect(&app));
     let cfg = match config {
-        Some(live_cfg) => {
+        Some(mut live_cfg) => {
+            overlay::sanitize_layout_config(&mut live_cfg);
             let _ = app.emit("overlay:layout", &live_cfg);
             live_cfg
         }
@@ -133,17 +162,24 @@ async fn hide_all_overlays(app: AppHandle, state: State<'_, ManagedState>) -> Re
 }
 
 #[tauri::command]
-async fn get_ddragon_meta(state: State<'_, ManagedState>) -> Result<DDragonCatalog, String> {
-    let current = state.0.ddragon.read().await.clone();
-    if !current.champions.is_empty() {
-        return Ok(current);
-    }
-    let loaded = sources::ddragon::load_or_fetch_catalog().await;
+async fn get_ddragon_meta(
+    state: State<'_, ManagedState>,
+) -> Result<FrontendDDragonCatalog, String> {
     {
-        let mut guard = state.0.ddragon.write().await;
-        *guard = loaded.clone();
+        let current = Arc::clone(&*state.0.ddragon.read().await);
+        if !current.champions.is_empty() {
+            return Ok(current.to_frontend_dto());
+        }
     }
-    Ok(loaded)
+    let loaded = sources::ddragon::load_or_fetch_catalog(&state.0.hex_http).await;
+    if !loaded.champions.is_empty() {
+        let dto = loaded.to_frontend_dto();
+        let mut guard = state.0.ddragon.write().await;
+        *guard = Arc::new(loaded);
+        Ok(dto)
+    } else {
+        Ok(state.0.ddragon.read().await.to_frontend_dto())
+    }
 }
 
 #[tauri::command]
@@ -153,15 +189,32 @@ async fn get_hex_data(
 ) -> Result<HexDataSnapshot, String> {
     let force = force_refresh.unwrap_or(false);
     if !force {
-        let current = state.0.hex_data.read().await.clone();
+        let current = Arc::clone(&*state.0.hex_data.read().await);
         if !current.augments.is_empty() {
-            return Ok(current);
+            return Ok((*current).clone());
         }
     }
-    let loaded = sources::hex101::load_or_fetch_hex_data(force).await;
+    let loaded = sources::hex101::load_or_fetch_hex_data(&state.0.hex_http, force).await;
+    if force || state.0.big_data_stages.read().await.by_augment.is_empty() {
+        let st = Arc::clone(&state.0);
+        tauri::async_runtime::spawn(async move {
+            let bd = sources::aramkit::load_or_fetch_bigdata_stages(&st.hex_http, force).await;
+            if !bd.by_augment.is_empty() {
+                let mut guard = st.big_data_stages.write().await;
+                *guard = Arc::new(bd);
+            }
+        });
+    }
+    // Never overwrite valid in-memory 101 catalog/augments with an empty failed snapshot
+    let existing = Arc::clone(&*state.0.hex_data.read().await);
+    if loaded.catalog.is_empty() && loaded.augments.is_empty() && !existing.catalog.is_empty() {
+        let mut merged = (*existing).clone();
+        merged.notice = loaded.notice;
+        return Ok(merged);
+    }
     {
         let mut guard = state.0.hex_data.write().await;
-        *guard = loaded.clone();
+        *guard = Arc::new(loaded.clone());
     }
     Ok(loaded)
 }
@@ -176,30 +229,43 @@ async fn sync_player_matches(
     pages: Option<usize>,
     display_limit: Option<usize>,
 ) -> Result<PlayerMatchOverview, String> {
-    let http = lcu::build_lcu_http_client().map_err(|e| e.to_string())?;
-    let creds = {
-        let existing = state.0.lcu_creds.read().await.clone();
-        existing.or_else(lcu::discover_credentials)
-    };
+    let creds = state.0.resolve_lcu_creds().await;
+    let is_self = state
+        .0
+        .connection
+        .read()
+        .await
+        .summoner
+        .as_ref()
+        .map(|s| s.puuid == puuid)
+        .unwrap_or(false);
     let catalog = {
-        let cur = state.0.ddragon.read().await.clone();
+        let cur = Arc::clone(&*state.0.ddragon.read().await);
         if cur.champions.is_empty() {
-            let loaded = sources::ddragon::load_or_fetch_catalog().await;
-            let mut guard = state.0.ddragon.write().await;
-            *guard = loaded.clone();
-            loaded
+            let loaded = sources::ddragon::load_or_fetch_catalog(&state.0.hex_http).await;
+            if !loaded.champions.is_empty() {
+                let arc = Arc::new(loaded);
+                let mut guard = state.0.ddragon.write().await;
+                *guard = Arc::clone(&arc);
+                arc
+            } else {
+                cur
+            }
         } else {
             cur
         }
     };
-    let hex_data = state.0.hex_data.read().await.clone();
+    let hex_data = Arc::clone(&*state.0.hex_data.read().await);
     lcu::matches::sync_and_score_player(
-        &http,
+        &state.0.lcu_http,
+        &state.0.sgp_http,
+        &state.0.sgp_cursors,
         creds.as_ref(),
         &state.0.storage,
         &catalog,
         &hex_data,
         &puuid,
+        is_self,
         &queue_filter,
         force_refresh.unwrap_or(false),
         start_index.unwrap_or(0),
@@ -214,13 +280,12 @@ async fn lookup_summoner(
     state: State<'_, ManagedState>,
     query: String,
 ) -> Result<SummonerBrief, String> {
-    let http = lcu::build_lcu_http_client().map_err(|e| e.to_string())?;
-    let creds = {
-        let existing = state.0.lcu_creds.read().await.clone();
-        existing.or_else(lcu::discover_credentials)
-    }
-    .ok_or_else(|| "尚未连接到英雄联盟客户端，无法搜索召唤师".to_string())?;
-    lcu::matches::lookup_summoner_by_query(&http, &creds, &query).await
+    let creds = state
+        .0
+        .resolve_lcu_creds()
+        .await
+        .ok_or_else(|| "尚未连接到英雄联盟客户端，无法搜索召唤师".to_string())?;
+    lcu::matches::lookup_summoner_by_query(&state.0.lcu_http, &creds, &query).await
 }
 
 #[tauri::command]
@@ -229,13 +294,19 @@ async fn get_match_timeline(
     game_id: i64,
     platform_match_id: Option<String>,
 ) -> Result<lcu::timeline::MatchTimelinePayload, String> {
-    let http = lcu::build_lcu_http_client().map_err(|e| e.to_string())?;
-    let creds = {
-        let existing = state.0.lcu_creds.read().await.clone();
-        existing.or_else(lcu::discover_credentials)
-    }
-    .ok_or_else(|| "尚未连接到英雄联盟客户端，无法拉取时间线".to_string())?;
-    lcu::timeline::fetch_match_timeline(&http, &creds, game_id, platform_match_id.as_deref()).await
+    let creds = state
+        .0
+        .resolve_lcu_creds()
+        .await
+        .ok_or_else(|| "尚未连接到英雄联盟客户端，无法拉取时间线".to_string())?;
+    lcu::timeline::fetch_match_timeline(
+        &state.0.lcu_http,
+        &state.0.sgp_http,
+        &creds,
+        game_id,
+        platform_match_id.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -250,9 +321,128 @@ async fn save_player_note(
         .set_player_note(&puuid, &note, lcu::now_ms() as i64)
 }
 
+#[tauri::command]
+async fn get_live_game_snapshot(
+    state: State<'_, ManagedState>,
+) -> Result<LiveGameSnapshot, String> {
+    Ok(state.0.live_game.read().await.clone())
+}
+
+#[tauri::command]
+async fn get_live_client_snapshot(
+    state: State<'_, ManagedState>,
+) -> Result<LiveClientSnapshot, String> {
+    Ok(state.0.live_client.read().await.clone())
+}
+
+#[tauri::command]
+async fn get_hero_build_detail(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+    champion_id: i64,
+    force_refresh: Option<bool>,
+) -> Result<HexHeroBuildDetail, String> {
+    Ok(state
+        .0
+        .ensure_hero_build(&app, champion_id, force_refresh.unwrap_or(false))
+        .await)
+}
+
+#[tauri::command]
+async fn refresh_live_game(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+    force_network: Option<bool>,
+) -> Result<(), String> {
+    let conn = state.0.connection.read().await.clone();
+    if matches!(
+        conn.phase,
+        GameflowPhase::ChampSelect | GameflowPhase::InProgress
+    ) {
+        fsm::spawn_live_roster_refresh(
+            app,
+            Arc::clone(&state.0),
+            conn.phase,
+            conn.queue_id,
+            force_network.unwrap_or(true),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_last_ocr_result(
+    state: State<'_, ManagedState>,
+) -> Result<Option<OcrAugmentResultEvent>, String> {
+    Ok(state.0.last_ocr_result.read().await.clone())
+}
+
+#[tauri::command]
+async fn trigger_augment_ocr(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+) -> Result<(), String> {
+    let game_rect = overlay::find_riot_game_client_rect();
+    if game_rect.is_none() {
+        // Emit explicit error directly without starting a 650ms self-erasing watcher
+        let ctx = state.0.capture_ocr_context(&app).await;
+        let ev = ocr::run_native_augment_ocr(
+            None,
+            &ctx.hex_data,
+            ctx.hero_id,
+            ctx.hero_build.as_ref(),
+            &ctx.owned_items,
+            ctx.tactics.as_ref(),
+            &ctx.special_rules,
+            ctx.current_round,
+            &ctx.big_data,
+            &ctx.ddragon,
+        );
+        let _ = app.emit("ocr:augment-result", &ev);
+        return Ok(());
+    }
+    fsm::spawn_augment_ocr_watcher(app, Arc::clone(&state.0), game_rect, None);
+    Ok(())
+}
+
+#[tauri::command]
+async fn toggle_picked_augment(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+    augment_id: u32,
+) -> Result<Vec<u32>, String> {
+    let updated = {
+        let mut picked = state.0.picked_augments.write().await;
+        if let Some(pos) = picked.iter().position(|&id| id == augment_id) {
+            picked.remove(pos);
+        } else {
+            picked.push(augment_id);
+        }
+        picked.clone()
+    };
+    state.0.refresh_live_client_advisories(&app).await;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn set_augment_round(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+    round: Option<u8>,
+) -> Result<u8, String> {
+    {
+        let mut guard = state.0.manual_round.write().await;
+        *guard = round.map(|r| r.clamp(1, 6));
+    }
+    let eff = state.0.current_augment_round().await;
+    state.0.refresh_live_client_advisories(&app).await;
+    Ok(eff)
+}
+
 /// Hidden-until-ready reveal: main window starts invisible and only shows once Vue finishes mounting.
 #[tauri::command]
-fn frontend_ready(app: AppHandle) {
+fn frontend_ready(app: AppHandle, state: State<'_, ManagedState>) {
+    state.0.frontend_booted.store(true, Ordering::Release);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.set_focus();
@@ -265,16 +455,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let quit_item = MenuItem::with_id(app, "quit", "彻底退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_item, &hide_ov, &quit_item])?;
 
-    let initial_mode = overlay::check_game_window_mode();
-    let tooltip = if initial_mode.found && !initial_mode.overlay_compatible {
-        "LeagueKit v2 · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
-    } else {
-        "LeagueKit v2"
-    };
-
     let mut builder = TrayIconBuilder::with_id("leaguekit-tray")
         .menu(&menu)
-        .tooltip(tooltip)
+        .tooltip("LeagueKit v1.0.0")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
                 if let Some(win) = app.get_webview_window("main") {
@@ -340,30 +523,68 @@ pub fn run() {
         .manage(ManagedState(runtime))
         .setup(move |app| {
             overlay::configure_all_overlays(app.handle());
-            let _ = setup_tray(app);
+            if let Err(e) = setup_tray(app) {
+                tracing::error!("Failed to initialize system tray: {e}");
+            }
             if let Some(rx) = hotkey_rx_opt.take() {
                 fsm::spawn_fsm_loop(app.handle().clone(), Arc::clone(&runtime_for_setup), rx);
             }
 
-            // Preload Data Dragon + 101/gtimg KIWI catalogs asynchronously on startup
-            let dd_state = Arc::clone(&runtime_for_setup);
-            let dd_app = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                let (dd_cat, hex_snap) = tokio::join!(
-                    sources::ddragon::load_or_fetch_catalog(),
-                    sources::hex101::load_or_fetch_hex_data(false),
-                );
-                {
-                    let mut guard = dd_state.ddragon.write().await;
-                    *guard = dd_cat.clone();
-                }
-                {
-                    let mut guard = dd_state.hex_data.write().await;
-                    *guard = hex_snap;
-                }
-                let _ = dd_app.emit("ddragon:ready", &dd_cat.version);
-                let _ = dd_app.emit("hexdata:ready", true);
-            });
+            // Preload Data Dragon, 101/gtimg KIWI, and High-Elo per-stage big-data independently
+            // so a slow CDN never blocks already-cached local catalogs, and empty failures never overwrite valid cache.
+            {
+                let st = Arc::clone(&runtime_for_setup);
+                let ah = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let dd_cat = sources::ddragon::load_or_fetch_catalog(&st.hex_http).await;
+                    if !dd_cat.champions.is_empty() {
+                        let ver = dd_cat.version.clone();
+                        let mut guard = st.ddragon.write().await;
+                        *guard = Arc::new(dd_cat);
+                        drop(guard);
+                        let _ = ah.emit("ddragon:ready", &ver);
+                    }
+                });
+            }
+            {
+                let st = Arc::clone(&runtime_for_setup);
+                let ah = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let hex_snap = sources::hex101::load_or_fetch_hex_data(&st.hex_http, false).await;
+                    if !hex_snap.catalog.is_empty() || !hex_snap.augments.is_empty() {
+                        let mut guard = st.hex_data.write().await;
+                        *guard = Arc::new(hex_snap);
+                        drop(guard);
+                        let _ = ah.emit("hexdata:ready", true);
+                    }
+                });
+            }
+            {
+                let st = Arc::clone(&runtime_for_setup);
+                tauri::async_runtime::spawn(async move {
+                    let bd_stages =
+                        sources::aramkit::load_or_fetch_bigdata_stages(&st.hex_http, false).await;
+                    if !bd_stages.by_augment.is_empty() {
+                        let mut guard = st.big_data_stages.write().await;
+                        *guard = Arc::new(bd_stages);
+                    }
+                });
+            }
+            // Non-blocking initial Game.cfg window mode advisory for tray tooltip
+            {
+                let ah = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(check) = tokio::task::spawn_blocking(overlay::check_game_window_mode).await {
+                        if check.found && !check.overlay_compatible {
+                            if let Some(tray) = ah.tray_by_id("leaguekit-tray") {
+                                let _ = tray.set_tooltip(Some(
+                                    "LeagueKit v1.0.0 · 警告：游戏为全屏独占，请切无边框以显示悬浮窗",
+                                ));
+                            }
+                        }
+                    }
+                });
+            }
 
             // Fallback reveal in case frontend_ready IPC is delayed
             let handle = app.handle().clone();
@@ -394,6 +615,7 @@ pub fn run() {
             get_connection_snapshot,
             probe_hotkey_conflicts,
             get_hotkey_status,
+            relaunch_as_admin,
             check_game_window_mode,
             get_overlay_layout,
             save_overlay_layout,
@@ -405,6 +627,14 @@ pub fn run() {
             get_match_timeline,
             lookup_summoner,
             save_player_note,
+            get_live_game_snapshot,
+            get_live_client_snapshot,
+            get_hero_build_detail,
+            refresh_live_game,
+            get_last_ocr_result,
+            trigger_augment_ocr,
+            toggle_picked_augment,
+            set_augment_round,
             frontend_ready,
         ])
         .run(tauri::generate_context!())

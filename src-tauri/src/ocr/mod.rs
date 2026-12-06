@@ -1,0 +1,2088 @@
+//! Native Rust WinRT `Windows.Media.Ocr` + Win32 GDI screen-crop augment recognizer.
+//!
+//! Zero PowerShell child processes, zero temporary image files, zero memory reading.
+//! Anchors strictly to `RiotWindowClass` physical client area -> centered 16:9 safe box.
+
+pub mod tactics;
+
+use crate::lcu::now_ms;
+use crate::ocr::tactics::LiveTeamTactics;
+use crate::overlay::{ScreenRect, SpecialBuildRule};
+use crate::sources::aramkit::BigDataStageSnapshot;
+use crate::sources::ddragon::DDragonCatalog;
+use crate::sources::hex101::{
+    AugmentCatalogItem, HexAugmentRankRow, HexDataSnapshot, HexHeroAugmentPick, HexHeroBuildDetail,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Verified 16:9 normalized crop boxes for the 3 KIWI augment card titles.
+/// Live 1440p/1080p pixel measurement: title text sits at 434..453/1080 (0.402..0.419),
+/// dark gap at 454..463/1080, and category tag pills (e.g. "速度 复原力") start at 464/1080 (0.430).
+/// Cropping 425..461/1080 gives headroom above titles while cleanly excluding tag pills below.
+const AUGMENT_CROP_NORM: [(f64, f64, f64, f64); 3] = [
+    (458.0 / 1920.0, 425.0 / 1080.0, 268.0 / 1920.0, 36.0 / 1080.0),
+    (826.0 / 1920.0, 425.0 / 1080.0, 268.0 / 1920.0, 36.0 / 1080.0),
+    (1195.0 / 1920.0, 425.0 / 1080.0, 268.0 / 1920.0, 36.0 / 1080.0),
+];
+
+/// Normalized 16:9 crop boxes for 4-choice KIWI augment encounters (4 cards centered symmetrically).
+const AUGMENT_CROP_NORM_4: [(f64, f64, f64, f64); 4] = [
+    (284.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
+    (646.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
+    (1018.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
+    (1380.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
+];
+
+/// Verified from live 1920x1080 Riot Client screenshots of ARAM/KIWI «选择你的英雄» Champion Cards:
+/// Gold role icons end at y=609..610px (0.5648), white champion titles sit at y=630..656px (0.5833..0.6074).
+/// Cropping y=0.573..0.621 (619..671px) cleanly excludes the role icon above while framing titles on both 2-card & 3-card layouts.
+const CHAMP_CARD_CROP_NORM_2: [(f64, f64, f64, f64); 2] = [
+    (0.352, 0.573, 0.128, 0.048),
+    (0.520, 0.573, 0.128, 0.048),
+];
+
+/// 3-card blessed layout for ARAM/KIWI «选择你的英雄» Champion Cards (measured 1920x1080:
+/// Card 1 center 0.330, Card 2 center 0.499, Card 3 center 0.667).
+const CHAMP_CARD_CROP_NORM_3: [(f64, f64, f64, f64); 3] = [
+    (0.268, 0.573, 0.128, 0.048),
+    (0.436, 0.573, 0.128, 0.048),
+    (0.605, 0.573, 0.128, 0.048),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrAugmentSlot {
+    pub slot_index: usize,
+    pub raw_text: String,
+    pub matched: bool,
+    pub match_confidence: f64,
+    pub augment_id: Option<u32>,
+    pub name: Option<String>,
+    pub level: Option<String>,
+    pub level_zh: Option<String>,
+    pub icon_url: Option<String>,
+    pub tooltip: Option<String>,
+    /// Global 101 five-tier value badge ("夯" / "顶级" / "人上人" / "NPC" / "拉完了")
+    pub global_value_tier: Option<String>,
+    /// Explicit global 101 win rate (0.0..1.0)
+    pub global_win_rate: Option<f64>,
+    pub global_pick_rate: Option<f64>,
+    /// Hero-specific 101 `augment_json_irank` rank & grade ("S" / "A" / "B"...)
+    pub hero_rank: Option<u32>,
+    pub hero_grade: Option<String>,
+    pub hero_pick_rate: Option<f64>,
+    /// Context-aware tactical verdict: "strong" | "good" | "conflict" | "late_trap" | "neutral"
+    pub verdict: String,
+    pub verdict_label: String,
+    /// Highlighted as "★ 本局首选" when composite 101 + match-context score clearly wins
+    pub is_best_pick: bool,
+    /// High-Elo big-data per-round stats (from 11M+ ARAM Mayhem matches, current stage)
+    pub stage_win_rate: Option<f64>,
+    pub stage_pick_rate: Option<f64>,
+    pub stage_tier: Option<String>,
+    pub stage_sample_count: u64,
+    /// Deterministic local synergy explanation (never fabricated)
+    pub synergy_reason: String,
+    /// Special build-flow reminder if this augment matches a SpecialBuildRule (e.g. 装甲冲击 -> 多锁子甲)
+    pub special_build_hint: Option<String>,
+    /// Total estimated equivalent gold value (augment base strength + bonus gold/anvils/encounter stats)
+    #[serde(default)]
+    pub equivalent_gold: u32,
+    #[serde(default)]
+    pub base_gold_value: u32,
+    #[serde(default)]
+    pub bonus_gold_value: u32,
+    #[serde(default)]
+    pub bonus_gold_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrAugmentResultEvent {
+    pub timestamp_ms: u64,
+    pub elapsed_ms: u64,
+    pub source: String,
+    pub window_found: bool,
+    pub hero_champion_id: i64,
+    pub current_round: u8,
+    pub big_data_matches: u64,
+    pub enemy_summary: Option<String>,
+    pub self_archetype_label: Option<String>,
+    pub error: Option<String>,
+    /// Number of augment cards on screen (3 for standard, 4 for random 4-choice encounters)
+    #[serde(default = "default_card_count")]
+    pub card_count: u8,
+    pub slots: Vec<OcrAugmentSlot>,
+}
+
+fn default_card_count() -> u8 {
+    3
+}
+
+fn rects_from_norm(anchor: ScreenRect, norms: &[(f64, f64, f64, f64)]) -> Vec<ScreenRect> {
+    let safe = anchor.centered_16_9_safe_box();
+    norms
+        .iter()
+        .map(|&(nx, ny, nw, nh)| ScreenRect {
+            x: safe.x + ((safe.width as f64) * nx).round() as i32,
+            y: safe.y + ((safe.height as f64) * ny).round() as i32,
+            width: ((safe.width as f64) * nw).round().max(16.0) as i32,
+            height: ((safe.height as f64) * nh).round().max(16.0) as i32,
+        })
+        .collect()
+}
+
+/// Compute the 3 physical screen crop rectangles inside the centered 16:9 safe box of the game window.
+pub fn augment_crop_rects(game_rect: ScreenRect) -> [ScreenRect; 3] {
+    let v = rects_from_norm(game_rect, &AUGMENT_CROP_NORM);
+    [v[0], v[1], v[2]]
+}
+
+/// Compute the 4 physical screen crop rectangles for 4-choice augment encounters.
+pub fn augment_crop_rects_4(game_rect: ScreenRect) -> [ScreenRect; 4] {
+    let v = rects_from_norm(game_rect, &AUGMENT_CROP_NORM_4);
+    [v[0], v[1], v[2], v[3]]
+}
+
+/// Compute card-body bonus text crop rectangles directly below each title box (to catch encounter bonus gold/anvils/stats).
+fn augment_bonus_crop_rects(game_rect: ScreenRect, card_count: usize) -> Vec<ScreenRect> {
+    let norms: &[(f64, f64, f64, f64)] = if card_count == 4 {
+        &AUGMENT_CROP_NORM_4
+    } else {
+        &AUGMENT_CROP_NORM
+    };
+    let safe = game_rect.centered_16_9_safe_box();
+    norms
+        .iter()
+        .map(|&(nx, _ny, nw, _nh)| ScreenRect {
+            x: safe.x + ((safe.width as f64) * nx).round() as i32,
+            y: safe.y + ((safe.height as f64) * 0.465).round() as i32,
+            width: ((safe.width as f64) * nw).round().max(16.0) as i32,
+            height: ((safe.height as f64) * 0.305).round().max(24.0) as i32,
+        })
+        .collect()
+}
+
+/// Parse extra gold, anvils (锻造器), and explicit encounter stat grants (+N AD/AP/HP/AS/AH/Armor/MR/Crit/MS/Vamp)
+/// using standard League shop gold efficiency. Returns (gold_value, summary_tags).
+#[derive(Debug, Default)]
+struct ParsedBonusBreakdown {
+    direct_gold: u32,
+    anvil_gold: u32,
+    stat_gold: u32,
+    tags: Vec<String>,
+}
+
+fn extract_number_before(prefix: &str) -> Option<u32> {
+    let chars: Vec<char> = prefix.chars().collect();
+    let mut end = chars.len();
+    while end > 0 && (chars[end - 1].is_whitespace() || matches!(chars[end - 1], '个' | '枚' | '件' | '%' | '％' | '点')) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && chars[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    if start == end {
+        return None;
+    }
+    let num_str: String = chars[start..end].iter().collect();
+    num_str.parse::<u32>().ok()
+}
+
+fn has_grant_sign_before(prefix: &str) -> bool {
+    let tail: String = prefix.chars().rev().take(18).collect::<Vec<_>>().into_iter().rev().collect();
+    tail.contains('+')
+        || tail.contains('＋')
+        || tail.contains("获得")
+        || tail.contains("提供")
+        || tail.contains("额外")
+        || tail.contains("增加")
+        || tail.contains("赠送")
+}
+
+fn has_explicit_plus_or_extra_before(prefix: &str) -> bool {
+    let tail: String = prefix.chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect();
+    tail.contains('+') || tail.contains('＋') || tail.contains("额外")
+}
+
+fn has_cost_word_before(prefix: &str) -> bool {
+    let tail: String = prefix.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+    tail.contains("花费")
+        || tail.contains("消耗")
+        || tail.contains("需要")
+        || tail.contains("售价")
+        || tail.contains("价格")
+        || tail.contains("支付")
+}
+
+fn parse_bonus_breakdown(raw: &str, from_card_ocr: bool) -> ParsedBonusBreakdown {
+    let mut out = ParsedBonusBreakdown::default();
+    if raw.trim().is_empty() {
+        return out;
+    }
+    // Strip HTML tags from tooltip if present
+    let mut clean = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => clean.push(ch),
+            _ => {}
+        }
+    }
+
+    // 1. Direct gold grants (e.g. "获得 500 金币", "获得 [coin] 200金币", "+750金币")
+    // In card-body OCR, the inline coin icon between "获得" and "200金币" may split/drop "获得",
+    // so standalone "N金币" (100..=3000) without a cost word is also accepted when from_card_ocr=true.
+    for (idx, _) in clean.match_indices("金币") {
+        let prefix = &clean[..idx];
+        let grant_ok = has_grant_sign_before(prefix) || (from_card_ocr && !has_cost_word_before(prefix));
+        if grant_ok {
+            if let Some(n) = extract_number_before(prefix) {
+                let max_gold = if from_card_ocr && !has_grant_sign_before(prefix) { 3000 } else { 5000 };
+                if (100..=max_gold).contains(&n) {
+                    out.direct_gold = out.direct_gold.max(n);
+                }
+            }
+        }
+    }
+    if out.direct_gold > 0 {
+        out.tags.push(format!("赠金+{}G", out.direct_gold));
+    }
+
+    // 2. Anvils / 锻造器 (exact Riot shop prices: 属性锻造器=750G, 装备锻造器=2000G, 棱彩锻造器=3500G)
+    let mut matched_anvil = false;
+    for kw in ["锻造器", "铁砧"] {
+        for (idx, _) in clean.match_indices(kw) {
+            let prefix = &clean[..idx];
+            let recent: String = prefix
+                .chars()
+                .rev()
+                .take(14)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let count = extract_number_before(
+                recent
+                    .trim_end_matches("棱彩装备")
+                    .trim_end_matches("棱彩")
+                    .trim_end_matches("传说装备")
+                    .trim_end_matches("装备")
+                    .trim_end_matches("属性")
+                    .trim_end_matches("数值"),
+            )
+            .filter(|&c| (1..=4).contains(&c))
+            .unwrap_or(1);
+
+            let (unit_val, label) = if recent.contains("棱彩") {
+                (3500u32, "棱彩锻造器")
+            } else if recent.contains("装备") || recent.contains("传说") {
+                (2000u32, "装备锻造器")
+            } else {
+                (750u32, "属性锻造器")
+            };
+            let val = unit_val.saturating_mul(count);
+            if val > out.anvil_gold {
+                out.anvil_gold = val;
+                matched_anvil = true;
+                let tag = if count > 1 {
+                    format!("{count}{label}+{}G", val)
+                } else {
+                    format!("{label}+{}G", val)
+                };
+                out.tags.retain(|t| !t.contains("锻造器"));
+                out.tags.push(tag);
+            }
+        }
+    }
+    let _ = matched_anvil;
+
+    // 3. Explicit stat bonuses using League shop gold efficiency (only with explicit +/获得/额外 sign!)
+    const STAT_RATES: &[(&str, f64, u32)] = &[
+        ("攻击力", 35.0, 150),
+        ("法术强度", 20.0, 260),
+        ("生命值", 2.67, 1500),
+        ("护甲", 20.0, 150),
+        ("魔法抗性", 20.0, 150),
+        ("魔抗", 20.0, 150),
+        ("攻击速度", 25.0, 120),
+        ("攻速", 25.0, 120),
+        ("技能急速", 50.0, 80),
+        ("暴击几率", 40.0, 100),
+        ("暴击", 40.0, 100),
+        ("全能吸血", 38.0, 50),
+        ("生命偷取", 38.0, 50),
+        ("移动速度", 12.0, 120),
+    ];
+    let mut stat_sum = 0.0_f64;
+    let mut seen_stat_keys: Vec<&str> = Vec::new();
+    for &(kw, rate, max_sane) in STAT_RATES {
+        let canonical = match kw {
+            "魔抗" => "魔法抗性",
+            "攻速" => "攻击速度",
+            "暴击" => "暴击几率",
+            other => other,
+        };
+        if seen_stat_keys.contains(&canonical) {
+            continue;
+        }
+        for (idx, _) in clean.match_indices(kw) {
+            let prefix = &clean[..idx];
+            if !has_explicit_plus_or_extra_before(prefix) {
+                continue;
+            }
+            if let Some(n) = extract_number_before(prefix) {
+                if n > 0 && n <= max_sane {
+                    stat_sum += (n as f64) * rate;
+                    seen_stat_keys.push(canonical);
+                    break;
+                }
+            }
+        }
+    }
+    let stat_gold = (stat_sum / 10.0).round() as u32 * 10;
+    if stat_gold > 0 {
+        out.stat_gold = stat_gold.min(2800);
+        out.tags.push(format!("属性+{}G", out.stat_gold));
+    }
+    out
+}
+
+/// Compute total equivalent gold value of an augment:
+/// `base_gold_value` (rarity baseline + winrate delta + tactical synergy) +
+/// `bonus_gold_value` (deduplicated max across tooltip & card-body OCR for gold/anvils/encounter stats).
+pub fn compute_augment_gold_value(
+    level: &str,
+    effective_win_rate: Option<f64>,
+    verdict: &str,
+    tooltip: &str,
+    card_body_ocr: &str,
+) -> (u32, u32, u32, Option<String>) {
+    let (rarity_base, per_pct_gold, min_base, max_base) = match level {
+        "kPrismatic" => (4200.0_f64, 220.0_f64, 3000.0_f64, 5800.0_f64),
+        "kGold" => (2800.0_f64, 170.0_f64, 1950.0_f64, 3950.0_f64),
+        "kSilver" => (1800.0_f64, 140.0_f64, 1200.0_f64, 2650.0_f64),
+        _ => (2400.0_f64, 150.0_f64, 1400.0_f64, 3600.0_f64),
+    };
+    let wr_delta_pct = effective_win_rate.map(|wr| (wr - 0.50) * 100.0).unwrap_or(0.0);
+    let verdict_adj = match verdict {
+        "strong" => 350.0,
+        "good" => 180.0,
+        "conflict" => -450.0,
+        "late_trap" => -850.0,
+        _ => 0.0,
+    };
+    let base_raw = (rarity_base + wr_delta_pct * per_pct_gold + verdict_adj).clamp(min_base, max_base);
+    let base_gold = ((base_raw / 50.0).round() as u32) * 50;
+
+    let from_tooltip = parse_bonus_breakdown(tooltip, false);
+    let from_ocr = parse_bonus_breakdown(card_body_ocr, true);
+
+    // Take per-category max to avoid double-counting when card OCR echoes tooltip text
+    let direct_gold = from_tooltip.direct_gold.max(from_ocr.direct_gold);
+    let anvil_gold = from_tooltip.anvil_gold.max(from_ocr.anvil_gold);
+    // Prefer OCR encounter stats for extra buffs; only add tooltip stats if not already captured
+    let stat_gold = from_ocr.stat_gold.max(from_tooltip.stat_gold);
+    let bonus_gold = direct_gold.saturating_add(anvil_gold).saturating_add(stat_gold);
+
+    let mut notes = Vec::new();
+    if direct_gold > 0 {
+        notes.push(format!("赠金+{}G", direct_gold));
+    }
+    if anvil_gold > 0 {
+        let label = from_ocr
+            .tags
+            .iter()
+            .chain(from_tooltip.tags.iter())
+            .find(|t| t.contains("锻造器"))
+            .cloned()
+            .unwrap_or_else(|| format!("锻造器+{}G", anvil_gold));
+        notes.push(label);
+    }
+    if stat_gold > 0 {
+        notes.push(format!("属性+{}G", stat_gold));
+    }
+    let note = if notes.is_empty() {
+        None
+    } else {
+        Some(notes.join(" · "))
+    };
+
+    let total_raw = base_gold.saturating_add(bonus_gold);
+    let total_gold = ((total_raw as f64 / 50.0).round() as u32) * 50;
+    (total_gold, base_gold, bonus_gold, note)
+}
+
+/// Normalize augment name / OCR text by stripping whitespace and common punctuation.
+pub fn normalize_augment_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '·' | '・'
+                        | '-'
+                        | '—'
+                        | '_'
+                        | ','
+                        | '，'
+                        | '.'
+                        | '。'
+                        | ':'
+                        | '：'
+                        | '!'
+                        | '！'
+                        | '?'
+                        | '？'
+                        | '"'
+                        | '\''
+                        | '“'
+                        | '”'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '['
+                        | ']'
+                        | '|'
+                        | '/'
+                )
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn char_levenshtein(a: &[char], b: &[char]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn text_similarity(a_norm: &str, b_norm: &str) -> f64 {
+    if a_norm.is_empty() || b_norm.is_empty() {
+        return 0.0;
+    }
+    if a_norm == b_norm {
+        return 1.0;
+    }
+    let ca: Vec<char> = a_norm.chars().collect();
+    let cb: Vec<char> = b_norm.chars().collect();
+    let max_len = ca.len().max(cb.len()) as f64;
+    let min_len = ca.len().min(cb.len()) as f64;
+
+    if (a_norm.contains(b_norm) || b_norm.contains(a_norm))
+        && min_len >= 2.0
+        && (min_len / max_len) >= 0.45
+    {
+        return (0.78 + 0.22 * (min_len / max_len)).min(0.99);
+    }
+
+    // When OCR appends trailing tag pills or UI noise after an exact 3+ char augment title
+    if a_norm.starts_with(b_norm) && cb.len() >= 3 && (min_len / max_len) >= 0.38 {
+        return (0.72 + 0.24 * (min_len / max_len)).min(0.96);
+    }
+
+    let dist = char_levenshtein(&ca, &cb) as f64;
+    let lev_sim = (1.0 - dist / max_len).max(0.0);
+
+    // Character overlap ratio helps when OCR inserts 1-2 noisy UI symbols around a short Chinese name
+    let mut shared = 0usize;
+    let mut used = vec![false; cb.len()];
+    for &ch in &ca {
+        if let Some(pos) = cb.iter().enumerate().find(|&(idx, &c)| !used[idx] && c == ch).map(|(idx, _)| idx) {
+            used[pos] = true;
+            shared += 1;
+        }
+    }
+    let dice = (2.0 * shared as f64) / ((ca.len() + cb.len()) as f64);
+
+    0.65 * lev_sim + 0.35 * dice
+}
+
+/// Known Riot CN KIWI augment category tag pills rendered right below the card title.
+/// Ordered longest-first so multi-char tags strip cleanly if OCR bleeds downward into the tag row.
+const AUGMENT_CATEGORY_TAG_PILLS: &[&str] = &[
+    "召唤师技能",
+    "治疗与护盾",
+    "攻击速度",
+    "移动速度",
+    "技能急速",
+    "法术强度",
+    "攻击力",
+    "生命值",
+    "复原力",
+    "机动性",
+    "综合",
+    "伤害",
+    "速度",
+    "防御",
+    "控制",
+    "增益",
+    "金币",
+    "治疗",
+    "护盾",
+    "攻速",
+    "暴击",
+    "坦克",
+    "辅助",
+    "随机",
+];
+
+fn strip_trailing_category_pills(norm: &str) -> Option<String> {
+    let mut cur = norm;
+    let mut stripped_any = false;
+    loop {
+        let mut changed = false;
+        for &tag in AUGMENT_CATEGORY_TAG_PILLS {
+            if let Some(rest) = cur.strip_suffix(tag) {
+                if rest.chars().count() >= 2 {
+                    cur = rest;
+                    stripped_any = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if stripped_any && cur != norm {
+        Some(cur.to_string())
+    } else {
+        None
+    }
+}
+
+/// Match raw OCR text against the 101/gtimg KIWI augment catalog.
+/// Supports multi-line WinRT OCR output (prioritizing the title line while still handling
+/// wrapped 2-line titles) and strips leaked category tag pills (e.g. "速度 复原力") cleanly.
+/// Returns `None` if similarity falls below threshold (0.56) so noise never fabricates a card.
+/// Deterministic tie-breaking on equal scores (smallest length diff, then ascending augment ID).
+pub fn match_augment_from_text<'a>(
+    raw_text: &str,
+    catalog: &'a HashMap<u32, AugmentCatalogItem>,
+) -> Option<(&'a AugmentCatalogItem, f64)> {
+    // Build weighted normalized candidates: (normalized_text, candidate_weight)
+    let mut candidates: Vec<(String, f64)> = Vec::new();
+    let mut push_cand = |norm: String, weight: f64| {
+        if norm.is_empty() {
+            return;
+        }
+        if !candidates.iter().any(|(c, _)| c == &norm) {
+            candidates.push((norm, weight));
+        }
+    };
+
+    let full_norm = normalize_augment_text(raw_text);
+    if full_norm.is_empty() {
+        return None;
+    }
+    push_cand(full_norm.clone(), 1.0);
+
+    let lines: Vec<String> = raw_text
+        .lines()
+        .map(normalize_augment_text)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(first_line) = lines.first() {
+        push_cand(first_line.clone(), 0.996);
+        if let Some(stripped) = strip_trailing_category_pills(first_line) {
+            push_cand(stripped, 0.985);
+        }
+    }
+    if lines.len() >= 2 {
+        let two_lines = format!("{}{}", lines[0], lines[1]);
+        push_cand(two_lines.clone(), 0.992);
+        if let Some(stripped) = strip_trailing_category_pills(&two_lines) {
+            push_cand(stripped, 0.985);
+        }
+    }
+    if let Some(stripped_full) = strip_trailing_category_pills(&full_norm) {
+        push_cand(stripped_full, 0.985);
+    }
+
+    let mut best: Option<(&AugmentCatalogItem, f64, usize)> = None;
+    for item in catalog.values() {
+        let cn = normalize_augment_text(&item.name);
+        let en = normalize_augment_text(&item.name_en);
+        let cn_len = cn.chars().count();
+        let en_len = en.chars().count();
+
+        let mut item_best: Option<(f64, usize)> = None;
+        for (cand, weight) in &candidates {
+            let cand_len = cand.chars().count();
+            // 1-char candidates only allowed for exact 1-char normalized catalog names (e.g. "邦！" -> "邦")
+            if cand_len < 2 {
+                if cn_len == 1 && cand == &cn {
+                    let sim = *weight;
+                    if item_best.map(|(s, _)| sim > s).unwrap_or(true) {
+                        item_best = Some((sim, 0));
+                    }
+                }
+                continue;
+            }
+            let sim_cn = text_similarity(cand, &cn) * weight;
+            let sim_en = if en_len >= 4 {
+                text_similarity(cand, &en) * weight
+            } else {
+                0.0
+            };
+            let (sim, len_diff) = if sim_en > sim_cn {
+                (sim_en, cand_len.abs_diff(en_len))
+            } else {
+                (sim_cn, cand_len.abs_diff(cn_len))
+            };
+            if item_best
+                .map(|(ps, pd)| (sim - ps) > 1e-9 || ((sim - ps).abs() <= 1e-9 && len_diff < pd))
+                .unwrap_or(true)
+            {
+                item_best = Some((sim, len_diff));
+            }
+        }
+
+        let Some((sim, len_diff)) = item_best else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((prev_item, prev_sim, prev_diff)) => {
+                (sim - prev_sim) > 1e-9
+                    || ((sim - prev_sim).abs() <= 1e-9
+                        && (len_diff < prev_diff
+                            || (len_diff == prev_diff && item.id < prev_item.id)))
+            }
+        };
+        if better {
+            best = Some((item, sim, len_diff));
+        }
+    }
+
+    match best {
+        Some((item, score, _)) if score >= 0.56 => Some((item, (score * 1000.0).round() / 1000.0)),
+        _ => None,
+    }
+}
+
+fn empty_ocr_slots(raw_texts: &[String]) -> Vec<OcrAugmentSlot> {
+    raw_texts
+        .iter()
+        .enumerate()
+        .map(|(idx, raw)| OcrAugmentSlot {
+            slot_index: idx,
+            raw_text: raw.clone(),
+            matched: false,
+            match_confidence: 0.0,
+            augment_id: None,
+            name: None,
+            level: None,
+            level_zh: None,
+            icon_url: None,
+            tooltip: None,
+            global_value_tier: None,
+            global_win_rate: None,
+            global_pick_rate: None,
+            hero_rank: None,
+            hero_grade: None,
+            hero_pick_rate: None,
+            verdict: "neutral".to_string(),
+            verdict_label: String::new(),
+            is_best_pick: false,
+            stage_win_rate: None,
+            stage_pick_rate: None,
+            stage_tier: None,
+            stage_sample_count: 0,
+            synergy_reason: if raw.trim().is_empty() {
+                "未检测到强化名称".to_string()
+            } else {
+                format!("识别文本“{}”未命中强化库", raw.trim())
+            },
+            special_build_hint: None,
+            equivalent_gold: 0,
+            base_gold_value: 0,
+            bonus_gold_value: 0,
+            bonus_gold_note: None,
+        })
+        .collect()
+}
+
+/// Match raw OCR text from ARAM/KIWI pre-pick Champion Cards («选择你的英雄») against DDragon catalog.
+/// Evaluates both the full normalized text and each WinRT OCR line independently (so any stray
+/// icon artifact on an adjacent line never degrades the champion name).
+/// Matches both localized title/name (e.g. "远古巫灵" and "泽拉斯") with threshold 0.62 and deterministic tie-break.
+pub fn match_champion_from_text(raw_text: &str, ddragon: &DDragonCatalog) -> Option<(i64, f64)> {
+    if ddragon.champions.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<(String, f64)> = Vec::new();
+    let mut push_cand = |norm: String, weight: f64| {
+        if norm.chars().count() < 2 {
+            return;
+        }
+        if !candidates.iter().any(|(c, _)| c == &norm) {
+            candidates.push((norm, weight));
+        }
+    };
+
+    push_cand(normalize_augment_text(raw_text), 1.0);
+    for line in raw_text.lines() {
+        push_cand(normalize_augment_text(line), 0.996);
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(i64, f64, usize)> = None;
+    for c in ddragon.champions.values() {
+        let n1 = normalize_augment_text(&c.name);
+        let n2 = normalize_augment_text(&c.title);
+        let n1_len = n1.chars().count();
+        let n2_len = n2.chars().count();
+
+        let mut champ_best: Option<(f64, usize)> = None;
+        for (cand, weight) in &candidates {
+            let cand_len = cand.chars().count();
+            let s1 = text_similarity(cand, &n1) * weight;
+            let s2 = text_similarity(cand, &n2) * weight;
+            let (sim, len_diff) = if s2 > s1 {
+                (s2, cand_len.abs_diff(n2_len))
+            } else {
+                (s1, cand_len.abs_diff(n1_len))
+            };
+            if champ_best
+                .map(|(ps, pd)| (sim - ps) > 1e-9 || ((sim - ps).abs() <= 1e-9 && len_diff < pd))
+                .unwrap_or(true)
+            {
+                champ_best = Some((sim, len_diff));
+            }
+        }
+
+        let Some((sim, len_diff)) = champ_best else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((prev_id, prev_sim, prev_diff)) => {
+                (sim - prev_sim) > 1e-9
+                    || ((sim - prev_sim).abs() <= 1e-9
+                        && (len_diff < prev_diff || (len_diff == prev_diff && c.id < prev_id)))
+            }
+        };
+        if better {
+            best = Some((c.id, sim, len_diff));
+        }
+    }
+
+    match best {
+        Some((id, sim, _)) if sim >= 0.62 => Some((id, (sim * 1000.0).round() / 1000.0)),
+        _ => None,
+    }
+}
+
+/// Assemble 3 or 4 scored `OcrAugmentSlot` entries with 101 baseline + 11M+ high-Elo stage stats +
+/// live comp/build verdict + equivalent gold value + ★ 本局首选.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_ocr_slots_n(
+    raw_texts: Vec<String>,
+    bonus_texts: &[String],
+    hex_data: &HexDataSnapshot,
+    hero_build: Option<&HexHeroBuildDetail>,
+    owned_item_ids: &[u32],
+    tactics: Option<&LiveTeamTactics>,
+    special_rules: &[SpecialBuildRule],
+    current_round: u8,
+    big_data: &BigDataStageSnapshot,
+    ddragon: &DDragonCatalog,
+) -> Vec<OcrAugmentSlot> {
+    let global_map: HashMap<u32, &HexAugmentRankRow> = hex_data
+        .augments
+        .iter()
+        .map(|r| (r.augment_id, r))
+        .collect();
+    let hero_map: HashMap<u32, &HexHeroAugmentPick> = hero_build
+        .map(|b| b.augments.iter().map(|a| (a.augment_id, a)).collect())
+        .unwrap_or_default();
+
+    let n = raw_texts.len();
+    // First match all slots and deduplicate identical augment_ids (keep highest confidence only)
+    let mut matches: Vec<Option<(&AugmentCatalogItem, f64)>> = raw_texts
+        .iter()
+        .map(|t| match_augment_from_text(t, &hex_data.catalog))
+        .collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if let (Some((mi, ci)), Some((mj, cj))) = (matches[i], matches[j]) {
+                if mi.id == mj.id {
+                    if cj > ci {
+                        matches[i] = None;
+                    } else {
+                        matches[j] = None;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut composite_scores: Vec<Option<f64>> = vec![None; n];
+    let mut slots: Vec<OcrAugmentSlot> = raw_texts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            if let Some((meta, conf)) = matches[idx] {
+                let g = global_map.get(&meta.id).copied();
+                let h = hero_map.get(&meta.id).copied();
+                let bd = big_data.by_augment.get(&meta.id);
+                let cur_stage = bd.and_then(|s| s.metric_for_round(current_round));
+                let eval = tactics::evaluate_augment_with_tactics(
+                    meta,
+                    h,
+                    owned_item_ids,
+                    tactics,
+                    special_rules,
+                    current_round,
+                    bd,
+                    ddragon,
+                );
+
+                // Prefer high-Elo stage win rate for ★ 本局首选 when available (n>=1000), fallback to 101 global WR
+                let effective_wr_opt = cur_stage
+                    .filter(|m| m.sample_count >= 1000)
+                    .map(|m| m.win_rate)
+                    .or_else(|| g.map(|r| r.win_rate));
+                let effective_wr = effective_wr_opt.unwrap_or(0.50);
+                let wr_pts = (effective_wr - 0.50) * 100.0;
+                let hero_pts = match h.map(|r| r.grade.as_str()).unwrap_or("") {
+                    "S" | "S+" => 7.0,
+                    "A" => 3.5,
+                    "B" => 1.0,
+                    _ => 0.0,
+                };
+                let body_txt = bonus_texts.get(idx).map(|s| s.as_str()).unwrap_or("");
+                let (eq_gold, base_gold, bonus_gold, bonus_note) = compute_augment_gold_value(
+                    &meta.level,
+                    effective_wr_opt,
+                    eval.verdict,
+                    &meta.tooltip,
+                    body_txt,
+                );
+                // Mild composite tie-break boost when an encounter attaches an anvil / large bonus gold
+                let bonus_pts = ((bonus_gold as f64) / 750.0).min(3.5);
+                composite_scores[idx] = Some(wr_pts + hero_pts + eval.context_bonus + bonus_pts);
+
+                OcrAugmentSlot {
+                    slot_index: idx,
+                    raw_text: raw,
+                    matched: true,
+                    match_confidence: conf,
+                    augment_id: Some(meta.id),
+                    name: Some(meta.name.clone()),
+                    level: Some(meta.level.clone()),
+                    level_zh: Some(meta.level_zh.clone()),
+                    icon_url: Some(meta.icon_url.clone()),
+                    tooltip: Some(meta.tooltip.clone()),
+                    global_value_tier: g.map(|r| r.value_tier.clone()),
+                    global_win_rate: g.map(|r| r.win_rate),
+                    global_pick_rate: g.map(|r| r.pick_rate),
+                    hero_rank: h.map(|r| r.rank),
+                    hero_grade: h.map(|r| r.grade.clone()).filter(|s| !s.is_empty()),
+                    hero_pick_rate: h.map(|r| r.pick_rate),
+                    verdict: eval.verdict.to_string(),
+                    verdict_label: eval.verdict_label.to_string(),
+                    is_best_pick: false,
+                    stage_win_rate: cur_stage.map(|m| m.win_rate),
+                    stage_pick_rate: cur_stage.map(|m| m.pick_rate),
+                    stage_tier: cur_stage.map(|m| m.tier.clone()).filter(|s| !s.is_empty()),
+                    stage_sample_count: cur_stage.map(|m| m.sample_count).unwrap_or(0),
+                    synergy_reason: eval.reason,
+                    special_build_hint: eval.special_build_hint,
+                    equivalent_gold: eq_gold,
+                    base_gold_value: base_gold,
+                    bonus_gold_value: bonus_gold,
+                    bonus_gold_note: bonus_note,
+                }
+            } else {
+                OcrAugmentSlot {
+                    slot_index: idx,
+                    raw_text: raw.clone(),
+                    matched: false,
+                    match_confidence: 0.0,
+                    augment_id: None,
+                    name: None,
+                    level: None,
+                    level_zh: None,
+                    icon_url: None,
+                    tooltip: None,
+                    global_value_tier: None,
+                    global_win_rate: None,
+                    global_pick_rate: None,
+                    hero_rank: None,
+                    hero_grade: None,
+                    hero_pick_rate: None,
+                    verdict: "neutral".to_string(),
+                    verdict_label: String::new(),
+                    is_best_pick: false,
+                    stage_win_rate: None,
+                    stage_pick_rate: None,
+                    stage_tier: None,
+                    stage_sample_count: 0,
+                    synergy_reason: if raw.trim().is_empty() {
+                        "未检测到强化名称（请确认处于无边框模式且强化卡片已弹出）".to_string()
+                    } else {
+                        format!("未匹配名录（识别原文：{}）", raw.trim())
+                    },
+                    special_build_hint: None,
+                    equivalent_gold: 0,
+                    base_gold_value: 0,
+                    bonus_gold_value: 0,
+                    bonus_gold_note: None,
+                }
+            }
+        })
+        .collect();
+
+    // Mark ★ 本局首选: filter out conflict & late_trap BEFORE ranking so traps never block valid best picks
+    let total_matched = slots.iter().filter(|s| s.matched).count();
+    let mut eligible: Vec<(usize, f64)> = composite_scores
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let v = (*s)?;
+            if slots[i].verdict == "conflict" || slots[i].verdict == "late_trap" {
+                None
+            } else {
+                Some((i, v))
+            }
+        })
+        .collect();
+    if total_matched >= 2 && !eligible.is_empty() {
+        eligible.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if eligible.len() == 1 || (eligible[0].1 - eligible[1].1) >= 1.5 {
+            slots[eligible[0].0].is_best_pick = true;
+        }
+    }
+
+    slots
+}
+
+/// Convenience wrapper for 3-slot tests & callers.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_ocr_slots(
+    raw_texts: [String; 3],
+    hex_data: &HexDataSnapshot,
+    hero_build: Option<&HexHeroBuildDetail>,
+    owned_item_ids: &[u32],
+    tactics: Option<&LiveTeamTactics>,
+    special_rules: &[SpecialBuildRule],
+    current_round: u8,
+    big_data: &BigDataStageSnapshot,
+    ddragon: &DDragonCatalog,
+) -> Vec<OcrAugmentSlot> {
+    resolve_ocr_slots_n(
+        raw_texts.to_vec(),
+        &[],
+        hex_data,
+        hero_build,
+        owned_item_ids,
+        tactics,
+        special_rules,
+        current_round,
+        big_data,
+        ddragon,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AugmentWatchAction {
+    /// Emit updated OCR results (initial match or reroll changed card IDs) and keep watching.
+    EmitAndKeepWatching,
+    /// Cards unchanged (still visible); no redundant IPC emit needed.
+    KeepWatchingSilent,
+    /// Card modal confirmed closed (2 consecutive scans < 2 matches); hide overlay and stop watching.
+    DismissOverlay,
+}
+
+/// Deterministic state machine driving OCR-based auto-dismiss & reroll updates for the augment overlay.
+/// - Requires >= 2 matched cards to initially confirm the augment modal is open.
+/// - Once open (`has_seen_modal == true`), ANY >= 1 matched card keeps the overlay alive indefinitely
+///   so hovering, tooltips, or rerolling a single card NEVER prematurely closes the helper.
+/// - While Tab (scoreboard) is held, zero-match frames are ignored completely so checking enemy items
+///   while hesitating NEVER dismisses the overlay.
+/// - If a left-click inside the card selection area was detected recently, 2 consecutive zero-match
+///   scans (~0.7s) close the overlay crisply right after picking.
+/// - Without a detected card click, requires 12 consecutive zero-match scans (~4.8s of completely
+///   empty slots) so hesitating/thinking or reroll animations never prematurely dismiss the overlay.
+#[derive(Debug, Default)]
+pub struct AugmentWatchTracker {
+    pub has_seen_modal: bool,
+    pub last_ids: Vec<Option<u32>>,
+    pub consecutive_misses: u8,
+}
+
+impl AugmentWatchTracker {
+    pub fn step(&mut self, slots: &[OcrAugmentSlot]) -> AugmentWatchAction {
+        self.step_with_context(slots, false, false)
+    }
+
+    pub fn step_with_context(
+        &mut self,
+        slots: &[OcrAugmentSlot],
+        tab_held: bool,
+        clicked_card_recently: bool,
+    ) -> AugmentWatchAction {
+        let n = slots.len().clamp(3, 4);
+        let mut ids = vec![None; n];
+        let mut matched_count = 0usize;
+        for (i, slot) in slots.iter().take(n).enumerate() {
+            if slot.matched {
+                matched_count += 1;
+                ids[i] = slot.augment_id;
+            }
+        }
+
+        if !self.has_seen_modal {
+            if matched_count >= 2 {
+                self.consecutive_misses = 0;
+                self.has_seen_modal = true;
+                self.last_ids = ids;
+                return AugmentWatchAction::EmitAndKeepWatching;
+            }
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+            if self.consecutive_misses >= 2 {
+                return AugmentWatchAction::DismissOverlay;
+            }
+            return AugmentWatchAction::KeepWatchingSilent;
+        }
+
+        // Modal has already been seen: ANY >= 1 matched card keeps it open indefinitely!
+        if matched_count >= 1 {
+            self.consecutive_misses = 0;
+            let layout_changed = self.last_ids.len() != n;
+            if layout_changed {
+                self.last_ids = ids;
+                return if matched_count >= 2 {
+                    AugmentWatchAction::EmitAndKeepWatching
+                } else {
+                    AugmentWatchAction::KeepWatchingSilent
+                };
+            }
+            let mut real_change = false;
+            let mut merged = self.last_ids.clone();
+            for i in 0..n {
+                match (self.last_ids[i], ids[i]) {
+                    (Some(prev), Some(curr)) if prev != curr => {
+                        merged[i] = Some(curr);
+                        real_change = true;
+                    }
+                    (None, Some(curr)) => {
+                        merged[i] = Some(curr);
+                        real_change = true;
+                    }
+                    (Some(_prev), None) => {
+                        // Transient hover/reroll occlusion on one slot: preserve prev ID
+                    }
+                    _ => {}
+                }
+            }
+            self.last_ids = merged;
+            if real_change && matched_count >= 2 {
+                AugmentWatchAction::EmitAndKeepWatching
+            } else {
+                AugmentWatchAction::KeepWatchingSilent
+            }
+        } else {
+            // All slots matched nothing: pause miss counting while Tab scoreboard is held
+            if tab_held {
+                return AugmentWatchAction::KeepWatchingSilent;
+            }
+            self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+            let dismiss_threshold = if clicked_card_recently { 2 } else { 12 };
+            if self.consecutive_misses >= dismiss_threshold {
+                AugmentWatchAction::DismissOverlay
+            } else {
+                AugmentWatchAction::KeepWatchingSilent
+            }
+        }
+    }
+}
+
+/// Smart-windowed KIWI auto-detect scheduler:
+/// In KIWI (standard, extra-21, KDA cards, quests), augments are ONLY selectable at opening fountain
+/// or after dying. Therefore we keep normal alive combat strictly 0% CPU / 0 captures, with NO 4-round cap:
+/// 1. Opening fountain window (`game_time <= 90s` before Round 1 is picked), plus 10s reconnect grace if joining late
+/// 2. Every death (`is_dead == true`) and 20s post-respawn window (`true -> false`), unlimited rounds!
+#[derive(Debug, Default)]
+pub struct AutoDetectWindowController {
+    pub rounds_completed: u8,
+    pub was_dead: bool,
+    pub saw_connected: bool,
+    pub window_until: Option<Instant>,
+    pub cooldown_until: Option<Instant>,
+}
+
+impl AutoDetectWindowController {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn on_round_dismissed(&mut self, now: Instant, is_dead_now: bool) {
+        self.rounds_completed = self.rounds_completed.saturating_add(1);
+        self.was_dead = is_dead_now;
+        self.window_until = None;
+        self.cooldown_until = Some(now + Duration::from_secs(4));
+    }
+
+    /// Unconfirmed dismissal (e.g., extended occlusion without a confirmed card click):
+    /// brief cooldown without advancing `rounds_completed`, so opening fountain / death window
+    /// can automatically re-detect if the cards are still on screen.
+    pub fn on_unconfirmed_dismiss(&mut self, now: Instant, is_dead_now: bool) {
+        self.was_dead = is_dead_now;
+        self.cooldown_until = Some(now + Duration::from_secs(3));
+    }
+
+    /// Manual Esc dismissal: suppress re-popping for 8s without incrementing `rounds_completed`.
+    pub fn on_manual_dismiss(&mut self, now: Instant, is_dead_now: bool) {
+        self.was_dead = is_dead_now;
+        self.window_until = None;
+        self.cooldown_until = Some(now + Duration::from_secs(8));
+    }
+
+    /// Evaluate whether a silent background OCR probe should run right now (0% combat polling, unlimited rounds).
+    pub fn should_probe_now(
+        &mut self,
+        now: Instant,
+        is_kiwi: bool,
+        live_connected: bool,
+        game_time: f64,
+        is_dead: bool,
+    ) -> bool {
+        if !is_kiwi || !live_connected {
+            return false;
+        }
+
+        // First Live Client connect in a late-join / reconnect game: brief 10s grace window
+        if !self.saw_connected {
+            self.saw_connected = true;
+            self.was_dead = is_dead;
+            if self.rounds_completed == 0 && game_time > 90.0 {
+                self.extend_window(now, Duration::from_secs(10));
+            }
+        }
+
+        // Respect post-dismissal cooldown (sync was_dead without opening a combat window)
+        if let Some(cd) = self.cooldown_until {
+            if now < cd {
+                self.was_dead = is_dead;
+                return false;
+            }
+        }
+
+        // Open a 20s probe window on death entry OR respawn exit (unlimited rounds — covers 21-level & KDA cards!)
+        if is_dead != self.was_dead {
+            self.was_dead = is_dead;
+            self.extend_window(now, Duration::from_secs(20));
+        }
+
+        // Opening fountain round (0..90s before Round 1 is picked)
+        if self.rounds_completed == 0 && game_time <= 90.0 {
+            return true;
+        }
+
+        // While dead or within 20s of respawning -> probe (covers every possible post-death augment pick)
+        if is_dead {
+            return true;
+        }
+        if let Some(until) = self.window_until {
+            if now < until {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn extend_window(&mut self, now: Instant, dur: Duration) {
+        let target = now + dur;
+        self.window_until = Some(match self.window_until {
+            Some(prev) if prev > target => prev,
+            _ => target,
+        });
+    }
+}
+
+/// Read-only check for whether the Tab scoreboard key is currently held down.
+#[cfg(windows)]
+pub fn is_scoreboard_tab_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_TAB};
+    unsafe { (GetAsyncKeyState(VK_TAB as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_scoreboard_tab_held() -> bool {
+    false
+}
+
+fn map_nx_to_card_slot(nx: f64, card_count: usize) -> Option<usize> {
+    if card_count == 4 {
+        if (0.12..0.31).contains(&nx) {
+            Some(0)
+        } else if (0.31..0.50).contains(&nx) {
+            Some(1)
+        } else if (0.50..0.69).contains(&nx) {
+            Some(2)
+        } else if (0.69..=0.88).contains(&nx) {
+            Some(3)
+        } else {
+            None
+        }
+    } else if (0.18..0.40).contains(&nx) {
+        Some(0)
+    } else if (0.40..0.60).contains(&nx) {
+        Some(1)
+    } else if (0.60..=0.82).contains(&nx) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// Read-only check for whether the left mouse button is currently pressed inside one of the
+/// 3 or 4 augment card selection zones (excluding the bottom Reroll button strip at ny > 0.73).
+#[cfg(windows)]
+pub fn detect_card_body_click_n(game_rect: ScreenRect, card_count: usize) -> Option<usize> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let pressed = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+    if !pressed {
+        return None;
+    }
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return None;
+    }
+    let safe = game_rect.centered_16_9_safe_box();
+    if safe.width <= 0 || safe.height <= 0 {
+        return None;
+    }
+    let nx = (pt.x - safe.x) as f64 / (safe.width as f64);
+    let ny = (pt.y - safe.y) as f64 / (safe.height as f64);
+    if !(0.20..=0.73).contains(&ny) {
+        return None;
+    }
+    map_nx_to_card_slot(nx, card_count)
+}
+
+#[cfg(not(windows))]
+pub fn detect_card_body_click_n(_game_rect: ScreenRect, _card_count: usize) -> Option<usize> {
+    None
+}
+
+pub fn detect_card_body_click(game_rect: ScreenRect) -> Option<usize> {
+    detect_card_body_click_n(game_rect, 3)
+}
+
+/// Read-only Win32 cursor position mapped to augment card column inside the centered 16:9 safe box.
+#[cfg(windows)]
+pub fn detect_cursor_card_slot_n(game_rect: ScreenRect, card_count: usize) -> Option<usize> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT { x: 0, y: 0 };
+    let ok = unsafe { GetCursorPos(&mut pt) };
+    if ok == 0 {
+        return None;
+    }
+    let safe = game_rect.centered_16_9_safe_box();
+    if safe.width <= 0 || safe.height <= 0 {
+        return None;
+    }
+    let nx = (pt.x - safe.x) as f64 / (safe.width as f64);
+    let ny = (pt.y - safe.y) as f64 / (safe.height as f64);
+    if !(0.22..=0.84).contains(&ny) {
+        return None;
+    }
+    map_nx_to_card_slot(nx, card_count)
+}
+
+#[cfg(not(windows))]
+pub fn detect_cursor_card_slot_n(_game_rect: ScreenRect, _card_count: usize) -> Option<usize> {
+    None
+}
+
+pub fn detect_cursor_card_slot(game_rect: ScreenRect) -> Option<usize> {
+    detect_cursor_card_slot_n(game_rect, 3)
+}
+
+/// Merge a newly scanned champion card vector into a previous one without losing already-recognized
+/// slots during card flip-in animations.
+/// - Same layout length (e.g. both 3-card): fills any `0` slot from `next` while avoiding duplicates.
+/// - Different layout length: upgrades only when `next` has strictly more valid (>0) champion IDs.
+pub fn merge_champ_select_cards(prev: &[i64], next: &[i64]) -> Vec<i64> {
+    let prev_valid = prev.iter().filter(|&&id| id > 0).count();
+    let next_valid = next.iter().filter(|&&id| id > 0).count();
+    if next_valid == 0 {
+        return prev.to_vec();
+    }
+    if prev.is_empty() {
+        return next.to_vec();
+    }
+    if prev.len() == next.len() {
+        let mut merged = prev.to_vec();
+        let mut used: std::collections::HashSet<i64> =
+            merged.iter().copied().filter(|&id| id > 0).collect();
+        for (i, &cand) in next.iter().enumerate() {
+            if cand > 0 && merged[i] <= 0 && used.insert(cand) {
+                merged[i] = cand;
+            }
+        }
+        return merged;
+    }
+    if next_valid > prev_valid {
+        next.to_vec()
+    } else {
+        prev.to_vec()
+    }
+}
+
+/// Read-only WinRT OCR for ARAM/KIWI pre-pick «选择你的英雄» Champion Cards (2-card or 3-card layout).
+/// Returns champion IDs in exact left-to-right card slot order so HexBox-style badges anchor 1:1 beneath each card.
+pub fn run_champ_select_cards_ocr(lobby_rect: ScreenRect, ddragon: &DDragonCatalog) -> Vec<i64> {
+    run_champ_select_cards_ocr_with_hint(lobby_rect, ddragon, &[])
+}
+
+/// Hint-aware pre-pick Champion Card OCR: when `existing` already established a 3-card layout with
+/// a missing (`0`) slot, probes the 3-card boxes directly and allows healing even a single recovered slot.
+pub fn run_champ_select_cards_ocr_with_hint(
+    lobby_rect: ScreenRect,
+    ddragon: &DDragonCatalog,
+    existing: &[i64],
+) -> Vec<i64> {
+    if ddragon.champions.is_empty() {
+        return Vec::new();
+    }
+    let resolve_layout = |norms: &[(f64, f64, f64, f64)], min_valid: usize| -> Vec<i64> {
+        let rects = rects_from_norm(lobby_rect, norms);
+        let Ok(texts) = recognize_slice_winrt(&rects) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::with_capacity(texts.len());
+        let mut seen = std::collections::HashSet::new();
+        for t in &texts {
+            if let Some((cid, _)) = match_champion_from_text(t, ddragon) {
+                if seen.insert(cid) {
+                    ids.push(cid);
+                } else {
+                    ids.push(0);
+                }
+            } else {
+                ids.push(0);
+            }
+        }
+        let valid_cnt = ids.iter().filter(|&&id| id > 0).count();
+        if valid_cnt >= min_valid {
+            ids
+        } else {
+            Vec::new()
+        }
+    };
+
+    // Repair path: already locked onto a 3-card layout with a missing slot -> probe 3-card directly
+    if existing.len() == 3 && existing.iter().any(|&id| id <= 0) {
+        return resolve_layout(&CHAMP_CARD_CROP_NORM_3, 1);
+    }
+
+    // Fast path: 2-card layout (standard ARAM/KIWI reveal)
+    let two = resolve_layout(&CHAMP_CARD_CROP_NORM_2, 2);
+    if two.iter().filter(|&&id| id > 0).count() == 2 {
+        return two;
+    }
+    // Fallback: 3-card blessed layout
+    let three = resolve_layout(&CHAMP_CARD_CROP_NORM_3, 2);
+    if three.iter().filter(|&&id| id > 0).count() >= 2 {
+        return three;
+    }
+    two
+}
+
+fn count_unique_augment_matches(texts: &[String], catalog: &HashMap<u32, AugmentCatalogItem>) -> usize {
+    let mut ids = std::collections::HashSet::new();
+    for t in texts {
+        if let Some((meta, _)) = match_augment_from_text(t, catalog) {
+            ids.insert(meta.id);
+        }
+    }
+    ids.len()
+}
+
+/// Run synchronous GDI screen crop + native WinRT `Windows.Media.Ocr` on the 3-choice or 4-choice
+/// augment card title boxes, plus secondary card-body bonus OCR (extra gold / anvils / encounter stats).
+/// Must be called inside `tokio::task::spawn_blocking`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_augment_ocr(
+    game_rect: Option<ScreenRect>,
+    hex_data: &HexDataSnapshot,
+    hero_champion_id: i64,
+    hero_build: Option<&HexHeroBuildDetail>,
+    owned_item_ids: &[u32],
+    tactics: Option<&LiveTeamTactics>,
+    special_rules: &[SpecialBuildRule],
+    current_round: u8,
+    big_data: &BigDataStageSnapshot,
+    ddragon: &DDragonCatalog,
+) -> OcrAugmentResultEvent {
+    let started = Instant::now();
+    let enemy_summary = tactics.map(|t| format!("{}（{}）", t.enemy_summary, t.enemy_damage_hint));
+    let self_archetype_label = tactics.map(|t| t.self_archetype_label.clone());
+    let big_data_matches = big_data.high_matches;
+
+    let Some(rect) = game_rect else {
+        let empty = [String::new(), String::new(), String::new()];
+        return OcrAugmentResultEvent {
+            timestamp_ms: now_ms(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            source: "winrt-ocr".to_string(),
+            window_found: false,
+            hero_champion_id,
+            current_round,
+            big_data_matches,
+            enemy_summary,
+            self_archetype_label,
+            error: Some("未找到英雄联盟游戏窗口（RiotWindowClass）".to_string()),
+            card_count: 3,
+            slots: empty_ocr_slots(&empty),
+        };
+    };
+
+    let crops_3 = augment_crop_rects(rect);
+    let texts_3 = match recognize_slice_winrt(&crops_3) {
+        Ok(v) => v,
+        Err(err) => {
+            let empty = [String::new(), String::new(), String::new()];
+            return OcrAugmentResultEvent {
+                timestamp_ms: now_ms(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                source: "winrt-ocr".to_string(),
+                window_found: true,
+                hero_champion_id,
+                current_round,
+                big_data_matches,
+                enemy_summary,
+                self_archetype_label,
+                error: Some(err),
+                card_count: 3,
+                slots: empty_ocr_slots(&empty),
+            };
+        }
+    };
+
+    let hits_3 = count_unique_augment_matches(&texts_3, &hex_data.catalog);
+
+    // Probe 4-choice layout whenever 3-card didn't cleanly hit all 3 cards (covers random 4-choice encounters!)
+    let (chosen_texts, card_count) = if hits_3 < 3 {
+        let crops_4 = augment_crop_rects_4(rect);
+        if let Ok(texts_4) = recognize_slice_winrt(&crops_4) {
+            let hits_4 = count_unique_augment_matches(&texts_4, &hex_data.catalog);
+            if hits_4 >= 3 && hits_4 > hits_3 {
+                (texts_4, 4usize)
+            } else {
+                (texts_3, 3usize)
+            }
+        } else {
+            (texts_3, 3usize)
+        }
+    } else {
+        (texts_3, 3usize)
+    };
+
+    // Only run secondary bonus-zone OCR when >= 2 augment cards are actually visible (zero wasted work!)
+    let chosen_hits = count_unique_augment_matches(&chosen_texts, &hex_data.catalog);
+    let bonus_texts = if chosen_hits >= 2 {
+        let bonus_rects = augment_bonus_crop_rects(rect, card_count);
+        recognize_slice_winrt(&bonus_rects).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    OcrAugmentResultEvent {
+        timestamp_ms: now_ms(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        source: "winrt-ocr".to_string(),
+        window_found: true,
+        hero_champion_id,
+        current_round,
+        big_data_matches,
+        enemy_summary,
+        self_archetype_label,
+        error: None,
+        card_count: card_count as u8,
+        slots: resolve_ocr_slots_n(
+            chosen_texts,
+            &bonus_texts,
+            hex_data,
+            hero_build,
+            owned_item_ids,
+            tactics,
+            special_rules,
+            current_round,
+            big_data,
+            ddragon,
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn capture_bgra_rect_2x(rect: ScreenRect) -> Result<(Vec<u8>, i32, i32), String> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    };
+
+    let w = rect.width.max(1);
+    let h = rect.height.max(1);
+
+    unsafe {
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return Err("GetDC(0) 失败".to_string());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err("CreateCompatibleDC 失败".to_string());
+        }
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hbm.is_null() || bits_ptr.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return Err("CreateDIBSection 失败".to_string());
+        }
+
+        let old_obj = SelectObject(mem_dc, hbm as _);
+        let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, rect.x, rect.y, SRCCOPY);
+        let byte_len = (w as usize) * (h as usize) * 4;
+        let mut src = vec![0u8; byte_len];
+        if blt_ok != 0 {
+            std::ptr::copy_nonoverlapping(bits_ptr as *const u8, src.as_mut_ptr(), byte_len);
+        }
+
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(hbm as _);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+        if blt_ok == 0 {
+            return Err("BitBlt 截屏失败".to_string());
+        }
+
+        // Upscale 2x with true bilinear interpolation + alpha=255 for sharper WinRT OCR on small CJK fonts
+        let out_w = w * 2;
+        let out_h = h * 2;
+        let mut dst = vec![255u8; (out_w as usize) * (out_h as usize) * 4];
+        let wu = w as usize;
+        let hu = h as usize;
+        let owu = out_w as usize;
+        for oy in 0..(out_h as usize) {
+            let fy = oy as f32 * 0.5;
+            let y0 = (fy.floor() as usize).min(hu - 1);
+            let y1 = (y0 + 1).min(hu - 1);
+            let wy = fy - y0 as f32;
+            for ox in 0..owu {
+                let fx = ox as f32 * 0.5;
+                let x0 = (fx.floor() as usize).min(wu - 1);
+                let x1 = (x0 + 1).min(wu - 1);
+                let wx = fx - x0 as f32;
+                let i00 = (y0 * wu + x0) * 4;
+                let i10 = (y0 * wu + x1) * 4;
+                let i01 = (y1 * wu + x0) * 4;
+                let i11 = (y1 * wu + x1) * 4;
+                let di = (oy * owu + ox) * 4;
+                for c in 0..3 {
+                    let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
+                    let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
+                    dst[di + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                }
+                dst[di + 3] = 255;
+            }
+        }
+
+        Ok((dst, out_w, out_h))
+    }
+}
+
+#[cfg(windows)]
+fn recognize_slice_winrt(rects: &[ScreenRect]) -> Result<Vec<String>, String> {
+    use windows::core::HSTRING;
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Security::Cryptography::CryptographicBuffer;
+
+    let engine = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))
+        .ok()
+        .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
+        .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
+        .ok_or_else(|| "Windows.Media.Ocr 引擎初始化失败（请确认系统已安装中文语言包）".to_string())?;
+
+    let mut out = Vec::with_capacity(rects.len());
+    for &rect in rects {
+        let (bgra, w, h) = capture_bgra_rect_2x(rect)?;
+        let ibuf = CryptographicBuffer::CreateFromByteArray(&bgra)
+            .map_err(|e| format!("CreateFromByteArray 失败: {e}"))?;
+        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+            &ibuf,
+            BitmapPixelFormat::Bgra8,
+            w,
+            h,
+        )
+        .map_err(|e| format!("SoftwareBitmap 创建失败: {e}"))?;
+
+        let result = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|e| format!("RecognizeAsync 启动失败: {e}"))?
+            .join()
+            .map_err(|e| format!("RecognizeAsync 等待失败: {e}"))?;
+
+        // Preserve WinRT OCR line boundaries ("\n") so title lines stay separated from any
+        // lower tag pills or multi-line card descriptions; fall back to flat Text() if needed.
+        let text = result
+            .Lines()
+            .ok()
+            .map(|lines| {
+                let mut parts: Vec<String> = Vec::new();
+                for line in lines {
+                    if let Ok(t) = line.Text() {
+                        let s = t.to_string_lossy().trim().to_string();
+                        if !s.is_empty() {
+                            parts.push(s);
+                        }
+                    }
+                }
+                parts.join("\n")
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                result
+                    .Text()
+                    .ok()
+                    .map(|h| h.to_string_lossy().trim().to_string())
+            })
+            .unwrap_or_default();
+        out.push(text);
+    }
+
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn recognize_slice_winrt(_rects: &[ScreenRect]) -> Result<Vec<String>, String> {
+    Err("WinRT OCR 仅支持 Windows 平台".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_catalog() -> HashMap<u32, AugmentCatalogItem> {
+        let mut m = HashMap::new();
+        m.insert(
+            1004,
+            AugmentCatalogItem {
+                id: 1004,
+                name: "珠光护手".into(),
+                name_en: "Jeweled Gauntlet".into(),
+                level: "kPrismatic".into(),
+                level_zh: "棱彩".into(),
+                tooltip: "你的技能可以暴击，额外获得暴击几率".into(),
+                icon_url: "https://img/1004.png".into(),
+                small_icon_url: "https://img/1004.png".into(),
+            },
+        );
+        m.insert(
+            1022,
+            AugmentCatalogItem {
+                id: 1022,
+                name: "歌利亚巨人".into(),
+                name_en: "Goliath".into(),
+                level: "kPrismatic".into(),
+                level_zh: "棱彩".into(),
+                tooltip: "变大并获得大量额外生命值".into(),
+                icon_url: "https://img/1022.png".into(),
+                small_icon_url: "https://img/1022.png".into(),
+            },
+        );
+        m.insert(
+            2001,
+            AugmentCatalogItem {
+                id: 2001,
+                name: "逃跑计划".into(),
+                name_en: "EscapePlan".into(),
+                level: "kSilver".into(),
+                level_zh: "白银".into(),
+                tooltip: "在降至35%生命值时获得护盾和移速".into(),
+                icon_url: "https://img/2001.png".into(),
+                small_icon_url: "https://img/2001.png".into(),
+            },
+        );
+        m.insert(
+            2002,
+            AugmentCatalogItem {
+                id: 2002,
+                name: "注魔".into(),
+                name_en: "Infuse".into(),
+                level: "kGold".into(),
+                level_zh: "黄金".into(),
+                tooltip: "攻击附带魔法伤害".into(),
+                icon_url: "https://img/2002.png".into(),
+                small_icon_url: "https://img/2002.png".into(),
+            },
+        );
+        m.insert(
+            2003,
+            AugmentCatalogItem {
+                id: 2003,
+                name: "会心防御".into(),
+                name_en: "CriticalDefense".into(),
+                level: "kGold".into(),
+                level_zh: "黄金".into(),
+                tooltip: "受到伤害可以暴击减伤".into(),
+                icon_url: "https://img/2003.png".into(),
+                small_icon_url: "https://img/2003.png".into(),
+            },
+        );
+        m.insert(
+            2004,
+            AugmentCatalogItem {
+                id: 2004,
+                name: "邦！".into(),
+                name_en: "Bang".into(),
+                level: "kSilver".into(),
+                level_zh: "白银".into(),
+                tooltip: "爆炸效果".into(),
+                icon_url: "https://img/2004.png".into(),
+                small_icon_url: "https://img/2004.png".into(),
+            },
+        );
+        m
+    }
+
+    #[test]
+    fn crop_rects_scale_consistently_across_1080p_1440p_and_ultrawide() {
+        let r1080 = augment_crop_rects(ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        assert!((r1080[0].x - 458).abs() <= 1);
+        assert!((r1080[1].x - 826).abs() <= 1);
+        assert!((r1080[2].x - 1195).abs() <= 1);
+        // Bottom of title crop must stay strictly above the tag-pill row (464px on 1080p)
+        assert!(r1080[0].y + r1080[0].height <= 462);
+
+        let r_uw = augment_crop_rects(ScreenRect {
+            x: 0,
+            y: 0,
+            width: 3440,
+            height: 1440,
+        });
+        // Centered 16:9 safe box on 3440x1440 has x_offset = (3440 - 2560)/2 = 440
+        assert!((r_uw[0].x - (440 + 611)).abs() <= 4);
+    }
+
+    #[test]
+    fn fuzzy_matcher_handles_noisy_ocr_and_rejects_garbage() {
+        let cat = sample_catalog();
+        let (hit1, conf1) = match_augment_from_text("珠 光 护 手 ", &cat).expect("exact after norm");
+        assert_eq!(hit1.id, 1004);
+        assert!((conf1 - 1.0).abs() < 1e-6);
+
+        let (hit2, conf2) = match_augment_from_text("歌利亚巨入", &cat).expect("1-char OCR typo");
+        assert_eq!(hit2.id, 1022);
+        assert!(conf2 >= 0.70);
+
+        // Live regression: leaked category tag pills ("速度复原力") on single line or second line
+        let (hit_esc_flat, conf_esc_flat) =
+            match_augment_from_text("逃跑 计划 速度复原力", &cat).expect("flat line + leaked pills");
+        assert_eq!(hit_esc_flat.id, 2001);
+        assert!(conf_esc_flat >= 0.95);
+
+        let (hit_esc_ml, conf_esc_ml) =
+            match_augment_from_text("逃跑 计划\n速度 复原力", &cat).expect("multi-line + leaked pills");
+        assert_eq!(hit_esc_ml.id, 2001);
+        assert!(conf_esc_ml >= 0.99);
+
+        // 2-char augment name + 5-char leaked pills
+        let (hit_short, conf_short) =
+            match_augment_from_text("注魔 速度复原力", &cat).expect("2-char augment + pills");
+        assert_eq!(hit_short.id, 2002);
+        assert!(conf_short >= 0.95);
+
+        // Real augment name ending in a tag word ("会心防御") must still match exact unstripped
+        let (hit_def, conf_def) = match_augment_from_text("会心防御", &cat).expect("exact name ending with tag");
+        assert_eq!(hit_def.id, 2003);
+        assert!((conf_def - 1.0).abs() < 1e-6);
+
+        // 1-char normalized augment ("邦！") matches exact only; random 1-char noise rejected
+        let (hit_bang, _) = match_augment_from_text("邦！", &cat).expect("1-char exact augment");
+        assert_eq!(hit_bang.id, 2004);
+        assert!(match_augment_from_text("的", &cat).is_none());
+
+        // Pure tag pills without title must NOT falsely match any augment
+        assert!(match_augment_from_text("速度复原力", &cat).is_none());
+        assert!(match_augment_from_text("xyz123随机噪点", &cat).is_none());
+        assert!(match_augment_from_text("", &cat).is_none());
+    }
+
+    #[test]
+    fn watch_tracker_updates_on_reroll_tolerates_one_miss_and_dismisses_on_two() {
+        let mk_slot = |idx: usize, id: Option<u32>| OcrAugmentSlot {
+            slot_index: idx,
+            raw_text: String::new(),
+            matched: id.is_some(),
+            match_confidence: if id.is_some() { 1.0 } else { 0.0 },
+            augment_id: id,
+            name: None,
+            level: None,
+            level_zh: None,
+            icon_url: None,
+            tooltip: None,
+            global_value_tier: None,
+            global_win_rate: None,
+            global_pick_rate: None,
+            hero_rank: None,
+            hero_grade: None,
+            hero_pick_rate: None,
+            verdict: "neutral".into(),
+            verdict_label: String::new(),
+            is_best_pick: false,
+            stage_win_rate: None,
+            stage_pick_rate: None,
+            stage_tier: None,
+            stage_sample_count: 0,
+            synergy_reason: String::new(),
+            special_build_hint: None,
+            equivalent_gold: 0,
+            base_gold_value: 0,
+            bonus_gold_value: 0,
+            bonus_gold_note: None,
+        };
+
+        let mut tracker = AugmentWatchTracker::default();
+        let initial = vec![mk_slot(0, Some(1004)), mk_slot(1, Some(1022)), mk_slot(2, None)];
+        assert_eq!(tracker.step(&initial), AugmentWatchAction::EmitAndKeepWatching);
+        // Same cards still visible -> silent watch (no timeout!)
+        assert_eq!(tracker.step(&initial), AugmentWatchAction::KeepWatchingSilent);
+
+        // User clicks reroll on slot 1 -> new augment ID -> emit update immediately
+        let rerolled = vec![mk_slot(0, Some(1004)), mk_slot(1, Some(1088)), mk_slot(2, None)];
+        assert_eq!(tracker.step(&rerolled), AugmentWatchAction::EmitAndKeepWatching);
+
+        // Single-slot transient miss (e.g. cursor hover dims 1 of 3 cards) -> keep silent & preserve last_ids!
+        let three = vec![mk_slot(0, Some(1004)), mk_slot(1, Some(1088)), mk_slot(2, Some(1022))];
+        assert_eq!(tracker.step(&three), AugmentWatchAction::EmitAndKeepWatching);
+        let hover_drop = vec![mk_slot(0, Some(1004)), mk_slot(1, Some(1088)), mk_slot(2, None)];
+        assert_eq!(tracker.step(&hover_drop), AugmentWatchAction::KeepWatchingSilent);
+        assert_eq!(tracker.last_ids[2], Some(1022));
+
+        // Single-slot match after modal seen -> NEVER dismiss (hover/reroll occlusion tolerance!)
+        let one_left = vec![mk_slot(0, Some(1004)), mk_slot(1, None), mk_slot(2, None)];
+        assert_eq!(tracker.step_with_context(&one_left, false, false), AugmentWatchAction::KeepWatchingSilent);
+        assert_eq!(tracker.step_with_context(&one_left, false, false), AugmentWatchAction::KeepWatchingSilent);
+
+        // Tab held while all 3 cards occluded -> pause miss counting completely!
+        let gone = vec![mk_slot(0, None), mk_slot(1, None), mk_slot(2, None)];
+        for _ in 0..20 {
+            assert_eq!(tracker.step_with_context(&gone, true, false), AugmentWatchAction::KeepWatchingSilent);
+        }
+        assert_eq!(tracker.consecutive_misses, 0);
+
+        // Without card click: stays open through brief occlusions (< 12 frames), only dismisses at 12th!
+        for _ in 0..11 {
+            assert_eq!(tracker.step_with_context(&gone, false, false), AugmentWatchAction::KeepWatchingSilent);
+        }
+        assert_eq!(tracker.step_with_context(&gone, false, false), AugmentWatchAction::DismissOverlay);
+
+        // With confirmed card click: fast 2-frame (~0.7s) crisp auto-dismiss!
+        let mut click_tracker = AugmentWatchTracker::default();
+        assert_eq!(click_tracker.step_with_context(&three, false, false), AugmentWatchAction::EmitAndKeepWatching);
+        assert_eq!(click_tracker.step_with_context(&gone, false, true), AugmentWatchAction::KeepWatchingSilent);
+        assert_eq!(click_tracker.step_with_context(&gone, false, true), AugmentWatchAction::DismissOverlay);
+    }
+
+    #[test]
+    fn auto_detect_window_controller_is_silent_in_combat_and_unlimited_on_death() {
+        let mut ctrl = AutoDetectWindowController::default();
+        let t0 = Instant::now();
+
+        // Non-KIWI modes (SR / normal ARAM) NEVER probe
+        assert!(!ctrl.should_probe_now(t0, false, true, 15.0, false));
+
+        // KIWI opening window (15s) -> probes!
+        assert!(ctrl.should_probe_now(t0, true, true, 15.0, false));
+
+        // Round 1 picked -> enters 4s cooldown AND closes opening window
+        ctrl.on_round_dismissed(t0 + Duration::from_secs(20), false);
+        assert!(!ctrl.should_probe_now(t0 + Duration::from_secs(21), true, true, 21.0, false));
+
+        // Alive combat -> 0% background OCR (KIWI only picks after death!)
+        assert!(!ctrl.should_probe_now(t0 + Duration::from_secs(180), true, true, 180.0, false));
+        assert!(!ctrl.should_probe_now(t0 + Duration::from_secs(300), true, true, 300.0, false));
+
+        // Player dies -> probes; revives during selection & dismisses -> MUST stay 0% in combat after cooldown!
+        assert!(ctrl.should_probe_now(t0 + Duration::from_secs(340), true, true, 340.0, true));
+        ctrl.on_round_dismissed(t0 + Duration::from_secs(348), false); // revived while picking
+        assert!(!ctrl.should_probe_now(t0 + Duration::from_secs(349), true, true, 349.0, false));
+        assert!(!ctrl.should_probe_now(t0 + Duration::from_secs(355), true, true, 355.0, false));
+
+        ctrl.on_round_dismissed(t0 + Duration::from_secs(600), true); // round 3
+        ctrl.on_round_dismissed(t0 + Duration::from_secs(850), true); // round 4
+
+        // Round 5+ (extra 21 / KDA cards / quests): NO 4-round cap -> still probes on death!
+        assert!(ctrl.should_probe_now(t0 + Duration::from_secs(900), true, true, 900.0, true));
+    }
+
+    #[test]
+    fn gold_value_includes_rarity_winrate_anvil_gold_and_stats_without_double_counting() {
+        // Gold augment at 53% WR + encounter bonus "+500金币 额外属性锻造器 +20攻击力"
+        let (total, base, bonus, note) = compute_augment_gold_value(
+            "kGold",
+            Some(0.53),
+            "strong",
+            "获得 500 金币 并获得 1 个属性锻造器",
+            "+500金币 属性锻造器 +20攻击力",
+        );
+        // Base: 2800 + 3*170 + 350 = 3660 -> rounded 3650
+        assert_eq!(base, 3650);
+        // Bonus: 500 (deduped!) + 750 (deduped!) + 700 (20 AD * 35) = 1950
+        assert_eq!(bonus, 1950);
+        assert_eq!(total, 5600);
+        let note_str = note.unwrap();
+        assert!(note_str.contains("赠金+500G"));
+        assert!(note_str.contains("属性锻造器+750G"));
+        assert!(note_str.contains("属性+700G"));
+
+        // Coin-icon separated OCR text ("获得 ◎ 200金币" or standalone "500金币" when coin icon splits "获得")
+        let (_t2, b2, bonus2, note2) = compute_augment_gold_value(
+            "kSilver",
+            Some(0.505),
+            "neutral",
+            "",
+            "在你用技能对敌人造成伤害时永久获得1法术强度\n获得 ◎ 200金币",
+        );
+        assert_eq!(bonus2, 200);
+        assert_eq!(note2.as_deref(), Some("赠金+200G"));
+        assert!(b2 >= 1200);
+
+        let (_t3, _b3, bonus3, note3) = compute_augment_gold_value(
+            "kGold",
+            Some(0.522),
+            "strong",
+            "",
+            "获得1500生命值，但你造成的伤害降低10%。\n500金币",
+        );
+        assert_eq!(bonus3, 500);
+        assert_eq!(note3.as_deref(), Some("赠金+500G"));
+
+        // Cost wording ("花费 500金币") must NOT be counted as bonus gold
+        let (_t4, _b4, bonus4, note4) = compute_augment_gold_value(
+            "kGold",
+            Some(0.50),
+            "neutral",
+            "",
+            "花费 500金币 刷新商店",
+        );
+        assert_eq!(bonus4, 0);
+        assert!(note4.is_none());
+    }
+
+    #[test]
+    fn champion_card_matcher_resolves_cn_title_and_name() {
+        use crate::sources::ddragon::ChampionMeta;
+        let mut dd = DDragonCatalog::default();
+        dd.champions.insert(
+            101,
+            ChampionMeta {
+                id: 101,
+                key: "Xerath".into(),
+                name: "远古巫灵".into(),
+                title: "泽拉斯".into(),
+                tags: vec!["Mage".into()],
+                icon_url: String::new(),
+            },
+        );
+        dd.champions.insert(
+            91,
+            ChampionMeta {
+                id: 91,
+                key: "Talon".into(),
+                name: "刀锋之影".into(),
+                title: "泰隆".into(),
+                tags: vec!["Assassin".into()],
+                icon_url: String::new(),
+            },
+        );
+        dd.champions.insert(
+            99,
+            ChampionMeta {
+                id: 99,
+                key: "Lux".into(),
+                name: "光辉女郎".into(),
+                title: "拉克丝".into(),
+                tags: vec!["Mage".into()],
+                icon_url: String::new(),
+            },
+        );
+        assert_eq!(match_champion_from_text("远古巫灵", &dd).map(|x| x.0), Some(101));
+        assert_eq!(match_champion_from_text("刀锋之影", &dd).map(|x| x.0), Some(91));
+        assert_eq!(match_champion_from_text("泽拉斯", &dd).map(|x| x.0), Some(101));
+        assert_eq!(match_champion_from_text("光辉女郎", &dd).map(|x| x.0), Some(99));
+        // Multi-line icon artifact on line 1 must not break champion name on line 2
+        assert_eq!(match_champion_from_text("心炎\n光辉女郎", &dd).map(|x| x.0), Some(99));
+        assert!(match_champion_from_text("随机噪声", &dd).is_none());
+
+        // 3-card flip-in repair & non-regression merge
+        assert_eq!(merge_champ_select_cards(&[79, 0, 27], &[79, 99, 27]), vec![79, 99, 27]);
+        assert_eq!(merge_champ_select_cards(&[79, 0, 27], &[0, 99, 0]), vec![79, 99, 27]);
+        assert_eq!(merge_champ_select_cards(&[79, 99, 27], &[79, 0, 27]), vec![79, 99, 27]);
+        // Duplicate champion across slots rejected during merge
+        assert_eq!(merge_champ_select_cards(&[79, 0, 27], &[0, 79, 0]), vec![79, 0, 27]);
+    }
+}

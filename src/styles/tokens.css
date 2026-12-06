@@ -4,21 +4,9 @@
   --bg: #101013;
   --sidebar-bg: #151518;
   --surface: #1b1b1f;
-  --surface-elevated: #222227;
   --well: #141418;
-  --hud-bg: rgba(16, 16, 19, 0.94);
   --hairline: rgba(255, 255, 255, 0.08);
-  --hairline-strong: rgba(255, 255, 255, 0.14);
   --text: rgba(255, 255, 255, 0.92);
-  --text-2: rgba(255, 255, 255, 0.68);
-  --muted: rgba(255, 255, 255, 0.48);
-  --accent: #4ade80;
-  --mint: #5eead4;
-  --sky: #38bdf8;
-  --gold: #f5c97a;
-  --win: #3b82f6;
-  --loss: #f43f5e;
-  --warn: #ffd60a;
   /* Crisp Windows ClearType native font stack (matches LeagueAkari sharpness, avoids Bahnschrift blur) */
   --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
 }

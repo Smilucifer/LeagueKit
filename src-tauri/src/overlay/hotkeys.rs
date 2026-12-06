@@ -1,8 +1,11 @@
-//! Real Win32 global hotkey registration & conflict-safe probe running on a dedicated message-pump thread.
+//! Triple-engine Win32 global hotkey listener & elevation diagnostics on a dedicated message-pump thread.
 //!
-//! - Registers user-configured OCR hotkey (default F8) and side-overlay toggle hotkey (default F6).
-//! - Dynamically registers Esc ONLY while overlay-augments is visible so normal in-game Esc menu is never hijacked.
-//! - Conflict probing runs on the same thread and reports owned_by_self = true for our own bound hotkeys.
+//! - Engine 1: Win32 `RegisterHotKey` (`WM_HOTKEY`) for OCR (default F8) and side-overlays (default F6).
+//! - Engine 2: Win32 Raw Input (`RIDEV_INPUTSINK` on `HWND_MESSAGE`) receiving passive `WM_INPUT`.
+//! - Engine 3: Lightweight 30ms `WM_TIMER` + `GetAsyncKeyState` rising-edge detector (resilient against
+//!   DirectInput / Tencent ACE `SGuard64` filtering `WM_HOTKEY` & `WM_INPUT` while LoL is focused).
+//! - Never hooks or intercepts `Esc` so the game's native Esc menu is never disrupted.
+//! - 250ms per-action deduplication guarantees each keypress fires strictly once.
 
 use crate::overlay::HotkeyProbeItem;
 use serde::{Deserialize, Serialize};
@@ -13,7 +16,6 @@ use tokio::sync::mpsc;
 pub enum HotkeyAction {
     TriggerOcr,
     ToggleSideOverlays,
-    DismissAugments,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,9 @@ pub struct HotkeyBindStatus {
     pub side_combo: String,
     pub side_bound: bool,
     pub side_error: u32,
+    pub raw_input_active: bool,
+    pub self_elevated: bool,
+    pub riot_elevated: bool,
 }
 
 impl Default for HotkeyBindStatus {
@@ -36,6 +41,9 @@ impl Default for HotkeyBindStatus {
             side_combo: "F6".to_string(),
             side_bound: false,
             side_error: 0,
+            raw_input_active: false,
+            self_elevated: false,
+            riot_elevated: false,
         }
     }
 }
@@ -98,22 +106,199 @@ pub fn parse_hotkey_combo(raw: &str) -> Option<(u32, u32)> {
 }
 
 #[cfg(windows)]
+pub fn is_current_process_elevated() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_current_process_elevated() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn is_riot_process_elevated() -> bool {
+    use sysinfo::{ProcessesToUpdate, System};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+
+    let targets = [
+        "league of legends.exe",
+        "leagueclientux.exe",
+        "leagueclient.exe",
+        "wegame.exe",
+    ];
+    let self_elev = is_current_process_elevated();
+
+    for proc_info in sys.processes().values() {
+        let name = proc_info.name().to_string_lossy().to_ascii_lowercase();
+        if !targets.iter().any(|t| name == *t) {
+            continue;
+        }
+        let pid = proc_info.pid().as_u32();
+        unsafe {
+            let hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if hp.is_null() {
+                if !self_elev && GetLastError() == ERROR_ACCESS_DENIED {
+                    return true;
+                }
+                continue;
+            }
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(hp, TOKEN_QUERY, &mut token) == 0 {
+                let err = GetLastError();
+                CloseHandle(hp);
+                if !self_elev && err == ERROR_ACCESS_DENIED {
+                    return true;
+                }
+                continue;
+            }
+            let mut elev: TOKEN_ELEVATION = std::mem::zeroed();
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elev as *mut _ as *mut _,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            );
+            CloseHandle(token);
+            CloseHandle(hp);
+            if ok != 0 && elev.TokenIsElevated != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_riot_process_elevated() -> bool {
+    false
+}
+
+/// Launch a fresh elevated copy of the executable via UAC (`ShellExecuteW("runas")`).
+/// In debug (`tauri dev`) builds, exiting the current process kills the Vite dev server on 127.0.0.1:1420,
+/// so we automatically prefer a sibling standalone `release/leaguekit.exe` when present, and refuse to
+/// orphan a debug exe onto a dead dev port.
+#[cfg(windows)]
+pub fn relaunch_as_admin() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let exe = if cfg!(debug_assertions) {
+        let release_candidate = current_exe
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|target_dir| target_dir.join("release").join("leaguekit.exe"));
+        match release_candidate {
+            Some(ref p) if p.is_file() => p.clone(),
+            _ => {
+                return Err(
+                    "当前为开发模式 (tauri dev)，直接提权重启会同时关闭 1420 前端开发服务器。请改用管理员终端运行 pnpm tauri dev，或启动 Release 独立版 leaguekit.exe。"
+                        .to_string(),
+                );
+            }
+        }
+    } else {
+        current_exe
+    };
+
+    let mut verb: Vec<u16> = "runas".encode_utf16().collect();
+    verb.push(0);
+    let mut file: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    file.push(0);
+    let mut params: Vec<u16> = "--relaunch".encode_utf16().collect();
+    params.push(0);
+    let cwd_w: Option<Vec<u16>> = exe.parent().map(|p| {
+        let mut v: Vec<u16> = p.as_os_str().encode_wide().collect();
+        v.push(0);
+        v
+    });
+
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            cwd_w.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "管理员提权请求被取消或失败（ShellExecuteW 返回 {}）",
+            ret as isize
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_as_admin() -> Result<(), String> {
+    Err("仅 Windows 支持管理员重启".to_string())
+}
+
+#[cfg(windows)]
 mod platform {
     use super::*;
     use std::sync::mpsc as std_mpsc;
-    use windows_sys::Win32::Foundation::GetLastError;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT,
+        GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
+        VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+        RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+        PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, UnregisterClassW, HWND_MESSAGE,
+        MSG, PM_NOREMOVE, RI_KEY_BREAK, WM_APP, WM_HOTKEY, WM_INPUT, WM_TIMER, WNDCLASSW,
     };
 
     const ID_OCR: i32 = 0x5101;
     const ID_SIDE: i32 = 0x5102;
-    const ID_ESC: i32 = 0x5103;
+    const ID_POLL_TIMER: usize = 0x51A0;
     const WM_APP_CMD: u32 = WM_APP + 0x42;
+    const DEDUP_WINDOW: Duration = Duration::from_millis(250);
 
     enum WorkerCmd {
         Rebind {
@@ -121,11 +306,160 @@ mod platform {
             side: String,
             reply: std_mpsc::SyncSender<HotkeyBindStatus>,
         },
-        SetEscArmed(bool),
         Probe {
             reply: std_mpsc::SyncSender<Vec<HotkeyProbeItem>>,
         },
         Shutdown,
+    }
+
+    #[derive(Default)]
+    struct ActionDedup {
+        last_ocr: Option<Instant>,
+        last_side: Option<Instant>,
+    }
+
+    impl ActionDedup {
+        fn allow(&mut self, action: HotkeyAction, now: Instant) -> bool {
+            let slot = match action {
+                HotkeyAction::TriggerOcr => &mut self.last_ocr,
+                HotkeyAction::ToggleSideOverlays => &mut self.last_side,
+            };
+            if let Some(prev) = *slot {
+                if now.duration_since(prev) < DEDUP_WINDOW {
+                    return false;
+                }
+            }
+            *slot = Some(now);
+            true
+        }
+    }
+
+    unsafe extern "system" fn sink_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe fn create_raw_input_sink_window() -> (HWND, Vec<u16>, bool) {
+        let mut cls_name: Vec<u16> = format!("LeagueKitRawSink_{}", GetCurrentThreadId())
+            .encode_utf16()
+            .collect();
+        cls_name.push(0);
+
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(sink_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: cls_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            cls_name.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return (std::ptr::null_mut(), cls_name, false);
+        }
+
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x06,     // HID_USAGE_GENERIC_KEYBOARD
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        let ok = RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) != 0;
+        (hwnd, cls_name, ok)
+    }
+
+    unsafe fn current_modifier_mask() -> u32 {
+        let mut mask = 0u32;
+        if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
+            mask |= MOD_ALT;
+        }
+        if (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+            mask |= MOD_CONTROL;
+        }
+        if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
+            mask |= MOD_SHIFT;
+        }
+        mask
+    }
+
+    unsafe fn extract_raw_keydown_vk(lparam: LPARAM) -> Option<u32> {
+        let mut raw: RAWINPUT = std::mem::zeroed();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let ret = GetRawInputData(
+            lparam as HRAWINPUT,
+            RID_INPUT,
+            &mut raw as *mut _ as *mut _,
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        );
+        if ret == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD {
+            return None;
+        }
+        let kb = raw.data.keyboard;
+        // Key down only (RI_KEY_BREAK == 1 means key up)
+        if (kb.Flags as u32 & RI_KEY_BREAK) != 0 {
+            return None;
+        }
+        let vk = kb.VKey as u32;
+        if vk == 0 || vk == 0xFF {
+            return None;
+        }
+        Some(vk)
+    }
+
+    fn matches_combo(target: Option<(u32, u32)>, vk: u32, active_mods: u32) -> bool {
+        let Some((mods, target_vk)) = target else {
+            return false;
+        };
+        if target_vk != vk {
+            return false;
+        }
+        let want_mods = mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT);
+        if want_mods == 0 && (0x70..=0x7B).contains(&vk) {
+            // Bare F1..F12 hotkeys: ignore transient Shift held during combat, only block Alt/Ctrl
+            (active_mods & (MOD_ALT | MOD_CONTROL)) == 0
+        } else {
+            want_mods == active_mods
+        }
+    }
+
+    unsafe fn is_combo_down(target: Option<(u32, u32)>, active_mods: u32) -> bool {
+        let Some((mods, target_vk)) = target else {
+            return false;
+        };
+        if (GetAsyncKeyState(target_vk as i32) as u16 & 0x8000) == 0 {
+            return false;
+        }
+        let want_mods = mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT);
+        if want_mods == 0 && (0x70..=0x7B).contains(&target_vk) {
+            (active_mods & (MOD_ALT | MOD_CONTROL)) == 0
+        } else {
+            want_mods == active_mods
+        }
     }
 
     pub struct HotkeyManager {
@@ -156,37 +490,83 @@ mod platform {
                     PeekMessageW(&mut dummy, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
                     let tid = GetCurrentThreadId();
 
+                    let (sink_hwnd, sink_cls, raw_input_active) = create_raw_input_sink_window();
                     let mut bound_ocr: Option<(u32, u32)> = None;
                     let mut bound_side: Option<(u32, u32)> = None;
-                    let mut esc_armed = false;
+                    let mut target_ocr: Option<(u32, u32)> = parse_hotkey_combo(&ocr_init);
+                    let mut target_side: Option<(u32, u32)> = parse_hotkey_combo(&side_init);
+                    let mut prev_ocr_down = false;
+                    let mut prev_side_down = false;
+                    let mut dedup = ActionDedup::default();
 
                     let init_status = apply_bindings(
                         &ocr_init,
                         &side_init,
                         &mut bound_ocr,
                         &mut bound_side,
+                        raw_input_active,
                     );
                     if let Ok(mut guard) = st_clone.lock() {
                         *guard = init_status;
                     }
+
+                    // Engine 3: 30ms WM_TIMER + GetAsyncKeyState rising-edge detector (immune to DirectInput / ACE filtering)
+                    let poll_timer_id = SetTimer(sink_hwnd, ID_POLL_TIMER, 30, None);
 
                     let _ = tid_tx.send(tid);
 
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                         if msg.message == WM_HOTKEY {
-                            match msg.wParam as i32 {
-                                ID_OCR => {
-                                    let _ = action_tx.send(HotkeyAction::TriggerOcr);
+                            let now = Instant::now();
+                            let act = match msg.wParam as i32 {
+                                ID_OCR => Some(HotkeyAction::TriggerOcr),
+                                ID_SIDE => Some(HotkeyAction::ToggleSideOverlays),
+                                _ => None,
+                            };
+                            if let Some(a) = act {
+                                if dedup.allow(a, now) {
+                                    tracing::info!("Hotkey fired via WM_HOTKEY: {:?}", a);
+                                    let _ = action_tx.send(a);
                                 }
-                                ID_SIDE => {
-                                    let _ = action_tx.send(HotkeyAction::ToggleSideOverlays);
-                                }
-                                ID_ESC => {
-                                    let _ = action_tx.send(HotkeyAction::DismissAugments);
-                                }
-                                _ => {}
                             }
+                        } else if msg.message == WM_INPUT {
+                            if let Some(vk) = extract_raw_keydown_vk(msg.lParam) {
+                                let mods = current_modifier_mask();
+                                let now = Instant::now();
+                                let act = if matches_combo(target_ocr, vk, mods) {
+                                    Some(HotkeyAction::TriggerOcr)
+                                } else if matches_combo(target_side, vk, mods) {
+                                    Some(HotkeyAction::ToggleSideOverlays)
+                                } else {
+                                    None
+                                };
+                                if let Some(a) = act {
+                                    if dedup.allow(a, now) {
+                                        tracing::info!("Hotkey fired via WM_INPUT: {:?}", a);
+                                        let _ = action_tx.send(a);
+                                    }
+                                }
+                            }
+                            DispatchMessageW(&msg);
+                        } else if msg.message == WM_TIMER {
+                            let mods = current_modifier_mask();
+                            let ocr_down = is_combo_down(target_ocr, mods);
+                            let side_down = is_combo_down(target_side, mods);
+                            let now = Instant::now();
+                            if ocr_down && !prev_ocr_down && dedup.allow(HotkeyAction::TriggerOcr, now) {
+                                tracing::info!("Hotkey fired via WM_TIMER GetAsyncKeyState: TriggerOcr");
+                                let _ = action_tx.send(HotkeyAction::TriggerOcr);
+                            }
+                            if side_down
+                                && !prev_side_down
+                                && dedup.allow(HotkeyAction::ToggleSideOverlays, now)
+                            {
+                                tracing::info!("Hotkey fired via WM_TIMER GetAsyncKeyState: ToggleSideOverlays");
+                                let _ = action_tx.send(HotkeyAction::ToggleSideOverlays);
+                            }
+                            prev_ocr_down = ocr_down;
+                            prev_side_down = side_down;
                         } else if msg.message == WM_APP_CMD {
                             let pending: Vec<WorkerCmd> = {
                                 match q_clone.lock() {
@@ -198,32 +578,21 @@ mod platform {
                             for cmd in pending {
                                 match cmd {
                                     WorkerCmd::Rebind { ocr, side, reply } => {
+                                        target_ocr = parse_hotkey_combo(&ocr);
+                                        target_side = parse_hotkey_combo(&side);
+                                        prev_ocr_down = false;
+                                        prev_side_down = false;
                                         let st = apply_bindings(
                                             &ocr,
                                             &side,
                                             &mut bound_ocr,
                                             &mut bound_side,
+                                            raw_input_active,
                                         );
                                         if let Ok(mut guard) = st_clone.lock() {
                                             *guard = st.clone();
                                         }
                                         let _ = reply.send(st);
-                                    }
-                                    WorkerCmd::SetEscArmed(want) => {
-                                        if want && !esc_armed {
-                                            if RegisterHotKey(
-                                                std::ptr::null_mut(),
-                                                ID_ESC,
-                                                MOD_NOREPEAT,
-                                                0x1B,
-                                            ) != 0
-                                            {
-                                                esc_armed = true;
-                                            }
-                                        } else if !want && esc_armed {
-                                            UnregisterHotKey(std::ptr::null_mut(), ID_ESC);
-                                            esc_armed = false;
-                                        }
                                     }
                                     WorkerCmd::Probe { reply } => {
                                         let items = run_probe(bound_ocr, bound_side);
@@ -237,17 +606,23 @@ mod platform {
                             if should_exit {
                                 break;
                             }
+                        } else {
+                            DispatchMessageW(&msg);
                         }
                     }
 
+                    if poll_timer_id != 0 {
+                        KillTimer(sink_hwnd, poll_timer_id);
+                    }
                     if bound_ocr.is_some() {
                         UnregisterHotKey(std::ptr::null_mut(), ID_OCR);
                     }
                     if bound_side.is_some() {
                         UnregisterHotKey(std::ptr::null_mut(), ID_SIDE);
                     }
-                    if esc_armed {
-                        UnregisterHotKey(std::ptr::null_mut(), ID_ESC);
+                    if !sink_hwnd.is_null() {
+                        DestroyWindow(sink_hwnd);
+                        UnregisterClassW(sink_cls.as_ptr(), GetModuleHandleW(std::ptr::null()));
                     }
                 });
 
@@ -281,12 +656,8 @@ mod platform {
                 side: side_combo.to_string(),
                 reply: tx,
             });
-            rx.recv_timeout(std::time::Duration::from_millis(800))
+            rx.recv_timeout(Duration::from_millis(800))
                 .unwrap_or_else(|_| self.status())
-        }
-
-        pub fn set_escape_armed(&self, armed: bool) {
-            self.push_cmd(WorkerCmd::SetEscArmed(armed));
         }
 
         pub fn probe_conflicts(&self) -> Vec<HotkeyProbeItem> {
@@ -295,15 +666,19 @@ mod platform {
             }
             let (tx, rx) = std_mpsc::sync_channel(1);
             self.push_cmd(WorkerCmd::Probe { reply: tx });
-            rx.recv_timeout(std::time::Duration::from_millis(800))
+            rx.recv_timeout(Duration::from_millis(800))
                 .unwrap_or_else(|_| crate::overlay::probe_hotkey_conflicts())
         }
 
         pub fn status(&self) -> HotkeyBindStatus {
-            self.last_status
+            let mut st = self
+                .last_status
                 .lock()
                 .map(|g| g.clone())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            st.self_elevated = is_current_process_elevated();
+            st.riot_elevated = is_riot_process_elevated();
+            st
         }
 
         pub fn shutdown(&self) {
@@ -316,6 +691,7 @@ mod platform {
         side_combo: &str,
         bound_ocr: &mut Option<(u32, u32)>,
         bound_side: &mut Option<(u32, u32)>,
+        raw_input_active: bool,
     ) -> HotkeyBindStatus {
         if bound_ocr.is_some() {
             UnregisterHotKey(std::ptr::null_mut(), ID_OCR);
@@ -355,6 +731,9 @@ mod platform {
             side_combo: side_combo.to_string(),
             side_bound,
             side_error,
+            raw_input_active,
+            self_elevated: is_current_process_elevated(),
+            riot_elevated: is_riot_process_elevated(),
         }
     }
 
@@ -362,65 +741,7 @@ mod platform {
         bound_ocr: Option<(u32, u32)>,
         bound_side: Option<(u32, u32)>,
     ) -> Vec<HotkeyProbeItem> {
-        struct Spec {
-            id: &'static str,
-            label: &'static str,
-            combo: &'static str,
-            mods: u32,
-            vk: u32,
-            role: Option<&'static str>,
-            hint: Option<&'static str>,
-        }
-
-        let specs = [
-            Spec { id: "f8", label: "推荐 OCR 键", combo: "F8", mods: MOD_NOREPEAT, vk: 0x77, role: Some("OCR 主热键"), hint: None },
-            Spec { id: "alt-backtick", label: "左手速按备选", combo: "Alt+`", mods: MOD_ALT | MOD_NOREPEAT, vk: 0xC0, role: Some("OCR 备选"), hint: None },
-            Spec { id: "f7", label: "HexBox 同位备选", combo: "F7", mods: MOD_NOREPEAT, vk: 0x76, role: Some("OCR 备选"), hint: Some("若与 HexBox 双开冲突") },
-            Spec { id: "f6", label: "十人/流派显隐", combo: "F6", mods: MOD_NOREPEAT, vk: 0x75, role: Some("侧栏显隐"), hint: None },
-            Spec { id: "f9", label: "侧栏备选热键", combo: "F9", mods: MOD_NOREPEAT, vk: 0x78, role: Some("侧栏备选"), hint: None },
-            Spec { id: "alt-a", label: "常见冲突对照", combo: "Alt+A", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x41, role: None, hint: Some("微信默认截图") },
-            Spec { id: "alt-q", label: "常见冲突对照", combo: "Alt+Q", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x51, role: None, hint: Some("QQ/LoL自施法") },
-            Spec { id: "f12", label: "常见冲突对照", combo: "F12", mods: MOD_NOREPEAT, vk: 0x7B, role: None, hint: Some("Steam/LoL截图") },
-            Spec { id: "alt-space", label: "常见冲突对照", combo: "Alt+Space", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x20, role: None, hint: Some("PowerToys") },
-        ];
-
-        let mut out = Vec::with_capacity(specs.len());
-        for (idx, s) in specs.iter().enumerate() {
-            let pair = (s.mods, s.vk);
-            if bound_ocr == Some(pair) || bound_side == Some(pair) {
-                out.push(HotkeyProbeItem {
-                    id: s.id.to_string(),
-                    label: s.label.to_string(),
-                    key_combo: s.combo.to_string(),
-                    free: true,
-                    owned_by_self: true,
-                    win32_error: 0,
-                    recommended_role: s.role.map(|r| r.to_string()),
-                    conflict_hint: s.hint.map(|h| h.to_string()),
-                });
-                continue;
-            }
-
-            let probe_id = 0x5A00 + idx as i32;
-            let ok = RegisterHotKey(std::ptr::null_mut(), probe_id, s.mods, s.vk);
-            let err = if ok != 0 {
-                UnregisterHotKey(std::ptr::null_mut(), probe_id);
-                0
-            } else {
-                GetLastError()
-            };
-            out.push(HotkeyProbeItem {
-                id: s.id.to_string(),
-                label: s.label.to_string(),
-                key_combo: s.combo.to_string(),
-                free: ok != 0,
-                owned_by_self: false,
-                win32_error: err,
-                recommended_role: s.role.map(|r| r.to_string()),
-                conflict_hint: s.hint.map(|h| h.to_string()),
-            });
-        }
-        out
+        super::super::probe_hotkey_conflicts_with_owned(bound_ocr, bound_side)
     }
 }
 
@@ -446,6 +767,9 @@ mod platform {
                     side_combo: initial_side,
                     side_bound: false,
                     side_error: 0,
+                    raw_input_active: false,
+                    self_elevated: false,
+                    riot_elevated: false,
                 }),
             }
         }
@@ -458,6 +782,9 @@ mod platform {
                 side_combo: side_combo.to_string(),
                 side_bound: false,
                 side_error: 0,
+                raw_input_active: false,
+                self_elevated: false,
+                riot_elevated: false,
             };
             if let Ok(mut g) = self.status.lock() {
                 *g = st.clone();
@@ -465,7 +792,6 @@ mod platform {
             st
         }
 
-        pub fn set_escape_armed(&self, _armed: bool) {}
         pub fn probe_conflicts(&self) -> Vec<HotkeyProbeItem> {
             Vec::new()
         }

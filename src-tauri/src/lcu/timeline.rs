@@ -6,7 +6,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,8 +92,12 @@ pub fn parse_timeline_json(game_id: i64, source: &str, root: &Value) -> Option<M
 
         if let Some(pf_obj) = frame.get("participantFrames").and_then(|p| p.as_object()) {
             for (k, pf) in pf_obj {
-                let pid = val_u32(pf, "participantId")
-                    .max(k.parse::<u32>().unwrap_or(0));
+                let raw_pid = val_u32(pf, "participantId");
+                let pid = if raw_pid > 0 {
+                    raw_pid
+                } else {
+                    k.parse::<u32>().unwrap_or(0)
+                };
                 let gold = val_i64(pf, "totalGold");
                 if (1..=5).contains(&pid) {
                     blue_gold += gold;
@@ -258,6 +261,7 @@ pub fn parse_timeline_json(game_id: i64, source: &str, root: &Value) -> Option<M
 /// Fetch match timeline on demand: SGP DETAILS primary, LCU timeline fallback.
 pub async fn fetch_match_timeline(
     lcu_http: &Client,
+    sgp_http: &Client,
     creds: &LcuCredentials,
     game_id: i64,
     platform_match_id: Option<&str>,
@@ -267,19 +271,17 @@ pub async fn fetch_match_timeline(
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{platform_id}_{game_id}"));
-        if let Ok(sgp_client) = Client::builder().timeout(Duration::from_secs(10)).no_proxy().build() {
-            let url = format!("{sgp_host}/match-history-query/v1/products/lol/{match_key}/DETAILS");
-            if let Ok(resp) = sgp_client
-                .get(&url)
-                .header("Authorization", format!("Bearer {sgp_token}"))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if let Some(parsed) = parse_timeline_json(game_id, "sgp", &val) {
-                            return Ok(parsed);
-                        }
+        let url = format!("{sgp_host}/match-history-query/v1/products/lol/{match_key}/DETAILS");
+        if let Ok(resp) = sgp_http
+            .get(&url)
+            .header("Authorization", format!("Bearer {sgp_token}"))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(parsed) = parse_timeline_json(game_id, "sgp", &val) {
+                        return Ok(parsed);
                     }
                 }
             }

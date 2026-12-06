@@ -1,22 +1,33 @@
 //! M1 Dual-Channel Match History Engine (Tencent/Riot SGP Primary + LCU Fallback)
-//! with SQLite incremental caching, Scoring Engine v2 integration, and rate-limited Haidou MMR anchor estimation.
+//! with SQLite incremental caching, Scoring Engine v3 integration, per-tag SGP pagination cursors,
+//! and rate-limited Haidou MMR anchor estimation.
 
 use crate::lcu::{auth_header, now_ms, LcuCredentials, SummonerBrief};
 use crate::scoring::{
-    aggregate_player_score, compute_player_fun_tags, score_match_for_queue, AggregatedPlayerEval,
-    DataSourceKind, ParticipantMatchStats, PlayerFunTag, SingleMatchScore,
+    aggregate_player_score, compute_player_fun_tags, score_match_participants,
+    AggregatedPlayerEval, DataSourceKind, ParticipantMatchStats, PlayerFunTag, ScoringMode,
+    SingleMatchScore, AGGREGATION_WINDOW,
 };
 use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::HexDataSnapshot;
-use crate::storage::{MatchStorage, NormalizedMatch, NormalizedParticipant, RankedCacheEntry};
+use crate::storage::{MatchStorage, NormalizedMatch, NormalizedParticipant, RankedCacheEntry, UpsertOutcome};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+use tokio::sync::RwLock;
+
+/// Per-(puuid, sgp_tag) continuous pagination cursor so multi-queue fetches never skip matches
+/// or repeatedly hit exhausted queues.
+#[derive(Debug, Clone, Default)]
+pub struct SgpTagCursor {
+    pub next_offset: usize,
+    pub exhausted: bool,
+}
 
 const RANKED_CACHE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-const MAX_UNCACHED_RANKED_LOOKUPS_PER_SYNC: usize = 12;
+const MAX_UNCACHED_RANKED_LOOKUPS_PER_SYNC: usize = 28;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +83,12 @@ pub struct HaidouMmrEstimate {
     pub coverage_pct: f64,
     pub pending_lookups: usize,
     pub reason: String,
+    pub lobby_baseline_score: Option<i32>,
+    pub performance_delta: i32,
+    pub solo_anchors: usize,
+    pub prev_season_anchors: usize,
+    pub party_game_pct: f64,
+    pub confidence_level: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,8 +403,14 @@ pub fn parse_sgp_match_history(root: &Value) -> Vec<NormalizedMatch> {
                 gold_earned: val_f64(p, "goldEarned"),
                 gold_spent: val_f64(p, "goldSpent"),
                 total_time_spent_dead_sec: val_f64(p, "totalTimeSpentDead"),
-                spell1_id: val_u32(p, "spell1Id").max(val_u32(p, "summoner1Id")),
-                spell2_id: val_u32(p, "spell2Id").max(val_u32(p, "summoner2Id")),
+                spell1_id: {
+                    let s = val_u32(p, "spell1Id");
+                    if s > 0 { s } else { val_u32(p, "summoner1Id") }
+                },
+                spell2_id: {
+                    let s = val_u32(p, "spell2Id");
+                    if s > 0 { s } else { val_u32(p, "summoner2Id") }
+                },
                 items,
                 augments,
                 cs: val_u32(p, "totalMinionsKilled") + val_u32(p, "neutralMinionsKilled"),
@@ -534,11 +557,28 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
             cs: val_u32(stats, "totalMinionsKilled") + val_u32(stats, "neutralMinionsKilled"),
             vision_score: val_f64(stats, "visionScore"),
             damage_to_objectives: val_f64(stats, "damageDealtToObjectives"),
-            team_position: p
-                .get("timeline")
-                .and_then(|t| t.get("lane").and_then(|l| l.as_str()))
-                .unwrap_or("")
-                .to_string(),
+            team_position: {
+                let tl = p.get("timeline");
+                let role = tl
+                    .and_then(|t| t.get("role").and_then(|r| r.as_str()))
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                let lane = tl
+                    .and_then(|t| t.get("lane").and_then(|l| l.as_str()))
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                if role == "DUO_SUPPORT" || role == "SUPPORT" {
+                    "UTILITY".to_string()
+                } else if role == "DUO_CARRY" {
+                    "BOTTOM".to_string()
+                } else if lane == "NONE" || lane == "INVALID" {
+                    String::new()
+                } else {
+                    lane
+                }
+            },
             penta_kills: val_u32(stats, "pentaKills"),
             quadra_kills: val_u32(stats, "quadraKills"),
             first_blood_kill: stats
@@ -580,7 +620,10 @@ struct SgpFetchOptions {
     stop_on_known_page: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_via_sgp(
+    sgp_http: &Client,
+    sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     sgp_host: &str,
     bearer_token: &str,
     storage: &MatchStorage,
@@ -589,27 +632,35 @@ async fn fetch_via_sgp(
     opts: SgpFetchOptions,
 ) -> Result<(Vec<NormalizedMatch>, bool), String> {
     let SgpFetchOptions { start_index, max_pages, stop_on_known_page } = opts;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(10))
-        .no_proxy()
-        .build()
-        .map_err(|e| e.to_string())?;
 
     let mut collected = Vec::new();
     let mut seen_ids = HashSet::new();
-    let mut hit_full_page = false;
+    let mut any_can_load_more = false;
+    let is_load_more = start_index > 0;
 
     const SGP_PAGE_SIZE: usize = 40;
-    for (qid_opt, tag) in sgp_tags_for_filter(queue_filter) {
-        // For multi-tag queues (e.g. kiwi = q_2400 + q_3270), compute exact per-queue offset when continuing
-        let tag_base_offset = if start_index > 0 {
-            match qid_opt {
-                Some(qid) => storage.count_player_matches(puuid, &[qid]),
-                None => start_index,
-            }
+    for (_qid_opt, tag) in sgp_tags_for_filter(queue_filter) {
+        let tag_key = tag.unwrap_or("all").to_string();
+        let cursor_key = (puuid.to_string(), tag_key);
+        let prev_cursor = {
+            let map = sgp_cursors.read().await;
+            map.get(&cursor_key).cloned().unwrap_or_default()
+        };
+
+        // When paginating deeper, skip tags already known to be exhausted
+        if is_load_more && prev_cursor.exhausted {
+            continue;
+        }
+
+        let tag_base_offset = if is_load_more {
+            prev_cursor.next_offset
         } else {
             0
         };
+
+        let mut last_offset_reached = tag_base_offset;
+        let mut tag_exhausted = prev_cursor.exhausted && !is_load_more;
+
         for page in 0..max_pages.max(1) {
             let offset = tag_base_offset + page * SGP_PAGE_SIZE;
             let mut url = format!(
@@ -620,7 +671,7 @@ async fn fetch_via_sgp(
                 url.push_str(t);
             }
 
-            let resp = client
+            let resp = sgp_http
                 .get(&url)
                 .header("Authorization", format!("Bearer {bearer_token}"))
                 .send()
@@ -640,9 +691,7 @@ async fn fetch_via_sgp(
                 .map_err(|e| format!("SGP JSON parse error: {e}"))?;
             let page_games = parse_sgp_match_history(&val);
             let page_len = page_games.len();
-            if page_len >= SGP_PAGE_SIZE {
-                hit_full_page = true;
-            }
+            last_offset_reached = offset + page_len;
 
             let mut all_known_sgp = page_len > 0;
             for m in page_games {
@@ -654,14 +703,34 @@ async fn fetch_via_sgp(
                 }
             }
 
-            if page_len < SGP_PAGE_SIZE || (stop_on_known_page && all_known_sgp && page > 0) {
+            if page_len < SGP_PAGE_SIZE {
+                tag_exhausted = true;
+                break;
+            }
+            if stop_on_known_page && all_known_sgp && page > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
+
+        // Persist monotonic cursor progress per (puuid, tag)
+        let next_offset = prev_cursor.next_offset.max(last_offset_reached);
+        {
+            let mut map = sgp_cursors.write().await;
+            map.insert(
+                cursor_key,
+                SgpTagCursor {
+                    next_offset,
+                    exhausted: tag_exhausted,
+                },
+            );
+        }
+        if !tag_exhausted {
+            any_can_load_more = true;
+        }
     }
 
-    Ok((collected, hit_full_page))
+    Ok((collected, any_can_load_more))
 }
 
 async fn fetch_via_lcu_fallback(
@@ -742,6 +811,8 @@ fn score_match(
         .iter()
         .map(|p| ParticipantMatchStats {
             puuid: p.puuid.clone(),
+            champion_id: p.champion_id,
+            champ_level: p.champ_level,
             team_id: p.team_id,
             win: p.win,
             game_duration_sec: m.game_duration_sec,
@@ -761,7 +832,7 @@ fn score_match(
             total_time_spent_dead_sec: p.total_time_spent_dead_sec,
             spell1_id: p.spell1_id,
             spell2_id: p.spell2_id,
-            role_blend: catalog.infer_role_blend(p.champion_id, &p.items),
+            items: p.items,
             data_source: m.data_source,
             cs: p.cs,
             vision_score: p.vision_score,
@@ -770,11 +841,11 @@ fn score_match(
         })
         .collect();
 
+    let scores = score_match_participants(m.queue_id, &stats_list, catalog);
     let mut scored_participants = Vec::with_capacity(m.participants.len());
     let mut me: Option<ScoredParticipant> = None;
 
-    for (p, st) in m.participants.iter().zip(stats_list.iter()) {
-        let sc = score_match_for_queue(m.queue_id, st, &stats_list);
+    for (p, sc) in m.participants.iter().zip(scores) {
         let sp = ScoredParticipant {
             participant: p.clone(),
             score: sc,
@@ -953,6 +1024,114 @@ async fn fetch_player_ranked_summary(
     Some(summary)
 }
 
+/// Pure parser for `/lol-ranked/v1/ranked-stats/{puuid}` JSON into a `RankedCacheEntry`.
+/// Priority cascade (zero extra API calls):
+/// 1. Current-split Solo/Duo (`solo_current`) with actual SoloQ game count for placement-weight damping
+/// 2. Previous-season Solo/Duo or highestPreviousSeasonEndTier (`solo_prev`, -60 seasonal drift)
+/// 3. Current-split Flex (`flex_current`, additive -120 offset instead of distorted *0.96 scaling)
+/// 4. Previous-season Flex (`flex_prev`, additive -180 offset)
+pub fn parse_ranked_stats_to_cache(puuid: &str, root: &Value, now: i64) -> RankedCacheEntry {
+    let queues = root.get("queues").and_then(|q| q.as_array());
+
+    let mut solo_curr: Option<(String, String, i32, f64, u32)> = None;
+    let mut solo_prev: Option<(String, String, f64)> = None;
+    let mut flex_curr: Option<(String, String, i32, f64, u32)> = None;
+    let mut flex_prev: Option<(String, String, f64)> = None;
+
+    if let Some(arr) = queues {
+        for q in arr {
+            let qtype = val_str(q, "queueType");
+            let tier = val_str(q, "tier");
+            let division = val_str(q, "division");
+            let lp = val_i64(q, "leaguePoints") as i32;
+            let games = val_u32(q, "wins").saturating_add(val_u32(q, "losses"));
+            let prev_tier = val_str(q, "previousSeasonEndTier");
+            let prev_div = val_str(q, "previousSeasonEndDivision");
+
+            if qtype == "RANKED_SOLO_5x5" {
+                if let Some(num) = ranked_tier_to_numeric(&tier, &division, lp) {
+                    solo_curr = Some((tier, division, lp, num, games));
+                }
+                if let Some(pnum) = ranked_tier_to_numeric(&prev_tier, &prev_div, 25) {
+                    solo_prev = Some((prev_tier, prev_div, (pnum - 60.0).max(400.0)));
+                }
+            } else if qtype == "RANKED_FLEX_SR" {
+                if let Some(num) = ranked_tier_to_numeric(&tier, &division, lp) {
+                    flex_curr = Some((tier, division, lp, (num - 120.0).max(400.0), games));
+                }
+                if let Some(pnum) = ranked_tier_to_numeric(&prev_tier, &prev_div, 25) {
+                    flex_prev = Some((prev_tier, prev_div, (pnum - 180.0).max(400.0)));
+                }
+            }
+        }
+    }
+
+    if solo_prev.is_none() {
+        let hp_tier = val_str(root, "highestPreviousSeasonEndTier");
+        let hp_div = val_str(root, "highestPreviousSeasonEndDivision");
+        if let Some(pnum) = ranked_tier_to_numeric(&hp_tier, &hp_div, 25) {
+            solo_prev = Some((hp_tier, hp_div, (pnum - 80.0).max(400.0)));
+        }
+    }
+
+    if let Some((tier, division, lp, num, games)) = solo_curr {
+        RankedCacheEntry {
+            puuid: puuid.to_string(),
+            tier,
+            division,
+            lp,
+            numeric_score: Some(num),
+            fetched_at_ms: now,
+            games,
+            source_kind: "solo_current".to_string(),
+        }
+    } else if let Some((tier, division, num)) = solo_prev {
+        RankedCacheEntry {
+            puuid: puuid.to_string(),
+            tier,
+            division,
+            lp: 0,
+            numeric_score: Some(num),
+            fetched_at_ms: now,
+            games: 0,
+            source_kind: "solo_prev".to_string(),
+        }
+    } else if let Some((tier, division, lp, num, games)) = flex_curr {
+        RankedCacheEntry {
+            puuid: puuid.to_string(),
+            tier,
+            division,
+            lp,
+            numeric_score: Some(num),
+            fetched_at_ms: now,
+            games,
+            source_kind: "flex_current".to_string(),
+        }
+    } else if let Some((tier, division, num)) = flex_prev {
+        RankedCacheEntry {
+            puuid: puuid.to_string(),
+            tier,
+            division,
+            lp: 0,
+            numeric_score: Some(num),
+            fetched_at_ms: now,
+            games: 0,
+            source_kind: "flex_prev".to_string(),
+        }
+    } else {
+        RankedCacheEntry {
+            puuid: puuid.to_string(),
+            tier: "UNRANKED".to_string(),
+            division: String::new(),
+            lp: 0,
+            numeric_score: None,
+            fetched_at_ms: now,
+            games: 0,
+            source_kind: "unranked".to_string(),
+        }
+    }
+}
+
 async fn fetch_and_cache_ranked_tier(
     lcu_http: &Client,
     creds: &LcuCredentials,
@@ -975,71 +1154,110 @@ async fn fetch_and_cache_ranked_tier(
         return None;
     }
     let root: Value = resp.json().await.ok()?;
-    let queues = root.get("queues").and_then(|q| q.as_array())?;
-
-    let mut solo: Option<(String, String, i32, f64)> = None;
-    let mut flex: Option<(String, String, i32, f64)> = None;
-
-    for q in queues {
-        let qtype = val_str(q, "queueType");
-        let tier = val_str(q, "tier");
-        let division = val_str(q, "division");
-        let lp = val_i64(q, "leaguePoints") as i32;
-        if let Some(num) = ranked_tier_to_numeric(&tier, &division, lp) {
-            if qtype == "RANKED_SOLO_5x5" {
-                solo = Some((tier, division, lp, num));
-            } else if qtype == "RANKED_FLEX_SR" {
-                flex = Some((tier, division, lp, num));
-            }
-        }
-    }
-
-    let entry = if let Some((tier, division, lp, num)) = solo {
-        RankedCacheEntry {
-            puuid: puuid.to_string(),
-            tier,
-            division,
-            lp,
-            numeric_score: Some(num),
-            fetched_at_ms: now,
-        }
-    } else if let Some((tier, division, lp, num)) = flex {
-        RankedCacheEntry {
-            puuid: puuid.to_string(),
-            tier,
-            division,
-            lp,
-            numeric_score: Some(num * 0.96),
-            fetched_at_ms: now,
-        }
-    } else {
-        RankedCacheEntry {
-            puuid: puuid.to_string(),
-            tier: "UNRANKED".to_string(),
-            division: String::new(),
-            lp: 0,
-            numeric_score: None,
-            fetched_at_ms: now,
-        }
-    };
-
+    let entry = parse_ranked_stats_to_cache(puuid, &root, now);
     let _ = storage.upsert_ranked_cache(&entry);
     Some(entry)
 }
 
-async fn estimate_haidou_mmr(
-    lcu_http: &Client,
-    creds: Option<&LcuCredentials>,
-    storage: &MatchStorage,
-    target_puuid: &str,
-    kiwi_matches: &[NormalizedMatch],
-) -> HaidouMmrEstimate {
-    let valid_games: Vec<&NormalizedMatch> = kiwi_matches
-        .iter()
-        .filter(|m| m.game_duration_sec >= 300)
-        .take(10)
-        .collect();
+/// Anchor weight balancing source reliability & SoloQ sample size:
+/// - 5-game placement Bronze ARAM-main gets ~0.44 weight vs ~0.88 for a 100-game SoloQ main
+/// - Previous-season SoloQ gets 0.50 weight (recovers ~40-60% of ARAM-only unranked lobbies)
+/// - Flex gets reduced weight + additive offset
+fn anchor_reliability_weight(entry: &RankedCacheEntry) -> f64 {
+    let sample_factor = |games: u32| -> f64 {
+        if games == 0 {
+            0.55 // legacy cache without games count
+        } else {
+            let g = games as f64;
+            0.30 + 0.70 * (g / (g + 20.0))
+        }
+    };
+    match entry.source_kind.as_str() {
+        "solo_current" => sample_factor(entry.games),
+        "solo_prev" => 0.50,
+        "flex_current" => 0.52 * sample_factor(entry.games),
+        "flex_prev" => 0.30,
+        "legacy" => 0.60,
+        _ => 0.45,
+    }
+}
 
+/// Weighted quantile (e.g. q = 0.55 counters asymmetric downward SoloQ placement bias in ARAM lobbies
+/// while staying immune to extreme high/low outliers).
+fn weighted_quantile(samples: &[(f64, f64)], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total_w: f64 = sorted.iter().map(|(_, w)| *w).sum();
+    if total_w <= 1e-9 {
+        return sorted[sorted.len() / 2].0;
+    }
+    let target = total_w * q.clamp(0.05, 0.95);
+    let mut acc = 0.0;
+    for &(val, w) in &sorted {
+        acc += w;
+        if acc >= target {
+            return val;
+        }
+    }
+    sorted.last().map(|x| x.0).unwrap_or(0.0)
+}
+
+/// Robust per-game lobby score: asymmetric Huber M-estimator initialized at weighted 55th percentile.
+/// Downweights low-tail placement outliers more aggressively than upper-half anchors because
+/// dedicated ARAM players routinely sit under-ranked in SoloQ, whereas players rarely fluke high SoloQ tiers.
+fn robust_game_lobby_score(samples: &[(f64, f64)]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    if samples.len() == 1 {
+        return samples[0].0;
+    }
+    let mut loc = weighted_quantile(samples, 0.55);
+    for _ in 0..6 {
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for &(x, base_w) in samples {
+            let r = x - loc;
+            // Tighter delta (260) on downward outliers (e.g. 5-game Bronze in Emerald lobby),
+            // wider delta (420) on upward anchors
+            let delta = if r < 0.0 { 260.0 } else { 420.0 };
+            let huber = if r.abs() <= delta {
+                1.0
+            } else {
+                delta / r.abs()
+            };
+            let w = base_w * huber;
+            num += w * x;
+            den += w;
+        }
+        if den <= 1e-9 {
+            break;
+        }
+        loc = num / den;
+    }
+    loc
+}
+
+/// Pure statistical core of Haidou Hidden MMR v2:
+/// - Per-game lobby estimation (eliminates flat co-player pooling bias!)
+/// - Recency decay (0.95^game_idx) + per-game anchor reliability weight
+/// - Empirical-Bayes shrunk winrate + pure-performance Elo offset (bounded ±180)
+/// - Honest between-game weighted CI & confidence tier
+#[allow(clippy::too_many_arguments)]
+pub fn compute_haidou_mmr_core(
+    target_puuid: &str,
+    valid_games: &[&NormalizedMatch],
+    excluded_premades: &HashSet<String>,
+    anchor_map: &HashMap<String, RankedCacheEntry>,
+    pending_lookups: usize,
+    total_coplayers: usize,
+    recent_kiwi_wins: usize,
+    recent_kiwi_games: usize,
+    recent_kiwi_perf_score: Option<f64>,
+) -> HaidouMmrEstimate {
     if valid_games.len() < 5 {
         return HaidouMmrEstimate {
             available: false,
@@ -1047,76 +1265,107 @@ async fn estimate_haidou_mmr(
             confidence_half_width: None,
             tier_label: None,
             valid_kiwi_games: valid_games.len(),
-            total_coplayers: 0,
+            total_coplayers,
             ranked_anchors: 0,
             coverage_pct: 0.0,
-            pending_lookups: 0,
+            pending_lookups,
             reason: format!(
                 "有效海斗样本 {}/5 场，不足 5 场不反推隐藏分",
                 valid_games.len()
             ),
+            lobby_baseline_score: None,
+            performance_delta: 0,
+            solo_anchors: 0,
+            prev_season_anchors: 0,
+            party_game_pct: 0.0,
+            confidence_level: "insufficient".to_string(),
         };
     }
 
-    let friends = if let Some(c) = creds {
-        fetch_friend_puuids(lcu_http, c).await
-    } else {
-        HashSet::new()
-    };
+    let mut unique_ranked_puuids: HashSet<&str> = HashSet::new();
+    let mut solo_anchors = 0usize;
+    let mut prev_season_anchors = 0usize;
+    let mut party_games = 0usize;
 
-    let mut coplayers: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for m in &valid_games {
+    // Per-game lobby scores: (game_lobby_score, game_weight)
+    let mut game_estimates: Vec<(f64, f64)> = Vec::new();
+
+    for (g_idx, m) in valid_games.iter().enumerate() {
+        let my_team_id = m
+            .participants
+            .iter()
+            .find(|p| p.puuid == target_puuid)
+            .map(|p| p.team_id)
+            .unwrap_or(0);
+
+        let premade_count_in_game = m
+            .participants
+            .iter()
+            .filter(|p| {
+                p.team_id == my_team_id
+                    && p.puuid != target_puuid
+                    && excluded_premades.contains(&p.puuid)
+            })
+            .count();
+        let is_party_game = premade_count_in_game >= 1;
+        if is_party_game {
+            party_games += 1;
+        }
+
+        let mut samples: Vec<(f64, f64)> = Vec::new();
+        let mut sum_w = 0.0;
+
         for p in &m.participants {
-            if p.puuid.is_empty() || p.puuid == target_puuid || friends.contains(&p.puuid) {
+            if p.puuid.is_empty()
+                || p.puuid == target_puuid
+                || excluded_premades.contains(&p.puuid)
+            {
                 continue;
             }
-            if seen.insert(p.puuid.clone()) {
-                coplayers.push(p.puuid.clone());
-            }
-        }
-    }
-
-    let min_ts = (now_ms() as i64) - RANKED_CACHE_TTL_MS;
-    let mut anchor_scores: Vec<f64> = Vec::new();
-    let mut uncached: Vec<String> = Vec::new();
-
-    for cp in &coplayers {
-        if let Some(cached) = storage.get_ranked_cache(cp, min_ts) {
-            if let Some(sc) = cached.numeric_score {
-                anchor_scores.push(sc);
-            }
-        } else {
-            uncached.push(cp.clone());
-        }
-    }
-
-    let mut fetched_now = 0usize;
-    if let Some(c) = creds {
-        for cp in uncached.iter().take(MAX_UNCACHED_RANKED_LOOKUPS_PER_SYNC) {
-            if fetched_now > 0 {
-                // Strictly throttle to 4 req/s (250ms spacing)
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            fetched_now += 1;
-            if let Some(entry) = fetch_and_cache_ranked_tier(lcu_http, c, storage, cp).await {
+            if let Some(entry) = anchor_map.get(&p.puuid) {
                 if let Some(sc) = entry.numeric_score {
-                    anchor_scores.push(sc);
+                    if unique_ranked_puuids.insert(p.puuid.as_str()) {
+                        match entry.source_kind.as_str() {
+                            "solo_current" => solo_anchors += 1,
+                            "solo_prev" | "flex_prev" => prev_season_anchors += 1,
+                            _ => {}
+                        }
+                    }
+                    let role_mult = if p.team_id != my_team_id {
+                        1.0 // Opponent reflects matchmade lobby level most cleanly
+                    } else if is_party_game {
+                        0.75
+                    } else {
+                        0.90
+                    };
+                    let w = anchor_reliability_weight(entry) * role_mult;
+                    samples.push((sc, w));
+                    sum_w += w;
                 }
             }
         }
+
+        if !samples.is_empty() {
+            let lobby_g = robust_game_lobby_score(&samples);
+            let recency = 0.95_f64.powi(g_idx as i32);
+            let reliability = (sum_w / 1.6).clamp(0.25, 1.0);
+            game_estimates.push((lobby_g, recency * reliability));
+        }
     }
 
-    let pending_lookups = uncached.len().saturating_sub(fetched_now);
-    let total_coplayers = coplayers.len();
-    let ranked_anchors = anchor_scores.len();
+    let ranked_anchors = unique_ranked_puuids.len();
     let coverage_pct = if total_coplayers > 0 {
         ((ranked_anchors as f64) / (total_coplayers as f64) * 1000.0).round() / 10.0
     } else {
         0.0
     };
+    let party_game_pct = if !valid_games.is_empty() {
+        ((party_games as f64) / (valid_games.len() as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
 
-    if ranked_anchors < 6 {
+    if ranked_anchors < 6 || game_estimates.len() < 3 {
         return HaidouMmrEstimate {
             available: false,
             estimated_score: None,
@@ -1129,38 +1378,250 @@ async fn estimate_haidou_mmr(
             pending_lookups,
             reason: if pending_lookups > 0 {
                 format!(
-                    "已采 {ranked_anchors} 个排位锚点（剩余 {pending_lookups} 人限流队列待补采，再次刷新继续）"
+                    "已采 {ranked_anchors} 个排位锚点（覆盖 {} 局，剩余 {pending_lookups} 人限流队列待补采，再次刷新继续）",
+                    game_estimates.len()
                 )
             } else {
-                format!("同局非好友排位锚点仅 {ranked_anchors} 个（需 ≥6 个），保持空态")
+                format!(
+                    "同局非好友排位锚点仅 {ranked_anchors} 个（覆盖 {} 局，需 ≥6 锚点且 ≥3 局），保持空态",
+                    game_estimates.len()
+                )
             },
+            lobby_baseline_score: None,
+            performance_delta: 0,
+            solo_anchors,
+            prev_season_anchors,
+            party_game_pct,
+            confidence_level: "insufficient".to_string(),
         };
     }
 
-    anchor_scores.sort_by(|a, b| a.total_cmp(b));
-    let trim = (anchor_scores.len() / 10).min(anchor_scores.len() / 4);
-    let core = &anchor_scores[trim..anchor_scores.len() - trim];
-    let mean = core.iter().sum::<f64>() / (core.len() as f64);
-    let variance = core.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (core.len() as f64);
-    let std_err = (variance.sqrt()) / (core.len() as f64).sqrt();
-    let ci90 = (1.645 * std_err).round().max(35.0) as i32;
+    // Weighted aggregation across games + Kish effective sample size
+    let w_sum: f64 = game_estimates.iter().map(|(_, w)| *w).sum();
+    let w_sq_sum: f64 = game_estimates.iter().map(|(_, w)| w * w).sum();
+    let n_eff = if w_sq_sum > 1e-9 {
+        (w_sum * w_sum) / w_sq_sum
+    } else {
+        game_estimates.len() as f64
+    };
+
+    // Robust cross-game mean (trimmed / Huber over per-game lobby scores)
+    let lobby_baseline = robust_game_lobby_score(&game_estimates);
+
+    // Weighted between-game standard error for honest 90% CI
+    let weighted_var = game_estimates
+        .iter()
+        .map(|(x, w)| w * (x - lobby_baseline).powi(2))
+        .sum::<f64>()
+        / w_sum.max(1e-9);
+    // Add minimum floor variance (180^2) so lucky small samples don't claim fake ±35 precision
+    let eff_sd = (weighted_var.max(180.0_f64.powi(2))).sqrt();
+    let std_err = eff_sd / n_eff.max(1.0).sqrt();
+    let ci90 = (1.645 * std_err).round().clamp(45.0, 260.0) as i32;
+
+    // Empirical-Bayes shrunk Winrate + Performance Elo Offset
+    let delta_wr = if recent_kiwi_games >= 5 {
+        let wr_shrunk = ((recent_kiwi_wins as f64) + 6.0) / ((recent_kiwi_games as f64) + 12.0);
+        let odds = (wr_shrunk / (1.0 - wr_shrunk)).clamp(0.25, 4.0);
+        (400.0 * odds.log10() * 0.55).clamp(-150.0, 150.0)
+    } else {
+        0.0
+    };
+    let delta_perf = match recent_kiwi_perf_score {
+        Some(perf) if recent_kiwi_games >= 5 => {
+            let n = recent_kiwi_games as f64;
+            ((perf - 7.00) * 60.0 * (n / (n + 10.0))).clamp(-65.0, 65.0)
+        }
+        _ => 0.0,
+    };
+    let performance_delta = (delta_wr + delta_perf).clamp(-180.0, 180.0).round() as i32;
+    let final_score = (lobby_baseline + (performance_delta as f64)).clamp(400.0, 4200.0);
+
+    let confidence_level = if n_eff >= 9.0 && ranked_anchors >= 24 && ci90 <= 115 {
+        "high"
+    } else if n_eff >= 5.0 && ranked_anchors >= 12 {
+        "medium"
+    } else {
+        "low"
+    }
+    .to_string();
+
+    let tier_label = format!("约 {} 局", numeric_to_tier_label(final_score));
+
+    let mut detail_parts = vec![format!(
+        "对局锚点基线 {} + 近期战绩/表现修正 {:+}",
+        lobby_baseline.round() as i32,
+        performance_delta
+    )];
+    detail_parts.push(format!(
+        "覆盖 {}/{} 局 · {} 有效锚点（现季单排 {} / 往季补全 {}）",
+        game_estimates.len(),
+        valid_games.len(),
+        ranked_anchors,
+        solo_anchors,
+        prev_season_anchors
+    ));
+    if party_game_pct >= 40.0 {
+        detail_parts.push(format!(
+            "近 {} 局组排占比 {:.0}%，分值含车队匹配强度",
+            valid_games.len(),
+            party_game_pct
+        ));
+    }
+    if pending_lookups > 0 {
+        detail_parts.push(format!("另有 {pending_lookups} 人可再次刷新补采"));
+    }
 
     HaidouMmrEstimate {
         available: true,
-        estimated_score: Some(mean.round() as i32),
+        estimated_score: Some(final_score.round() as i32),
         confidence_half_width: Some(ci90),
-        tier_label: Some(numeric_to_tier_label(mean)),
+        tier_label: Some(tier_label),
         valid_kiwi_games: valid_games.len(),
         total_coplayers,
         ranked_anchors,
         coverage_pct,
         pending_lookups,
-        reason: if pending_lookups > 0 {
-            format!("基于 {ranked_anchors} 个同局非好友排位锚点（另有 {pending_lookups} 人可继续补采）")
-        } else {
-            format!("基于 {ranked_anchors}/{total_coplayers} 名同局非好友排位锚点去极值反推")
-        },
+        reason: detail_parts.join(" ｜ "),
+        lobby_baseline_score: Some(lobby_baseline.round() as i32),
+        performance_delta,
+        solo_anchors,
+        prev_season_anchors,
+        party_game_pct,
+        confidence_level,
     }
+}
+
+async fn estimate_haidou_mmr(
+    lcu_http: &Client,
+    creds: Option<&LcuCredentials>,
+    storage: &MatchStorage,
+    target_puuid: &str,
+    is_self: bool,
+    kiwi_matches: &[NormalizedMatch],
+    recent_kiwi_perf_score: Option<f64>,
+) -> HaidouMmrEstimate {
+    // Sample up to 20 recent valid KIWI games for per-game lobby aggregation
+    let valid_games: Vec<&NormalizedMatch> = kiwi_matches
+        .iter()
+        .filter(|m| m.game_duration_sec >= 300)
+        .take(20)
+        .collect();
+
+    // Compute player's own recent KIWI win rate (up to 30 valid games) for EB Elo adjustment
+    let mut recent_kiwi_wins = 0usize;
+    let mut recent_kiwi_games = 0usize;
+    for m in kiwi_matches.iter().filter(|m| m.game_duration_sec >= 300).take(30) {
+        if let Some(me) = m.participants.iter().find(|p| p.puuid == target_puuid) {
+            recent_kiwi_games += 1;
+            if me.win {
+                recent_kiwi_wins += 1;
+            }
+        }
+    }
+
+    if valid_games.len() < 5 {
+        return compute_haidou_mmr_core(
+            target_puuid,
+            &valid_games,
+            &HashSet::new(),
+            &HashMap::new(),
+            0,
+            0,
+            recent_kiwi_wins,
+            recent_kiwi_games,
+            recent_kiwi_perf_score,
+        );
+    }
+
+    // Exclude premades: for self, combine local LCU friend list + recurring teammates;
+    // for other players, NEVER use the local user's friend list — infer their premade via >=3 same-team games.
+    let mut excluded_premades: HashSet<String> = if is_self {
+        if let Some(c) = creds {
+            fetch_friend_puuids(lcu_http, c).await
+        } else {
+            HashSet::new()
+        }
+    } else {
+        HashSet::new()
+    };
+
+    let mut same_team_counts: HashMap<String, usize> = HashMap::new();
+    for m in kiwi_matches.iter().filter(|m| m.game_duration_sec >= 300).take(60) {
+        if let Some(me) = m.participants.iter().find(|p| p.puuid == target_puuid) {
+            for p in &m.participants {
+                if p.team_id == me.team_id && !p.puuid.is_empty() && p.puuid != target_puuid {
+                    *same_team_counts.entry(p.puuid.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+    for (p_id, cnt) in same_team_counts {
+        if cnt >= 3 {
+            excluded_premades.insert(p_id);
+        }
+    }
+
+    // Collect co-players ordered newest-game first so limited lookups maximize recent-game coverage
+    let mut coplayers: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for m in &valid_games {
+        for p in &m.participants {
+            if p.puuid.is_empty()
+                || p.puuid == target_puuid
+                || excluded_premades.contains(&p.puuid)
+            {
+                continue;
+            }
+            if seen.insert(p.puuid.clone()) {
+                coplayers.push(p.puuid.clone());
+            }
+        }
+    }
+
+    let min_ts = (now_ms() as i64) - RANKED_CACHE_TTL_MS;
+    let mut anchor_map: HashMap<String, RankedCacheEntry> = HashMap::new();
+    let mut uncached: Vec<String> = Vec::new();
+
+    for cp in &coplayers {
+        if let Some(cached) = storage.get_ranked_cache(cp, min_ts) {
+            // Re-fetch legacy UNRANKED entries once so we can harvest previousSeasonEndTier & SoloQ games!
+            if cached.source_kind == "legacy" && cached.numeric_score.is_none() {
+                uncached.push(cp.clone());
+            } else {
+                anchor_map.insert(cp.clone(), cached);
+            }
+        } else {
+            uncached.push(cp.clone());
+        }
+    }
+
+    let mut fetched_now = 0usize;
+    if let Some(c) = creds {
+        for cp in uncached.iter().take(MAX_UNCACHED_RANKED_LOOKUPS_PER_SYNC) {
+            if fetched_now > 0 {
+                // Localhost LCU gentle pacing (140ms spacing, ~7 req/s)
+                tokio::time::sleep(Duration::from_millis(140)).await;
+            }
+            fetched_now += 1;
+            if let Some(entry) = fetch_and_cache_ranked_tier(lcu_http, c, storage, cp).await {
+                anchor_map.insert(cp.clone(), entry);
+            }
+        }
+    }
+
+    let pending_lookups = uncached.len().saturating_sub(fetched_now);
+    compute_haidou_mmr_core(
+        target_puuid,
+        &valid_games,
+        &excluded_premades,
+        &anchor_map,
+        pending_lookups,
+        coplayers.len(),
+        recent_kiwi_wins,
+        recent_kiwi_games,
+        recent_kiwi_perf_score,
+    )
 }
 
 fn compute_recent_profile_stats(
@@ -1173,7 +1634,7 @@ fn compute_recent_profile_stats(
     let valid: Vec<&ScoredMatchItem> = scored_matches
         .iter()
         .filter(|m| !m.is_remake)
-        .take(20)
+        .take(AGGREGATION_WINDOW)
         .collect();
 
     let n = valid.len();
@@ -1367,16 +1828,19 @@ fn compute_recent_profile_stats(
     }
 }
 
-/// Synchronize matches for puuid using SGP Primary (multi-page up to 60+ games) + LCU Automatic Fallback,
-/// persist incrementally in SQLite, score with queue-specific Scoring Engine v2, and compute 20-game stats & Haidou MMR.
+/// Synchronize matches for puuid using SGP Primary (per-tag continuous pagination cursors) + LCU Automatic Fallback,
+/// persist atomically in SQLite, score with independent Scoring Engine v3, and compute 30-game stats & Haidou MMR.
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_and_score_player(
     lcu_http: &Client,
+    sgp_http: &Client,
+    sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     creds: Option<&LcuCredentials>,
     storage: &MatchStorage,
     catalog: &DDragonCatalog,
     hex_data: &HexDataSnapshot,
     puuid: &str,
+    is_self: bool,
     queue_filter: &str,
     force_refresh: bool,
     start_index: usize,
@@ -1391,13 +1855,16 @@ pub async fn sync_and_score_player(
     let queue_ids = queue_ids_for_filter(queue_filter);
     let existing_count = storage.count_player_matches(puuid, &queue_ids);
     let want_pages = pages.clamp(1, 20);
-    let want_limit = display_limit.clamp(20, 1000);
+    let want_limit = display_limit.clamp(30, 1000);
+    let read_limit = want_limit.max(40);
 
     if let Some(c) = creds {
         if force_refresh || start_index > 0 || existing_count < 40 {
             let mut sgp_ok = false;
             if let Some((sgp_host, sgp_token, _platform_id)) = fetch_sgp_context(lcu_http, c).await {
                 match fetch_via_sgp(
+                    sgp_http,
+                    sgp_cursors,
                     sgp_host,
                     &sgp_token,
                     storage,
@@ -1411,16 +1878,26 @@ pub async fn sync_and_score_player(
                 )
                 .await
                 {
-                    Ok((games, hit_full_page)) => {
+                    Ok((games, any_can_load_more)) => {
                         let ts = now_ms() as i64;
+                        let mut db_err_cnt = 0usize;
                         for g in &games {
-                            if storage.existing_source(g.game_id) != Some(DataSourceKind::SgpFull) {
-                                synced_new_matches += 1;
+                            match storage.upsert_match(g, ts) {
+                                Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
+                                    synced_new_matches += 1;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    db_err_cnt += 1;
+                                    tracing::warn!("upsert_match failed for SGP game {}: {e}", g.game_id);
+                                }
                             }
-                            let _ = storage.upsert_match(g, ts);
+                        }
+                        if db_err_cnt > 0 && channel_notice.is_none() {
+                            channel_notice = Some(format!("有 {db_err_cnt} 场战绩写入本地缓存失败"));
                         }
                         channel_used = "sgp".to_string();
-                        can_load_more = hit_full_page;
+                        can_load_more = any_can_load_more;
                         sgp_ok = true;
                     }
                     Err(e) => {
@@ -1434,11 +1911,21 @@ pub async fn sync_and_score_player(
                 match fetch_via_lcu_fallback(lcu_http, c, storage, puuid).await {
                     Ok(games) => {
                         let ts = now_ms() as i64;
+                        let mut db_err_cnt = 0usize;
                         for g in &games {
-                            if storage.existing_source(g.game_id).is_none() {
-                                synced_new_matches += 1;
+                            match storage.upsert_match(g, ts) {
+                                Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
+                                    synced_new_matches += 1;
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    db_err_cnt += 1;
+                                    tracing::warn!("upsert_match failed for LCU game {}: {e}", g.game_id);
+                                }
                             }
-                            let _ = storage.upsert_match(g, ts);
+                        }
+                        if db_err_cnt > 0 && channel_notice.is_none() {
+                            channel_notice = Some(format!("有 {db_err_cnt} 场战绩写入本地缓存失败"));
                         }
                         channel_used = "lcu-fallback".to_string();
                         if channel_notice.is_none() {
@@ -1454,17 +1941,22 @@ pub async fn sync_and_score_player(
                 }
             }
         } else {
-            // Cached locally while connected -> allow user to pull deeper pages on demand
-            can_load_more = true;
+            // Check per-tag cursor exhaustion instead of unconditionally forcing can_load_more = true
+            let map = sgp_cursors.read().await;
+            let all_exhausted = sgp_tags_for_filter(queue_filter).iter().all(|(_, tag)| {
+                let key = (puuid.to_string(), tag.unwrap_or("all").to_string());
+                map.get(&key).map(|cur| cur.exhausted).unwrap_or(false)
+            });
+            can_load_more = !all_exhausted && existing_count >= 40;
         }
     } else {
         channel_notice = Some("客户端未连接，仅展示本地 SQLite 已缓存战绩".to_string());
     }
 
-    let raw_matches = storage.list_player_matches(puuid, &queue_ids, want_limit)?;
+    let raw_matches = storage.list_player_matches(puuid, &queue_ids, read_limit)?;
     let total_stored_in_queue = storage.count_player_matches(puuid, &queue_ids);
 
-    let scored_matches: Vec<ScoredMatchItem> = raw_matches
+    let mut scored_matches: Vec<ScoredMatchItem> = raw_matches
         .iter()
         .filter_map(|m| score_match(m, puuid, catalog))
         .collect();
@@ -1478,9 +1970,9 @@ pub async fn sync_and_score_player(
         if m.is_remake {
             continue;
         }
-        flash_spells.push((m.me.participant.spell1_id, m.me.participant.spell2_id));
-        if recent_scores.len() < 20 {
+        if recent_scores.len() < AGGREGATION_WINDOW {
             if let Some(ref sc) = m.me.score {
+                flash_spells.push((m.me.participant.spell1_id, m.me.participant.spell2_id));
                 recent_scores.push(sc.clone());
                 if m.me.participant.win {
                     recent_wins += 1;
@@ -1491,8 +1983,19 @@ pub async fn sync_and_score_player(
         }
     }
 
-    let evaluation = aggregate_player_score(&recent_scores, &flash_spells);
     let profile_stats = compute_recent_profile_stats(queue_filter, &scored_matches, puuid, catalog, hex_data);
+    let max_mate_games = profile_stats
+        .recent_teammates
+        .first()
+        .map(|m| m.games)
+        .unwrap_or(0);
+    let evaluation = aggregate_player_score(
+        ScoringMode::from_queue_filter(queue_filter),
+        &recent_scores,
+        &flash_spells,
+        max_mate_games,
+    );
+    scored_matches.truncate(want_limit);
 
     let ranked_summary = match creds {
         Some(c) => fetch_player_ranked_summary(lcu_http, c, puuid).await,
@@ -1506,8 +2009,24 @@ pub async fn sync_and_score_player(
             .list_player_matches(puuid, &[2400, 3270], 40)
             .unwrap_or_default()
     };
+    let kiwi_perf_score = if queue_filter == "kiwi" {
+        evaluation.shrunk_score
+    } else {
+        None
+    };
     let haidou_mmr = if !kiwi_raw.is_empty() {
-        Some(estimate_haidou_mmr(lcu_http, creds, storage, puuid, &kiwi_raw).await)
+        Some(
+            estimate_haidou_mmr(
+                lcu_http,
+                creds,
+                storage,
+                puuid,
+                is_self,
+                &kiwi_raw,
+                kiwi_perf_score,
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -1531,6 +2050,216 @@ pub async fn sync_and_score_player(
         player_note,
         matches: scored_matches,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRecentMatch {
+    pub game_id: i64,
+    pub queue_id: i64,
+    pub game_creation_ms: i64,
+    pub game_duration_sec: u32,
+    pub champion_id: i64,
+    pub win: bool,
+    pub is_remake: bool,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub final_score: Option<f64>,
+    pub is_mvp: bool,
+    pub is_svp: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LivePlayerScoredBundle {
+    pub evaluation: AggregatedPlayerEval,
+    pub recent_wins: usize,
+    pub recent_losses: usize,
+    pub fun_tags: Vec<PlayerFunTag>,
+    pub recent_matches: Vec<LiveRecentMatch>,
+    pub recent_teammates: Vec<RecentTeammateStat>,
+    pub cached_ranked_tier: Option<String>,
+    pub player_note: Option<String>,
+    pub total_stored: usize,
+}
+
+pub fn queue_filter_for_queue_id(queue_id: Option<i64>) -> &'static str {
+    match queue_id {
+        Some(2400) | Some(3270) => "kiwi",
+        Some(420) | Some(440) => "ranked",
+        Some(450) => "aram",
+        _ => "all",
+    }
+}
+
+pub fn evaluate_live_player_from_storage(
+    storage: &MatchStorage,
+    catalog: &DDragonCatalog,
+    hex_data: &HexDataSnapshot,
+    puuid: &str,
+    queue_filter: &str,
+) -> LivePlayerScoredBundle {
+    let queue_ids = queue_ids_for_filter(queue_filter);
+    let raw_matches = storage
+        .list_player_matches(puuid, &queue_ids, 36)
+        .unwrap_or_default();
+    let total_stored = storage.count_player_matches(puuid, &queue_ids);
+
+    let scored_matches: Vec<ScoredMatchItem> = raw_matches
+        .iter()
+        .filter_map(|m| score_match(m, puuid, catalog))
+        .collect();
+
+    let mut recent_scores = Vec::new();
+    let mut flash_spells = Vec::new();
+    let mut recent_wins = 0usize;
+    let mut recent_losses = 0usize;
+
+    for m in &scored_matches {
+        if m.is_remake {
+            continue;
+        }
+        if recent_scores.len() < AGGREGATION_WINDOW {
+            if let Some(ref sc) = m.me.score {
+                flash_spells.push((m.me.participant.spell1_id, m.me.participant.spell2_id));
+                recent_scores.push(sc.clone());
+                if m.me.participant.win {
+                    recent_wins += 1;
+                } else {
+                    recent_losses += 1;
+                }
+            }
+        }
+    }
+
+    let profile_stats =
+        compute_recent_profile_stats(queue_filter, &scored_matches, puuid, catalog, hex_data);
+    let max_mate_games = profile_stats
+        .recent_teammates
+        .first()
+        .map(|m| m.games)
+        .unwrap_or(0);
+    let evaluation = aggregate_player_score(
+        ScoringMode::from_queue_filter(queue_filter),
+        &recent_scores,
+        &flash_spells,
+        max_mate_games,
+    );
+
+    let recent_matches: Vec<LiveRecentMatch> = scored_matches
+        .iter()
+        .take(10)
+        .map(|m| {
+            let p = &m.me.participant;
+            let sc = m.me.score.as_ref();
+            LiveRecentMatch {
+                game_id: m.game_id,
+                queue_id: m.queue_id,
+                game_creation_ms: m.game_creation_ms,
+                game_duration_sec: m.game_duration_sec,
+                champion_id: p.champion_id,
+                win: p.win,
+                is_remake: m.is_remake,
+                kills: p.kills,
+                deaths: p.deaths,
+                assists: p.assists,
+                final_score: sc.map(|s| s.final_score),
+                is_mvp: sc.map(|s| s.is_mvp).unwrap_or(false),
+                is_svp: sc.map(|s| s.is_svp).unwrap_or(false),
+            }
+        })
+        .collect();
+
+    let min_ranked_ts = (now_ms() as i64).saturating_sub(7 * 24 * 3600 * 1000);
+    let cached_ranked_tier = storage
+        .get_ranked_cache(puuid, min_ranked_ts)
+        .and_then(|r| {
+            if r.tier.is_empty() || r.tier.eq_ignore_ascii_case("UNRANKED") {
+                None
+            } else if r.division.is_empty() {
+                Some(r.tier)
+            } else {
+                Some(format!("{} {}", r.tier, r.division))
+            }
+        });
+
+    let player_note = storage.get_player_note(puuid);
+
+    LivePlayerScoredBundle {
+        evaluation,
+        recent_wins,
+        recent_losses,
+        fun_tags: profile_stats.fun_tags,
+        recent_matches,
+        recent_teammates: profile_stats.recent_teammates,
+        cached_ranked_tier,
+        player_note,
+        total_stored,
+    }
+}
+
+/// Fast 1-page live-lobby sync for one participant (SGP primary + LCU fallback, zero MMR fan-out).
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_and_score_live_player(
+    lcu_http: &Client,
+    sgp_http: &Client,
+    sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
+    sgp_ctx: Option<(&'static str, &str)>,
+    creds: Option<&LcuCredentials>,
+    storage: &MatchStorage,
+    catalog: &DDragonCatalog,
+    hex_data: &HexDataSnapshot,
+    puuid: &str,
+    queue_filter: &str,
+    force_refresh: bool,
+) -> LivePlayerScoredBundle {
+    if puuid.is_empty() {
+        return evaluate_live_player_from_storage(storage, catalog, hex_data, puuid, queue_filter);
+    }
+
+    let queue_ids = queue_ids_for_filter(queue_filter);
+    let existing = storage.count_player_matches(puuid, &queue_ids);
+    let should_fetch = force_refresh || existing < 15;
+
+    if should_fetch {
+        let mut sgp_ok = false;
+        if let Some((sgp_host, sgp_token)) = sgp_ctx {
+            if let Ok((games, _)) = fetch_via_sgp(
+                sgp_http,
+                sgp_cursors,
+                sgp_host,
+                sgp_token,
+                storage,
+                puuid,
+                queue_filter,
+                SgpFetchOptions {
+                    start_index: 0,
+                    max_pages: 1,
+                    stop_on_known_page: !force_refresh,
+                },
+            )
+            .await
+            {
+                let ts = now_ms() as i64;
+                for g in &games {
+                    let _ = storage.upsert_match(g, ts);
+                }
+                sgp_ok = true;
+            }
+        }
+        if !sgp_ok {
+            if let Some(c) = creds {
+                if let Ok(games) = fetch_via_lcu_fallback(lcu_http, c, storage, puuid).await {
+                    let ts = now_ms() as i64;
+                    for g in &games {
+                        let _ = storage.upsert_match(g, ts);
+                    }
+                }
+            }
+        }
+    }
+
+    evaluate_live_player_from_storage(storage, catalog, hex_data, puuid, queue_filter)
 }
 
 /// Look up any summoner by gameName#tagLine or PUUID via local LCU.
@@ -1558,7 +2287,10 @@ pub async fn lookup_summoner_by_query(
                 percent_encode(&t)
             );
             (n, t, u, true)
-        } else if q.len() >= 32 && q.contains('-') {
+        } else if q.len() >= 32
+            && q.contains('-')
+            && q.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
             (
                 String::new(),
                 String::new(),
@@ -1767,5 +2499,154 @@ mod tests {
         assert_eq!(ranked_tier_to_numeric("EMERALD", "II", 50), Some(2650.0));
         assert_eq!(numeric_to_tier_label(2650.0), "流光翡翠 II");
         assert_eq!(ranked_tier_to_numeric("NONE", "", 0), None);
+    }
+
+    #[test]
+    fn ranked_stats_parser_recovers_prev_season_and_uses_additive_flex_offset() {
+        // Unranked current split, but Diamond IV last season -> recovers solo_prev!
+        let prev_only = serde_json::json!({
+            "highestPreviousSeasonEndTier": "DIAMOND",
+            "highestPreviousSeasonEndDivision": "IV",
+            "queues": [
+                { "queueType": "RANKED_SOLO_5x5", "tier": "NONE", "division": "", "leaguePoints": 0, "wins": 0, "losses": 0, "previousSeasonEndTier": "DIAMOND", "previousSeasonEndDivision": "IV" }
+            ]
+        });
+        let e1 = parse_ranked_stats_to_cache("p1", &prev_only, 1000);
+        assert_eq!(e1.source_kind, "solo_prev");
+        assert_eq!(e1.numeric_score, Some(2765.0)); // 2825 - 60
+
+        // Flex Emerald IV 0LP (2400) -> additive -120 = 2280 (NOT distorted * 0.96 = 2304)
+        let flex_only = serde_json::json!({
+            "queues": [
+                { "queueType": "RANKED_FLEX_SR", "tier": "EMERALD", "division": "IV", "leaguePoints": 0, "wins": 20, "losses": 18 }
+            ]
+        });
+        let e2 = parse_ranked_stats_to_cache("p2", &flex_only, 1000);
+        assert_eq!(e2.source_kind, "flex_current");
+        assert_eq!(e2.numeric_score, Some(2280.0));
+        assert_eq!(e2.games, 38);
+    }
+
+    #[test]
+    fn haidou_mmr_v2_resists_low_game_placements_and_applies_eb_winrate_offset() {
+        let mk_p = |puuid: &str, team: u32, win: bool| NormalizedParticipant {
+            puuid: puuid.to_string(),
+            game_name: puuid.to_string(),
+            tag_line: "000".to_string(),
+            champion_id: 1,
+            team_id: team,
+            win,
+            kills: 5,
+            deaths: 5,
+            assists: 10,
+            champ_level: 16,
+            damage_to_champions: 20000.0,
+            damage_taken: 15000.0,
+            damage_self_mitigated: 5000.0,
+            damage_to_turrets: 1000.0,
+            time_ccing_others: 10.0,
+            enemy_champion_immobilizations: None,
+            heals_on_teammates: None,
+            shielded_on_teammates: None,
+            gold_earned: 12000.0,
+            gold_spent: 11500.0,
+            total_time_spent_dead_sec: 80.0,
+            spell1_id: 4,
+            spell2_id: 32,
+            items: [0; 7],
+            augments: vec![],
+            cs: 30,
+            vision_score: 0.0,
+            damage_to_objectives: 0.0,
+            team_position: String::new(),
+            penta_kills: 0,
+            quadra_kills: 0,
+            first_blood_kill: false,
+            double_kills: 0,
+            triple_kills: 0,
+            total_heal: 0.0,
+            magic_damage_to_champions: 0.0,
+            physical_damage_to_champions: 0.0,
+            true_damage_to_champions: 0.0,
+            solo_kills: 0,
+            knock_enemy_into_team_and_kill: 0,
+            kills_near_enemy_turret: 0,
+            kills_under_own_turret: 0,
+        };
+
+        let mut matches = Vec::new();
+        let mut anchors: HashMap<String, RankedCacheEntry> = HashMap::new();
+        for g in 0..6usize {
+            let mut parts = vec![mk_p("me", 100, true)];
+            for slot in 0..3usize {
+                let id = format!("g{g}_e{slot}");
+                parts.push(mk_p(&id, 200, false));
+                // 2 active 100-game Emerald/Diamond enemies + 1 casual 5-game Bronze placement per game
+                let (sc, games) = if slot == 0 {
+                    (1000.0, 5)
+                } else {
+                    (2650.0, 100)
+                };
+                anchors.insert(
+                    id.clone(),
+                    RankedCacheEntry {
+                        puuid: id,
+                        tier: "EMERALD".to_string(),
+                        division: "II".to_string(),
+                        lp: 50,
+                        numeric_score: Some(sc),
+                        fetched_at_ms: 1000,
+                        games,
+                        source_kind: "solo_current".to_string(),
+                    },
+                );
+            }
+            matches.push(NormalizedMatch {
+                game_id: (g + 1) as i64,
+                platform_match_id: format!("HN1_{g}"),
+                queue_id: 2400,
+                game_creation_ms: 1_770_000_000_000 + g as i64,
+                game_duration_sec: 1000,
+                game_mode: "KIWI".to_string(),
+                data_source: DataSourceKind::SgpFull,
+                participants: parts,
+            });
+        }
+        let refs: Vec<&NormalizedMatch> = matches.iter().collect();
+        let est_win = compute_haidou_mmr_core(
+            "me",
+            &refs,
+            &HashSet::new(),
+            &anchors,
+            0,
+            18,
+            19,
+            30,
+            Some(7.80),
+        );
+        assert!(est_win.available);
+        // Lobby baseline must resist the 5-game Bronze outliers (stays close to 2500-2650, NOT dragged to 2100!)
+        assert!(
+            est_win.lobby_baseline_score.unwrap() >= 2450,
+            "baseline should resist 5-game Bronze outlier: {:?}",
+            est_win
+        );
+        assert!(est_win.performance_delta > 0, "63% WR + 7.8 perf must add positive offset");
+        assert!(est_win.estimated_score.unwrap() > est_win.lobby_baseline_score.unwrap());
+
+        // Losing record + low perf subtracts bounded offset
+        let est_loss = compute_haidou_mmr_core(
+            "me",
+            &refs,
+            &HashSet::new(),
+            &anchors,
+            0,
+            18,
+            10,
+            30,
+            Some(6.20),
+        );
+        assert!(est_loss.performance_delta < 0);
+        assert!(est_loss.estimated_score.unwrap() < est_win.estimated_score.unwrap());
     }
 }
