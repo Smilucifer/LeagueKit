@@ -1,0 +1,184 @@
+name: Release Windows (Build & Optional SignPath Signing)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v1.0.1; leave empty for dry-run CI build only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (NSIS + Portable)
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      artifact_id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+      setup_name: ${{ steps.stage.outputs.setup_name }}
+      portable_name: ${{ steps.stage.outputs.portable_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Rust Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Read package version & tag
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $ver = $pkg.version
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag }}" }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Version=$ver Tag=$tag"
+
+      - name: Build Tauri NSIS installer & standalone executable
+        run: pnpm tauri build --bundles nsis
+
+      - name: Stage unsigned release binaries
+        id: stage
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path release-unsigned | Out-Null
+
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found in src-tauri/target/release/bundle/nsis" }
+
+          $setupName = "LeagueKit_${ver}_x64-setup.exe"
+          $portableName = "LeagueKit_${ver}_x64-portable.exe"
+
+          Copy-Item $nsis.FullName "release-unsigned/$setupName" -Force
+          Copy-Item "src-tauri/target/release/leaguekit.exe" "release-unsigned/$portableName" -Force
+
+          "setup_name=$setupName" >> $env:GITHUB_OUTPUT
+          "portable_name=$portableName" >> $env:GITHUB_OUTPUT
+          Get-ChildItem release-unsigned | Format-Table Name, Length
+
+      - name: Upload unsigned Windows artifact (for SignPath & audit trail)
+        id: upload_unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-release
+          path: release-unsigned/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign-and-publish:
+    name: Sign (SignPath) & Publish GitHub Release
+    needs: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Download unsigned artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-windows-release
+          path: release-out
+
+      - name: Submit signing request to SignPath Foundation
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.build-windows.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: release-signed
+
+      - name: Verify Authenticode signatures and replace unsigned files
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        shell: pwsh
+        run: |
+          $signedFiles = Get-ChildItem -Path release-signed -Recurse -Filter "*.exe"
+          if ($signedFiles.Count -eq 0) { throw "No signed executables returned by SignPath" }
+          foreach ($f in $signedFiles) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            Write-Host "$($f.Name): Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne "Valid") {
+              throw "Invalid Authenticode signature on $($f.Name): $($sig.Status)"
+            }
+            Copy-Item $f.FullName "release-out/$($f.Name)" -Force
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = @()
+          foreach ($f in (Get-ChildItem release-out -Filter "*.exe" | Sort-Object Name)) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            $lines += "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path "release-out/SHA256SUMS.txt" -Encoding utf8
+          Get-Content "release-out/SHA256SUMS.txt"
+
+      - name: Upload final release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-windows-release
+          path: release-out/
+          retention-days: 14
+
+      - name: Publish to GitHub Release
+        if: ${{ needs.build-windows.outputs.tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-windows.outputs.tag }}
+          VERSION: ${{ needs.build-windows.outputs.version }}
+          SIGNED: ${{ vars.SIGNPATH_ENABLED }}
+        shell: pwsh
+        run: |
+          $exists = $true
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          $sigNote = if ($env:SIGNED -eq "true") {
+            "Signed with Authenticode certificate via SignPath Foundation."
+          } else {
+            "Built from source on GitHub Actions (unsigned until SignPath Foundation approval is enabled)."
+          }
+
+          if ($exists) {
+            gh release upload $env:TAG release-out/*.exe release-out/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $env:TAG release-out/*.exe release-out/SHA256SUMS.txt `
+              --title "LeagueKit $env:TAG" `
+              --notes "LeagueKit v$env:VERSION Windows x64 Release.`n`n$sigNote"
+          }

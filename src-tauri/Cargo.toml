@@ -1,6 +1,7 @@
 [package]
 name = "leaguekit"
 version = "1.0.0"
+license = "MIT"
 description = "LeagueKit — Personal LoL KIWI & Rift Desktop Companion"
 edition = "2021"
 

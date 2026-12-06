@@ -49,3 +49,18 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 # 打包 Windows NSIS 安装包
 pnpm tauri build --bundles nsis
 ```
+
+---
+
+## 隐私与网络连接说明
+
+- 本程序**不含任何遥测、统计上报、广告或第三方用户数据收集**，所有战绩缓存与布局配置均仅保存在本地 `%APPDATA%\LeagueKit`。
+- 网络访问仅限本机回环（`127.0.0.1` 的 LCU / Live Client Data 只读接口）及公开游戏数据接口（Riot Data Dragon、腾讯 101 / gtimg 与 SGP 只读战绩查询）。
+
+---
+
+## 代码签名与许可证
+
+- 代码签名策略见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)（已接入 [`.github/workflows/release.yml`](.github/workflows/release.yml) 公开源码构建与 SignPath Foundation 免费开源签名流水线；在开源签名审批生效前，Windows 11 开启「智能应用控制（Smart App Control）」的设备可能会阻止未签名安装包运行）。
+- 本项目采用 [MIT License](LICENSE) 开源发布。
+
