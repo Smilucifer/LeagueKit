@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
+import { useOverlayHover } from "@/composables/useOverlayHover";
 import { useLiveStore } from "@/stores/live";
 import { safeListen } from "@/lib/tauri";
 import { hexValueTierClass } from "@/lib/scoreTheme";
+import PatchDeltaBadge from "@/components/PatchDeltaBadge.vue";
 import type { OcrAugmentSlot, OcrTriggerEvent } from "@/types/ipc";
 
 const { layout } = useOverlayLayout();
+const { hoveredTipId } = useOverlayHover(8);
 const liveStore = useLiveStore();
 const lastTriggerText = ref<string | null>(null);
 let unlistenTrigger: (() => void) | null = null;
@@ -21,7 +24,7 @@ onMounted(async () => {
     const ss = String(dt.getSeconds()).padStart(2, "0");
     lastTriggerText.value = ev.preview
       ? `预览响应 ${layout.value.ocrHotkey} (${hh}:${mm}:${ss})`
-      : `WinRT OCR 识别中 (${hh}:${mm}:${ss})…`;
+      : `OCR 识别中 (${hh}:${mm}:${ss})…`;
   });
   if (disposed) {
     fn1();
@@ -242,11 +245,13 @@ function goldTooltip(slot: OcrAugmentSlot): string {
 </script>
 
 <template>
-  <!-- Near-opaque Obsidian Hextech 3/4-choice HUD aligned 1:1 above native augment cards -->
-  <div
-    class="hex-hud-shell flex h-full w-full flex-col justify-between overflow-hidden rounded-2xl border border-[#d4a853]/45 bg-[#0c111b]/[0.96] px-2.5 pt-1.5 pb-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_14px_38px_rgba(0,0,0,0.84)]"
-    :style="{ opacity: safeOpacity }"
-  >
+  <!-- Outer full-HWND container: top 52.63% (1 / 1.90) is the visible Obsidian Hextech HUD bar;
+       lower 47.37% is 100% invisible click-through headroom so hover tooltips below badges never clip. -->
+  <div class="pointer-events-none flex h-full w-full flex-col bg-transparent select-none">
+    <div
+      class="hex-hud-shell flex h-[52.63%] w-full shrink-0 flex-col justify-between overflow-visible rounded-2xl border border-[#d4a853]/45 bg-[#0c111b]/[0.96] px-2.5 pt-1.5 pb-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_14px_38px_rgba(0,0,0,0.84)]"
+      :style="{ opacity: safeOpacity }"
+    >
     <!-- Top Tactical Status Ribbon (Zero Esc hint) -->
     <div class="flex h-[22px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.09] pb-1.5">
       <div class="flex min-w-0 items-center gap-1.5">
@@ -317,11 +322,11 @@ function goldTooltip(slot: OcrAugmentSlot): string {
       <div
         v-for="slot in slots"
         :key="slot.slotIndex"
-        class="relative flex min-w-0 flex-col overflow-hidden rounded-xl border"
+        class="relative flex min-w-0 flex-col overflow-visible rounded-xl border"
         :class="cardSurfaceCls(slot)"
       >
         <!-- Top 2px Rarity / Status Light Bar -->
-        <div class="h-[2px] w-full shrink-0" :class="topAccentBarCls(slot)" />
+        <div class="h-[2px] w-full shrink-0 rounded-t-xl" :class="topAccentBarCls(slot)" />
 
         <!-- Subtle Champion Gold Ambient Top Glow -->
         <div
@@ -408,18 +413,34 @@ function goldTooltip(slot: OcrAugmentSlot): string {
                 </div>
               </div>
 
-              <!-- Right Metric Cluster: S/A/B/C/D Badge + Giant Tabular Win Rate -->
+              <!-- Right Metric Cluster: S/A/B/C/D Badge + Version Delta + Giant Tabular Win Rate -->
               <div class="flex shrink-0 items-center gap-1.5">
-                <span
-                  v-if="slot.stageTier"
-                  class="flex shrink-0 items-center justify-center rounded-md border font-black leading-none"
-                  :class="[
-                    isFourCards ? 'h-[26px] w-[26px] text-[13px]' : 'h-7 w-7 text-[14px]',
-                    stageGradeCls(slot.stageTier),
-                  ]"
-                >
-                  {{ slot.stageTier }}
-                </span>
+                <div class="flex shrink-0 items-center gap-1">
+                  <span
+                    v-if="slot.stageTier"
+                    class="flex shrink-0 items-center justify-center rounded-md border font-black leading-none"
+                    :class="[
+                      isFourCards ? 'h-[26px] w-[26px] text-[13px]' : 'h-7 w-7 text-[14px]',
+                      stageGradeCls(slot.stageTier),
+                    ]"
+                  >
+                    {{ slot.stageTier }}
+                  </span>
+                  <PatchDeltaBadge
+                    :tip-id="`aug-${slot.slotIndex}-${slot.augmentId ?? 0}`"
+                    :note="liveStore.augmentPatchNote(slot.augmentId)"
+                    :patch-version="liveStore.patchNotes.patchVersion"
+                    :published-at="liveStore.patchNotes.publishedAt"
+                    :hovered-tip-id="hoveredTipId"
+                    :align="
+                      slot.slotIndex === 0
+                        ? 'left'
+                        : slot.slotIndex >= slots.length - 1
+                          ? 'right'
+                          : 'center'
+                    "
+                  />
+                </div>
 
                 <div class="num text-right leading-none">
                   <div
@@ -555,6 +576,7 @@ function goldTooltip(slot: OcrAugmentSlot): string {
           </div>
         </div>
       </div>
+    </div>
     </div>
   </div>
 </template>

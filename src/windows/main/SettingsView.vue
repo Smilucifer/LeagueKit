@@ -14,7 +14,6 @@ import {
   AlignHorizontalJustifyCenter,
   Plus,
   Trash2,
-  Download,
 } from "lucide-vue-next";
 
 type SurfaceKey = "augments" | "death" | "build" | "players" | "draft";
@@ -392,124 +391,6 @@ function removeSpecialBuildRule(idx: number) {
           </div>
         </div>
         <div v-else class="text-[12px] text-[#7c879b]">仅桌面端可执行本地 game.cfg 只读检测。</div>
-      </section>
-
-      <!-- App Version & Built-in One-Click Silent Updater -->
-      <section class="mac-card p-4">
-        <div class="mb-3 flex items-center justify-between">
-          <div class="flex items-center gap-2 text-[14px] font-semibold text-white">
-            <Download class="h-4 w-4 text-[#38bdf8]" />
-            <span>应用版本与在线更新</span>
-          </div>
-          <button
-            type="button"
-            class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 py-1 text-[12px] font-medium text-[#c7d0de] transition-colors hover:bg-white/[0.1] hover:text-white disabled:opacity-50"
-            :disabled="store.updateChecking || store.updateInstalling"
-            @click="store.checkForUpdates(false)"
-          >
-            <RefreshCw class="h-3.5 w-3.5" :class="store.updateChecking ? 'animate-spin' : ''" />
-            {{ store.updateChecking ? "检查中…" : "检查更新" }}
-          </button>
-        </div>
-
-        <div class="mac-well px-3 py-2.5 text-[12.5px]">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div class="font-medium text-white">
-                当前版本
-                <span class="num ml-1 rounded bg-white/[0.08] px-1.5 py-0.5 text-[11.5px] text-[#7dd3fc]">
-                  v{{ store.updateInfo?.currentVersion ?? store.appVersion }}
-                </span>
-                <span
-                  v-if="store.updateInfo?.updateAvailable"
-                  class="num ml-1.5 rounded border border-[#38bdf8]/40 bg-[#38bdf8]/15 px-1.5 py-0.5 text-[11.5px] font-semibold text-[#7dd3fc]"
-                >
-                  → v{{ store.updateInfo.latestVersion }}
-                </span>
-              </div>
-              <div class="mt-1 text-[11.5px] text-[#8d98ab]">
-                支持 GitHub 直连与国内加速镜像自动回退，强制 SHA-256 校验后静默覆盖并重启；战绩库、OCR 模型与布局配置全部保留。
-              </div>
-            </div>
-          </div>
-
-          <div
-            v-if="store.updateInfo?.updateAvailable"
-            class="mt-3 rounded-[10px] border border-[#38bdf8]/35 bg-[#38bdf8]/8 p-3"
-          >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="text-[12.5px] font-semibold text-[#e0f2fe]">
-                {{ store.updateInfo.releaseName || `LeagueKit v${store.updateInfo.latestVersion}` }}
-                <span
-                  v-if="store.updateInfo.setupSizeBytes > 0"
-                  class="num ml-1.5 text-[11.5px] font-normal text-[#93c5fd]"
-                >
-                  ({{ (store.updateInfo.setupSizeBytes / 1048576).toFixed(1) }} MiB)
-                </span>
-              </div>
-              <button
-                type="button"
-                class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#38bdf8]/60 bg-[#38bdf8]/25 px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:bg-[#38bdf8]/35 disabled:cursor-not-allowed disabled:opacity-50"
-                :disabled="store.updateInstalling || !store.updateInfo.expectedSha256"
-                @click="store.installUpdate"
-              >
-                <Download class="h-3.5 w-3.5" />
-                {{ store.updateInstalling ? "正在更新…" : "立即更新并重启" }}
-              </button>
-            </div>
-
-            <div
-              v-if="store.updateInfo.releaseNotes"
-              class="mt-2 max-h-28 overflow-y-auto whitespace-pre-wrap rounded-md bg-black/25 px-2.5 py-2 text-[11.5px] leading-relaxed text-[#cbd5e1]"
-            >
-              {{ store.updateInfo.releaseNotes }}
-            </div>
-
-            <div
-              v-if="!store.updateInfo.expectedSha256"
-              class="mt-2 text-[11.5px] text-[#fde68a]"
-            >
-              {{ store.updateInfo.error || "该版本缺少 SHA256SUMS.txt 校验文件，无法自动安装，请前往 GitHub Release 手动下载。" }}
-            </div>
-
-            <div v-if="store.updateProgress" class="mt-2.5">
-              <div class="flex items-center justify-between text-[11.5px] text-[#bae6fd]">
-                <span>{{ store.updateProgress.message }}</span>
-                <span v-if="store.updateProgress.stage === 'downloading'" class="num font-semibold">
-                  {{ store.updateProgress.percent }}%
-                </span>
-              </div>
-              <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                <div
-                  class="h-full rounded-full transition-all duration-200"
-                  :class="store.updateProgress.stage === 'error' ? 'bg-[#fb7185]' : 'bg-[#38bdf8]'"
-                  :style="{
-                    width:
-                      store.updateProgress.stage === 'verifying' || store.updateProgress.stage === 'installing'
-                        ? '100%'
-                        : `${store.updateProgress.percent}%`,
-                  }"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div
-            v-else-if="store.updateInfo && !store.updateInfo.error"
-            class="mt-2 flex items-center gap-1.5 text-[12px] text-[#6ee7b7]"
-          >
-            <CheckCircle2 class="h-3.5 w-3.5 shrink-0" />
-            <span>当前已是最新版本（v{{ store.updateInfo.currentVersion }}）</span>
-          </div>
-
-          <div
-            v-else-if="store.updateInfo?.error"
-            class="mt-2 flex items-center gap-1.5 text-[12px] text-[#fde68a]"
-          >
-            <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
-            <span>{{ store.updateInfo.error }}</span>
-          </div>
-        </div>
       </section>
 
       <!-- Special Augment Build-Flow Rules (e.g. Armor Crash -> Chain Vests, On-Hit Magic -> Terminus) -->

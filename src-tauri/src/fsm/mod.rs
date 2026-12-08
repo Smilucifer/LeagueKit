@@ -8,6 +8,7 @@ use crate::overlay::{self, OverlayBox, OverlayLayoutConfig, ScreenRect};
 use crate::sources::aramkit::BigDataStageSnapshot;
 use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::{self, HexDataSnapshot, HexHeroBuildDetail};
+use crate::sources::patch_notes::PatchNotesSnapshot;
 use crate::storage::MatchStorage;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,7 @@ pub struct AppRuntimeState {
     pub storage: Arc<MatchStorage>,
     pub ddragon: RwLock<Arc<DDragonCatalog>>,
     pub hex_data: RwLock<Arc<HexDataSnapshot>>,
+    pub patch_notes: RwLock<Arc<PatchNotesSnapshot>>,
     pub hero_builds: RwLock<HashMap<i64, HexHeroBuildDetail>>,
     pub live_game: RwLock<LiveGameSnapshot>,
     pub live_client: RwLock<LiveClientSnapshot>,
@@ -110,6 +112,7 @@ impl AppRuntimeState {
             storage: Arc::new(storage),
             ddragon: RwLock::new(Arc::new(DDragonCatalog::default())),
             hex_data: RwLock::new(Arc::new(HexDataSnapshot::default())),
+            patch_notes: RwLock::new(Arc::new(PatchNotesSnapshot::default())),
             hero_builds: RwLock::new(HashMap::new()),
             live_game: RwLock::new(LiveGameSnapshot::default()),
             live_client: RwLock::new(LiveClientSnapshot::default()),
@@ -928,6 +931,8 @@ pub fn spawn_fsm_loop(
         let auto_probe_inflight = Arc::new(AtomicBool::new(false));
         let mut last_draft_ocr_at: Option<Instant> = None;
         let draft_ocr_inflight = Arc::new(AtomicBool::new(false));
+        let mut last_cursor_by_surface: HashMap<&'static str, overlay::OverlayCursorEvent> =
+            HashMap::new();
 
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
@@ -1658,6 +1663,28 @@ pub fn spawn_fsm_loop(
                     _ => {
                         tracker.hide_all(&app);
                     }
+                }
+            }
+
+            // Sample read-only cursor coordinates ONLY for visible hover-enabled click-through overlays
+            for hover_label in ["overlay-draft", "overlay-augments"] {
+                if visible_surfaces.iter().any(|s| s == hover_label) {
+                    if let Some(cur) = overlay::sample_cursor_in_overlay(&app, hover_label) {
+                        if last_cursor_by_surface.get(hover_label) != Some(&cur) {
+                            last_cursor_by_surface.insert(hover_label, cur);
+                            let _ = app.emit_to(hover_label, "overlay:cursor", cur);
+                        }
+                    }
+                } else if last_cursor_by_surface.remove(hover_label).is_some() {
+                    let _ = app.emit_to(
+                        hover_label,
+                        "overlay:cursor",
+                        overlay::OverlayCursorEvent {
+                            inside: false,
+                            nx: -1.0,
+                            ny: -1.0,
+                        },
+                    );
                 }
             }
 

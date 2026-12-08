@@ -1,8 +1,10 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 import pkg from "../../package.json";
+import localChangelog from "@/data/changelog.json";
 import { isTauriRuntime, safeInvoke, safeListen } from "@/lib/tauri";
 import type {
+  ChangelogEntry,
   ConnectionSnapshot,
   HotkeyBindStatus,
   HotkeyProbeItem,
@@ -79,6 +81,8 @@ export const useAppStore = defineStore("app", () => {
   const updateChecking = ref(false);
   const updateInstalling = ref(false);
   const updateProgress = ref<UpdateProgressEvent | null>(null);
+  const updateModalOpen = ref(false);
+  const changelog = ref<ChangelogEntry[]>(localChangelog as ChangelogEntry[]);
   const windowMode = ref<WindowModeCheck | null>(null);
   const layout = ref<OverlayLayoutConfig>(structuredClone(DEFAULT_LAYOUT));
   const savedLayoutJson = ref<string>(JSON.stringify(DEFAULT_LAYOUT));
@@ -247,6 +251,14 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  async function openUpdateModal() {
+    updateModalOpen.value = true;
+    const remote = await safeInvoke<ChangelogEntry[] | null>("get_remote_changelog");
+    if (remote && remote.length > 0) {
+      changelog.value = remote;
+    }
+  }
+
   async function bootstrap() {
     if (initialized) return;
     initialized = true;
@@ -266,6 +278,11 @@ export const useAppStore = defineStore("app", () => {
       }),
       safeListen<UpdateCheckResult>("updater:available", (payload) => {
         updateInfo.value = payload;
+        void safeInvoke<ChangelogEntry[] | null>("get_remote_changelog").then((remote) => {
+          if (remote && remote.length > 0) {
+            changelog.value = remote;
+          }
+        });
       }),
       safeListen<UpdateProgressEvent>("updater:progress", (payload) => {
         updateProgress.value = payload;
@@ -300,6 +317,8 @@ export const useAppStore = defineStore("app", () => {
     updateChecking,
     updateInstalling,
     updateProgress,
+    updateModalOpen,
+    changelog,
     windowMode,
     layout,
     savedLayoutJson,
@@ -310,6 +329,7 @@ export const useAppStore = defineStore("app", () => {
     probeHotkeys,
     checkWindowMode,
     checkForUpdates,
+    openUpdateModal,
     installUpdate,
     saveLayout,
     revertUnsavedLayout,

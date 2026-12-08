@@ -19,6 +19,30 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const GITHUB_RELEASE_LATEST_API: &str =
     "https://api.github.com/repos/Smilucifer/LeagueKit/releases/latest";
+const GITHUB_CHANGELOG_RAW_URL: &str =
+    "https://raw.githubusercontent.com/Smilucifer/LeagueKit/main/src/data/changelog.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangelogEntry {
+    pub version: String,
+    pub date: String,
+    pub highlights: Vec<String>,
+}
+
+/// Fetch the standalone concise `changelog.json` from GitHub (with CN mirror fallback)
+/// so users upgrading to a newer version see its brief highlights before installing.
+pub async fn fetch_remote_changelog(client: &reqwest::Client) -> Option<Vec<ChangelogEntry>> {
+    let text = fetch_text_with_mirrors(client, GITHUB_CHANGELOG_RAW_URL)
+        .await
+        .ok()?;
+    let entries: Vec<ChangelogEntry> = serde_json::from_str(&text).ok()?;
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
 
 /// Ordered download mirrors for release assets (direct GitHub first, then CN acceleration proxies).
 /// Every downloaded file is strictly verified against the official SHA-256 hash before execution.

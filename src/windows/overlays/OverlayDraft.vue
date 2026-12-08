@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
+import { useOverlayHover } from "@/composables/useOverlayHover";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
 import { aggregateScoreColor, formatAggregateScore, tierBadge } from "@/lib/scoreTheme";
+import PatchDeltaBadge from "@/components/PatchDeltaBadge.vue";
 import type { HexHeroRankRow, LivePlayerCard } from "@/types/ipc";
 
 const { layout } = useOverlayLayout();
+const { hoveredTipId } = useOverlayHover(8);
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
 
@@ -315,11 +318,12 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
             v-if="card.championId > 0"
             class="absolute flex items-center justify-between gap-2 rounded-xl border px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.78)]"
             :style="cardBadgeStyle(card.slotIndex, offeredCardsInOrder.length)"
-            :class="
+            :class="[
               card.championId === bestOfferedChampId
                 ? 'border-[#f5c97a]/90 bg-[#1a150b]/[0.96] ring-1 ring-[#f5c97a]/50'
-                : 'border-white/20 bg-[#0c111b]/[0.95]'
-            "
+                : 'border-white/20 bg-[#0c111b]/[0.95]',
+              hoveredTipId === `draft-pre-${card.slotIndex}-${card.championId}` ? 'z-50' : 'z-10',
+            ]"
           >
             <div class="flex items-center gap-2">
               <span
@@ -336,6 +340,20 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
                   >
                     {{ card.winRate !== null ? (card.winRate * 100).toFixed(1) + "%" : "—" }}
                   </span>
+                  <PatchDeltaBadge
+                    :tip-id="`draft-pre-${card.slotIndex}-${card.championId}`"
+                    :note="liveStore.championPatchNote(card.championId)"
+                    :patch-version="liveStore.patchNotes.patchVersion"
+                    :published-at="liveStore.patchNotes.publishedAt"
+                    :hovered-tip-id="hoveredTipId"
+                    :align="
+                      card.slotIndex === 0
+                        ? 'left'
+                        : card.slotIndex >= offeredCardsInOrder.length - 1
+                          ? 'right'
+                          : 'center'
+                    "
+                  />
                 </div>
                 <div class="num mt-0.5 text-[10.5px] text-[#94a3b8]">
                   {{ isKiwi ? "海斗胜率" : "乱斗胜率" }}
@@ -361,11 +379,12 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
             v-if="h.championId > 0"
             class="absolute flex flex-col items-center justify-center rounded-lg border px-1 py-1 shadow-[0_6px_18px_rgba(0,0,0,0.82)] backdrop-blur-md"
             :style="benchSlotBadgeStyle(h.slotIndex)"
-            :class="
+            :class="[
               h.championId === bestBenchId
                 ? 'border-[#f5c97a]/90 bg-[#1e170b]/95 ring-1 ring-[#f5c97a]/55'
-                : 'border-white/20 bg-[#090e17]/94'
-            "
+                : 'border-white/20 bg-[#090e17]/94',
+              hoveredTipId === `draft-bench-${h.slotIndex}-${h.championId}` ? 'z-50' : 'z-10',
+            ]"
           >
             <div class="flex items-center gap-1 leading-none">
               <span
@@ -380,6 +399,15 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               >
                 ★
               </span>
+              <PatchDeltaBadge
+                :tip-id="`draft-bench-${h.slotIndex}-${h.championId}`"
+                :note="liveStore.championPatchNote(h.championId)"
+                :patch-version="liveStore.patchNotes.patchVersion"
+                :published-at="liveStore.patchNotes.publishedAt"
+                :hovered-tip-id="hoveredTipId"
+                size="sm"
+                :align="h.slotIndex <= 1 ? 'left' : h.slotIndex >= 8 ? 'right' : 'center'"
+              />
             </div>
             <span
               class="num mt-1 text-[13.5px] font-black leading-none tracking-tight"
@@ -424,6 +452,15 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
             >
               {{ localChampView.winRate !== null ? (localChampView.winRate * 100).toFixed(1) + "%" : "—" }}
             </span>
+            <PatchDeltaBadge
+              :tip-id="`draft-local-${localChampView.championId}`"
+              :note="liveStore.championPatchNote(localChampView.championId)"
+              :patch-version="liveStore.patchNotes.patchVersion"
+              :published-at="liveStore.patchNotes.publishedAt"
+              :hovered-tip-id="hoveredTipId"
+              align="left"
+              placement="top"
+            />
           </div>
         </div>
 

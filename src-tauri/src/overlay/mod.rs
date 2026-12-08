@@ -362,6 +362,72 @@ pub fn compute_overlay_rect(anchor: ScreenRect, norm: &OverlayBox) -> ScreenRect
     ScreenRect { x, y, width: w, height: h }
 }
 
+/// Transparent downward headroom multiplier for `overlay-augments` so hover tooltips below
+/// the card bar render without clipping while keeping the lower area 100% invisible & click-through.
+pub const AUGMENTS_TOOLTIP_PAD_RATIO: f64 = 1.90;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayCursorEvent {
+    pub inside: bool,
+    /// Normalized cursor X in `[0.0, 1.0]` inside the overlay window rect.
+    pub nx: f64,
+    /// Normalized cursor Y in `[0.0, 1.0]` inside the overlay window rect.
+    pub ny: f64,
+}
+
+/// Read-only Win32 cursor sampler for click-through overlays (`WS_EX_TRANSPARENT`).
+/// Allows rich hover tooltips over small buff/nerf badges without ever intercepting mouse clicks.
+#[cfg(windows)]
+pub fn sample_cursor_in_overlay(app: &AppHandle, label: &str) -> Option<OverlayCursorEvent> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+
+    let win = app.get_webview_window(label)?;
+    let hwnd = win.hwnd().ok()?;
+    let raw = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(raw, &mut rect) == 0 {
+            return None;
+        }
+        let w = (rect.right - rect.left) as f64;
+        let h = (rect.bottom - rect.top) as f64;
+        if w < 16.0 || h < 16.0 || rect.left <= OFF_SCREEN_COORD / 2 {
+            return Some(OverlayCursorEvent {
+                inside: false,
+                nx: -1.0,
+                ny: -1.0,
+            });
+        }
+        let inside = pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom;
+        if !inside {
+            return Some(OverlayCursorEvent {
+                inside: false,
+                nx: -1.0,
+                ny: -1.0,
+            });
+        }
+        // Quantize to 0.002 (~3.8px on 1080p) so micro-jitter doesn't flood IPC
+        let q = |v: f64| (v.clamp(0.0, 1.0) * 500.0).round() / 500.0;
+        Some(OverlayCursorEvent {
+            inside: true,
+            nx: q((pt.x - rect.left) as f64 / w),
+            ny: q((pt.y - rect.top) as f64 / h),
+        })
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sample_cursor_in_overlay(_app: &AppHandle, _label: &str) -> Option<OverlayCursorEvent> {
+    None
+}
+
 pub fn position_and_show_overlay(
     app: &AppHandle,
     label: &str,
@@ -375,7 +441,10 @@ pub fn position_and_show_overlay(
     let Some(win) = app.get_webview_window(label) else {
         return false;
     };
-    let rect = compute_overlay_rect(anchor, norm);
+    let mut rect = compute_overlay_rect(anchor, norm);
+    if label == "overlay-augments" {
+        rect.height = ((rect.height as f64) * AUGMENTS_TOOLTIP_PAD_RATIO).round() as i32;
+    }
 
     let _ = win.set_ignore_cursor_events(true);
     apply_win32_overlay_styles(&win);

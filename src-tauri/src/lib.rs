@@ -221,6 +221,34 @@ async fn get_hex_data(
 }
 
 #[tauri::command]
+async fn get_patch_notes(
+    state: State<'_, ManagedState>,
+    force_refresh: Option<bool>,
+) -> Result<sources::patch_notes::PatchNotesSnapshot, String> {
+    let force = force_refresh.unwrap_or(false);
+    if !force {
+        let cur = Arc::clone(&*state.0.patch_notes.read().await);
+        if !cur.patch_version.is_empty() && (!cur.champions.is_empty() || !cur.augments.is_empty()) {
+            return Ok((*cur).clone());
+        }
+    }
+    let dd = Arc::clone(&*state.0.ddragon.read().await);
+    let hex = Arc::clone(&*state.0.hex_data.read().await);
+    let snap = sources::patch_notes::load_or_fetch_patch_notes(
+        &state.0.sgp_http,
+        &dd,
+        &hex.catalog,
+        force,
+    )
+    .await;
+    if !snap.champions.is_empty() || !snap.augments.is_empty() {
+        let mut guard = state.0.patch_notes.write().await;
+        *guard = Arc::new(snap.clone());
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
 async fn sync_player_matches(
     state: State<'_, ManagedState>,
     puuid: String,
@@ -390,6 +418,13 @@ async fn check_app_update(
     state: State<'_, ManagedState>,
 ) -> Result<updater::UpdateCheckResult, String> {
     Ok(updater::check_for_updates(&state.0.hex_http).await)
+}
+
+#[tauri::command]
+async fn get_remote_changelog(
+    state: State<'_, ManagedState>,
+) -> Result<Option<Vec<updater::ChangelogEntry>>, String> {
+    Ok(updater::fetch_remote_changelog(&state.0.hex_http).await)
 }
 
 #[tauri::command]
@@ -632,6 +667,36 @@ pub fn run() {
             }
             {
                 let st = Arc::clone(&runtime_for_setup);
+                let ah = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    // Wait up to 8s for DDragon + 101 catalog to be populated so Chinese names map cleanly to IDs
+                    for _ in 0..32 {
+                        let dd_ready = !st.ddragon.read().await.champions.is_empty();
+                        let hex_ready = !st.hex_data.read().await.catalog.is_empty();
+                        if dd_ready && hex_ready {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    let dd = Arc::clone(&*st.ddragon.read().await);
+                    let hex = Arc::clone(&*st.hex_data.read().await);
+                    let snap = sources::patch_notes::load_or_fetch_patch_notes(
+                        &st.sgp_http,
+                        &dd,
+                        &hex.catalog,
+                        false,
+                    )
+                    .await;
+                    if !snap.champions.is_empty() || !snap.augments.is_empty() {
+                        let mut guard = st.patch_notes.write().await;
+                        *guard = Arc::new(snap.clone());
+                        drop(guard);
+                        let _ = ah.emit("patchnotes:ready", &snap);
+                    }
+                });
+            }
+            {
+                let st = Arc::clone(&runtime_for_setup);
                 tauri::async_runtime::spawn(async move {
                     let bd_stages =
                         sources::aramkit::load_or_fetch_bigdata_stages(&st.hex_http, false).await;
@@ -696,6 +761,7 @@ pub fn run() {
             hide_all_overlays,
             get_ddragon_meta,
             get_hex_data,
+            get_patch_notes,
             sync_player_matches,
             get_match_timeline,
             lookup_summoner,
@@ -707,6 +773,7 @@ pub fn run() {
             get_last_ocr_result,
             get_ocr_engine_status,
             check_app_update,
+            get_remote_changelog,
             install_app_update,
             trigger_augment_ocr,
             toggle_picked_augment,

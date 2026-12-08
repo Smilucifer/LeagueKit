@@ -24,6 +24,7 @@ import MatchHistoryView from "./MatchHistoryView.vue";
 import OngoingGameView from "./OngoingGameView.vue";
 import HexDataView from "./HexDataView.vue";
 import SettingsView from "./SettingsView.vue";
+import UpdateModal from "@/components/UpdateModal.vue";
 
 const store = useAppStore();
 const matchesStore = useMatchesStore();
@@ -341,21 +342,6 @@ async function onSearchSubmit() {
           </span>
 
           <button
-            v-if="store.inTauri && store.updateInfo?.updateAvailable"
-            type="button"
-            class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-[#38bdf8]/45 bg-[#38bdf8]/15 px-2.5 text-[11px] font-semibold text-[#7dd3fc] transition-colors hover:bg-[#38bdf8]/25"
-            :title="`发现新版本 v${store.updateInfo.latestVersion}，前往设置页一键静默更新`"
-            @click="store.activeTab = 'settings'"
-          >
-            <Download class="h-3.5 w-3.5" />
-            {{
-              store.updateInstalling && store.updateProgress
-                ? `更新中 ${store.updateProgress.percent}%`
-                : `新版本 v${store.updateInfo.latestVersion}`
-            }}
-          </button>
-
-          <button
             v-if="store.inTauri && store.hotkeyStatus?.riotElevated && !store.hotkeyStatus?.selfElevated"
             type="button"
             class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-[#f5c97a]/55 bg-[#f5c97a]/15 px-2.5 text-[11px] font-semibold text-[#fde68a] transition-colors hover:bg-[#f5c97a]/25"
@@ -398,8 +384,25 @@ async function onSearchSubmit() {
             刷新
           </button>
 
-          <!-- Windows Standard Top-Right Window Controls (Minimize / Maximize / Close) -->
+          <!-- Windows Standard Top-Right Window Controls (Update button immediately left of Minimize when available) -->
           <span class="ml-1 h-4 w-px bg-white/10" />
+          <button
+            v-if="store.inTauri && store.updateInfo?.updateAvailable"
+            type="button"
+            class="inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-lg border border-[#38bdf8]/55 bg-gradient-to-br from-[#38bdf8]/25 to-[#0ea5e9]/15 px-2.5 text-[11.5px] font-bold text-[#e0f2fe] shadow-[0_0_14px_rgba(56,189,248,0.22)] transition-colors hover:from-[#38bdf8]/35 hover:to-[#0ea5e9]/25"
+            :title="`发现新版本 v${store.updateInfo.latestVersion}，点击查看更新记录并更新`"
+            @click="store.openUpdateModal"
+          >
+            <span class="h-[7px] w-[7px] rounded-full bg-[#38bdf8] shadow-[0_0_0_3px_rgba(56,189,248,0.28)]" />
+            <Download class="h-3.5 w-3.5 text-[#7dd3fc]" />
+            <span>
+              {{
+                store.updateInstalling && store.updateProgress
+                  ? `更新中 ${store.updateProgress.percent}%`
+                  : `更新 v${store.updateInfo.latestVersion}`
+              }}
+            </span>
+          </button>
           <div class="flex h-12 items-stretch">
             <button
               type="button"
@@ -459,5 +462,7 @@ async function onSearchSubmit() {
         <SettingsView v-else />
       </main>
     </div>
+
+    <UpdateModal />
   </div>
 </template>

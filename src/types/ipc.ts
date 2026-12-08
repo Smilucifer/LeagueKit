@@ -97,6 +97,42 @@ export interface UpdateProgressEvent {
   message: string;
 }
 
+export interface ChangelogEntry {
+  version: string;
+  date: string;
+  highlights: string[];
+}
+
+export type BalanceDirection = "buff" | "nerf" | "adjust";
+
+export interface PatchChangeLine {
+  scope: string;
+  text: string;
+  direction: BalanceDirection;
+}
+
+export interface EntityPatchNote {
+  name: string;
+  direction: BalanceDirection;
+  changes: PatchChangeLine[];
+}
+
+export interface PatchNotesSnapshot {
+  patchVersion: string;
+  patchTitle: string;
+  publishedAt: string;
+  sourceUrl: string;
+  fetchedAtMs: number;
+  champions: Record<string, EntityPatchNote>;
+  augments: Record<string, EntityPatchNote>;
+}
+
+export interface OverlayCursorEvent {
+  inside: boolean;
+  nx: number;
+  ny: number;
+}
+
 export interface WindowModeCheck {
   found: boolean;
   configPath: string | null;

@@ -2,11 +2,23 @@ import { defineStore } from "pinia";
 import { computed, markRaw, ref, shallowRef } from "vue";
 import { safeInvoke, safeListen } from "@/lib/tauri";
 import type {
+  EntityPatchNote,
   HexHeroBuildDetail,
   LiveClientSnapshot,
   LiveGameSnapshot,
   OcrAugmentResultEvent,
+  PatchNotesSnapshot,
 } from "@/types/ipc";
+
+const EMPTY_PATCH_NOTES: PatchNotesSnapshot = {
+  patchVersion: "",
+  patchTitle: "",
+  publishedAt: "",
+  sourceUrl: "",
+  fetchedAtMs: 0,
+  champions: {},
+  augments: {},
+};
 
 const EMPTY_LIVE_GAME: LiveGameSnapshot = {
   phase: "None",
@@ -52,6 +64,7 @@ export const useLiveStore = defineStore("live", () => {
   const client = shallowRef<LiveClientSnapshot>(markRaw({ ...EMPTY_LIVE_CLIENT }));
   const heroBuild = shallowRef<HexHeroBuildDetail | null>(null);
   const ocrResult = shallowRef<OcrAugmentResultEvent | null>(null);
+  const patchNotes = shallowRef<PatchNotesSnapshot>(markRaw({ ...EMPTY_PATCH_NOTES }));
   const refreshing = ref(false);
 
   /** Unified myTeam / enemyTeam getters (handles myTeamId === 0 fallback cleanly). */
@@ -102,14 +115,23 @@ export const useLiveStore = defineStore("live", () => {
           ocrClearedAtMs = Date.now();
           ocrResult.value = null;
         }),
+        safeListen<PatchNotesSnapshot>("patchnotes:ready", (snap) => {
+          if (snap && snap.patchVersion) {
+            patchNotes.value = markRaw(snap);
+          }
+        }),
       ]);
       unlisteners = fns.filter((fn): fn is () => void => typeof fn === "function");
 
-      const [g, c, ocr] = await Promise.all([
+      const [g, c, ocr, pn] = await Promise.all([
         safeInvoke<LiveGameSnapshot>("get_live_game_snapshot"),
         safeInvoke<LiveClientSnapshot>("get_live_client_snapshot"),
         safeInvoke<OcrAugmentResultEvent | null>("get_last_ocr_result"),
+        safeInvoke<PatchNotesSnapshot>("get_patch_notes", { forceRefresh: false }),
       ]);
+      if (pn && pn.patchVersion) {
+        patchNotes.value = markRaw(pn);
+      }
       if (g && g.updatedAtMs >= game.value.updatedAtMs) {
         game.value = markRaw(g);
         syncHeroBuildWithSnapshot(g);
@@ -176,15 +198,28 @@ export const useLiveStore = defineStore("live", () => {
     await safeInvoke<number>("set_augment_round", { round });
   }
 
+  function championPatchNote(championId: number): EntityPatchNote | null {
+    if (!championId || championId <= 0) return null;
+    return patchNotes.value.champions[String(championId)] ?? null;
+  }
+
+  function augmentPatchNote(augmentId: number | null | undefined): EntityPatchNote | null {
+    if (!augmentId || augmentId <= 0) return null;
+    return patchNotes.value.augments[String(augmentId)] ?? null;
+  }
+
   return {
     game,
     client,
     heroBuild,
     ocrResult,
+    patchNotes,
     refreshing,
     isMyRed,
     myTeam,
     enemyTeam,
+    championPatchNote,
+    augmentPatchNote,
     bootstrap,
     dispose,
     refreshNow,
