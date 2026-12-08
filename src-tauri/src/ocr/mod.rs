@@ -1,8 +1,13 @@
-//! Native Rust WinRT `Windows.Media.Ocr` + Win32 GDI screen-crop augment recognizer.
+//! Dual-engine screen-crop augment & champion card recognizer:
+//! 1. Primary: Pure-Rust PaddleOCR v4 ONNX (`tract-onnx`) + adaptive white-text title bbox.
+//! 2. Secondary: Official `large_Icon` tight-bbox 32x32 NCC recovery for weak/missed slots.
+//! 3. Fallback: Upgraded WinRT `Windows.Media.Ocr` (contrast-inverted black-on-white + border padding).
 //!
-//! Zero PowerShell child processes, zero temporary image files, zero memory reading.
+//! Zero Python/PowerShell child processes, zero temporary image files, zero memory reading.
 //! Anchors strictly to `RiotWindowClass` physical client area -> centered 16:9 safe box.
 
+pub mod icon_match;
+pub mod paddle;
 pub mod tactics;
 
 use crate::lcu::now_ms;
@@ -17,22 +22,59 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+/// Raw 32-bit BGRA image buffer captured via GDI `BitBlt` or decoded from test screenshots.
+#[derive(Debug, Clone)]
+pub struct BgraImage {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
+}
+
+impl BgraImage {
+    pub fn crop_subrect(&self, x: usize, y: usize, w: usize, h: usize) -> Self {
+        let x0 = x.min(self.width);
+        let y0 = y.min(self.height);
+        let cw = w.min(self.width.saturating_sub(x0));
+        let ch = h.min(self.height.saturating_sub(y0));
+        if cw == 0 || ch == 0 || self.data.len() < self.width * self.height * 4 {
+            return Self {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            };
+        }
+        let mut out = vec![0u8; cw * ch * 4];
+        for row in 0..ch {
+            let src_off = ((y0 + row) * self.width + x0) * 4;
+            let dst_off = row * cw * 4;
+            out[dst_off..dst_off + cw * 4]
+                .copy_from_slice(&self.data[src_off..src_off + cw * 4]);
+        }
+        Self {
+            width: cw,
+            height: ch,
+            data: out,
+        }
+    }
+}
+
 /// Verified 16:9 normalized crop boxes for the 3 KIWI augment card titles.
 /// Live 1440p/1080p pixel measurement: title text sits at 434..453/1080 (0.402..0.419),
 /// dark gap at 454..463/1080, and category tag pills (e.g. "速度 复原力") start at 464/1080 (0.430).
-/// Cropping 425..461/1080 gives headroom above titles while cleanly excluding tag pills below.
+/// Cropping 418..462/1080 gives generous headroom above titles for adaptive white-text bbox extraction
+/// while staying strictly above the category tag pills below.
 const AUGMENT_CROP_NORM: [(f64, f64, f64, f64); 3] = [
-    (458.0 / 1920.0, 425.0 / 1080.0, 268.0 / 1920.0, 36.0 / 1080.0),
-    (826.0 / 1920.0, 425.0 / 1080.0, 268.0 / 1920.0, 36.0 / 1080.0),
-    (1195.0 / 1920.0, 425.0 / 1080.0, 268.0 / 1920.0, 36.0 / 1080.0),
+    (458.0 / 1920.0, 418.0 / 1080.0, 268.0 / 1920.0, 44.0 / 1080.0),
+    (826.0 / 1920.0, 418.0 / 1080.0, 268.0 / 1920.0, 44.0 / 1080.0),
+    (1195.0 / 1920.0, 418.0 / 1080.0, 268.0 / 1920.0, 44.0 / 1080.0),
 ];
 
 /// Normalized 16:9 crop boxes for 4-choice KIWI augment encounters (4 cards centered symmetrically).
 const AUGMENT_CROP_NORM_4: [(f64, f64, f64, f64); 4] = [
-    (284.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
-    (646.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
-    (1018.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
-    (1380.0 / 1920.0, 425.0 / 1080.0, 256.0 / 1920.0, 36.0 / 1080.0),
+    (284.0 / 1920.0, 418.0 / 1080.0, 256.0 / 1920.0, 44.0 / 1080.0),
+    (646.0 / 1920.0, 418.0 / 1080.0, 256.0 / 1920.0, 44.0 / 1080.0),
+    (1018.0 / 1920.0, 418.0 / 1080.0, 256.0 / 1920.0, 44.0 / 1080.0),
+    (1380.0 / 1920.0, 418.0 / 1080.0, 256.0 / 1920.0, 44.0 / 1080.0),
 ];
 
 /// Verified from live 1920x1080 Riot Client screenshots of ARAM/KIWI «选择你的英雄» Champion Cards:
@@ -163,6 +205,252 @@ fn augment_bonus_crop_rects(game_rect: ScreenRect, card_count: usize) -> Vec<Scr
             height: ((safe.height as f64) * 0.305).round().max(24.0) as i32,
         })
         .collect()
+}
+
+/// Compute centered card silhouette icon crop rectangles above each title box (1080p verified:
+/// icon sits at y=240..382/1080 inside the dark card interior; box covers 226..398/1080 x 188/1920
+/// with comfortable margin while staying strictly inside the silver/gold card frame).
+pub fn augment_icon_crop_rects(game_rect: ScreenRect, card_count: usize) -> Vec<ScreenRect> {
+    let norms: &[(f64, f64, f64, f64)] = if card_count == 4 {
+        &AUGMENT_CROP_NORM_4
+    } else {
+        &AUGMENT_CROP_NORM
+    };
+    let safe = game_rect.centered_16_9_safe_box();
+    let icon_w_norm = 188.0 / 1920.0;
+    let icon_y_norm = 226.0 / 1080.0;
+    let icon_h_norm = 172.0 / 1080.0;
+    norms
+        .iter()
+        .map(|&(nx, _ny, nw, _nh)| {
+            let cx = nx + nw * 0.5;
+            let ix = (cx - icon_w_norm * 0.5).clamp(0.0, 1.0 - icon_w_norm);
+            ScreenRect {
+                x: safe.x + ((safe.width as f64) * ix).round() as i32,
+                y: safe.y + ((safe.height as f64) * icon_y_norm).round() as i32,
+                width: ((safe.width as f64) * icon_w_norm).round().max(24.0) as i32,
+                height: ((safe.height as f64) * icon_h_norm).round().max(24.0) as i32,
+            }
+        })
+        .collect()
+}
+
+/// Adaptive white-text title line bounding-box extractor:
+/// - Scans inside the inner horizontal band (trimming outer 5% left/right edges so gold/silver
+///   card frames never leak in as bogus leading/trailing glyphs).
+/// - Locates the primary bright-white title row band and tight horizontal text span, stopping at
+///   any dark horizontal gap so category tag pills below never merge into the title.
+/// - Returns a cleanly padded `BgraImage` framed specifically for `h = 48` PaddleOCR / WinRT OCR.
+pub fn extract_adaptive_title_crop(img: &BgraImage) -> BgraImage {
+    if img.width < 24 || img.height < 12 || img.data.len() < img.width * img.height * 4 {
+        return img.clone();
+    }
+
+    let margin_x = (img.width / 20).max(2); // exclude outer 5% card-border edges
+    let x_scan_start = margin_x;
+    let x_scan_end = img.width.saturating_sub(margin_x);
+    if x_scan_end <= x_scan_start + 12 {
+        return img.clone();
+    }
+
+    let is_title_pixel = |b: u8, g: u8, r: u8| -> bool {
+        let min_c = r.min(g).min(b);
+        let max_c = r.max(g).max(b);
+        let diff = max_c - min_c;
+        // Crisp white/cream title glyphs on dark card background
+        (min_c >= 150 && diff <= 68) || (max_c >= 205 && min_c >= 130 && diff <= 85)
+    };
+
+    let mut row_counts = vec![0usize; img.height];
+    for (y, row_cnt) in row_counts.iter_mut().enumerate() {
+        let mut cnt = 0usize;
+        for x in x_scan_start..x_scan_end {
+            let i = (y * img.width + x) * 4;
+            if is_title_pixel(img.data[i], img.data[i + 1], img.data[i + 2]) {
+                cnt += 1;
+            }
+        }
+        *row_cnt = cnt;
+    }
+
+    // Collect contiguous vertical bands (allowing a 1px horizontal stroke gap inside a glyph line)
+    let min_row_px = 3usize;
+    let mut bands: Vec<(usize, usize, usize)> = Vec::new(); // (y0, y1_inclusive, total_px)
+    let mut y = 0usize;
+    while y < img.height {
+        if row_counts[y] >= min_row_px {
+            let start = y;
+            let mut end = y;
+            let mut total = row_counts[y];
+            y += 1;
+            while y < img.height {
+                if row_counts[y] >= min_row_px {
+                    end = y;
+                    total += row_counts[y];
+                    y += 1;
+                } else if y + 1 < img.height && row_counts[y + 1] >= min_row_px {
+                    end = y + 1;
+                    total += row_counts[y] + row_counts[y + 1];
+                    y += 2;
+                } else {
+                    break;
+                }
+            }
+            let bh = end - start + 1;
+            if bh >= 5 && total >= 25 {
+                bands.push((start, end, total));
+            }
+        } else {
+            y += 1;
+        }
+    }
+
+    if bands.is_empty() {
+        // Fallback: still trim outer 4% border edges so card borders don't pollute OCR
+        return img.crop_subrect(
+            x_scan_start,
+            0,
+            x_scan_end - x_scan_start,
+            img.height,
+        );
+    }
+
+    // Pick the primary title band: highest-density band among the top bands
+    // (if the topmost band is already strong >= 45% of peak total, prefer topmost so tag pills below never win)
+    let max_total = bands.iter().map(|b| b.2).max().unwrap_or(1);
+    let chosen = bands
+        .iter()
+        .copied()
+        .find(|b| b.2 * 100 >= max_total * 45)
+        .unwrap_or(bands[0]);
+    let (y0, y1, _) = chosen;
+    let band_h = y1 - y0 + 1;
+
+    // Horizontal column projection strictly within the chosen title row band
+    let mut col_counts = vec![0usize; img.width];
+    for (x, col_cnt) in col_counts
+        .iter_mut()
+        .enumerate()
+        .take(x_scan_end)
+        .skip(x_scan_start)
+    {
+        let mut cnt = 0usize;
+        for row in y0..=y1 {
+            let i = (row * img.width + x) * 4;
+            if is_title_pixel(img.data[i], img.data[i + 1], img.data[i + 2]) {
+                cnt += 1;
+            }
+        }
+        *col_cnt = cnt;
+    }
+
+    // Ignore isolated 1px speckles when finding tight horizontal extent
+    let mut x_min = x_scan_end;
+    let mut x_max = x_scan_start;
+    for (x, &cnt) in col_counts
+        .iter()
+        .enumerate()
+        .take(x_scan_end)
+        .skip(x_scan_start)
+    {
+        if cnt >= 2 {
+            x_min = x_min.min(x);
+            x_max = x_max.max(x);
+        }
+    }
+    if x_min >= x_max || (x_max - x_min + 1) < 8 {
+        return img.crop_subrect(
+            x_scan_start,
+            0,
+            x_scan_end - x_scan_start,
+            img.height,
+        );
+    }
+
+    let pad_y = (band_h / 3).max(4);
+    let pad_x = (band_h / 2).max(10);
+    let cx0 = x_min.saturating_sub(pad_x).max(x_scan_start);
+    let cx1 = (x_max + 1 + pad_x).min(x_scan_end);
+    let cy0 = y0.saturating_sub(pad_y);
+    let cy1 = (y1 + 1 + pad_y).min(img.height);
+
+    img.crop_subrect(cx0, cy0, cx1 - cx0, cy1 - cy0)
+}
+
+/// Upgrade raw BGRA capture for WinRT OCR fallback / multi-line bonus body OCR:
+/// - 2x bilinear upscale for sharp CJK strokes.
+/// - Dark-to-light contrast inversion (bright white/colored game text -> crisp dark ink on pure white).
+/// - White border padding (`20px` titles, `16px` bonus paragraphs) which WinRT OCR needs to avoid dropping edge chars.
+#[cfg(any(windows, test))]
+fn preprocess_bgra_for_winrt(img: &BgraImage, is_title: bool) -> (Vec<u8>, i32, i32) {
+    let wu = img.width.max(1);
+    let hu = img.height.max(1);
+    let scale = 2usize;
+    let scaled_w = wu * scale;
+    let scaled_h = hu * scale;
+    let pad = if is_title { 20usize } else { 16usize };
+    let out_w = scaled_w + pad * 2;
+    let out_h = scaled_h + pad * 2;
+
+    // Pure white opaque background (BGRA = 255, 255, 255, 255)
+    let mut dst = vec![255u8; out_w * out_h * 4];
+    if img.data.len() < wu * hu * 4 {
+        return (dst, out_w as i32, out_h as i32);
+    }
+
+    for oy in 0..scaled_h {
+        let fy = oy as f32 * 0.5;
+        let y0 = (fy.floor() as usize).min(hu - 1);
+        let y1 = (y0 + 1).min(hu - 1);
+        let wy = fy - y0 as f32;
+        let dy = oy + pad;
+
+        for ox in 0..scaled_w {
+            let fx = ox as f32 * 0.5;
+            let x0 = (fx.floor() as usize).min(wu - 1);
+            let x1 = (x0 + 1).min(wu - 1);
+            let wx = fx - x0 as f32;
+
+            let i00 = (y0 * wu + x0) * 4;
+            let i10 = (y0 * wu + x1) * 4;
+            let i01 = (y1 * wu + x0) * 4;
+            let i11 = (y1 * wu + x1) * 4;
+
+            let mut bgr = [0.0f32; 3];
+            for (c, slot) in bgr.iter_mut().enumerate() {
+                let top = img.data[i00 + c] as f32 * (1.0 - wx) + img.data[i10 + c] as f32 * wx;
+                let bot = img.data[i01 + c] as f32 * (1.0 - wx) + img.data[i11 + c] as f32 * wx;
+                *slot = top * (1.0 - wy) + bot * wy;
+            }
+
+            let ink = if is_title {
+                // Isolate bright low-saturation white/cream title text against glowing card backgrounds
+                let min_c = bgr[0].min(bgr[1]).min(bgr[2]);
+                let max_c = bgr[0].max(bgr[1]).max(bgr[2]);
+                let sat = max_c - min_c;
+                let signal = if sat <= 80.0 {
+                    (min_c - 75.0) * 1.65
+                } else {
+                    // Suppress highly saturated background glow
+                    (min_c - 125.0) * 1.2
+                };
+                (255.0 - signal).clamp(0.0, 255.0) as u8
+            } else {
+                // Multi-line card body contains green/gold/orange colored keywords -> use max-channel brightness
+                let max_c = bgr[0].max(bgr[1]).max(bgr[2]);
+                let signal = (max_c - 48.0) * 1.35;
+                (255.0 - signal).clamp(0.0, 255.0) as u8
+            };
+
+            let di = (dy * out_w + (ox + pad)) * 4;
+            dst[di] = ink;
+            dst[di + 1] = ink;
+            dst[di + 2] = ink;
+            dst[di + 3] = 255;
+        }
+    }
+
+    (dst, out_w as i32, out_h as i32)
 }
 
 /// Parse extra gold, anvils (锻造器), and explicit encounter stat grants (+N AD/AP/HP/AS/AH/Armor/MR/Crit/MS/Vamp)
@@ -584,6 +872,17 @@ pub fn match_augment_from_text<'a>(
     raw_text: &str,
     catalog: &'a HashMap<u32, AugmentCatalogItem>,
 ) -> Option<(&'a AugmentCatalogItem, f64)> {
+    match_augment_from_text_in_subset(raw_text, catalog, None, 0.56)
+}
+
+/// Match raw OCR text against the augment catalog, optionally restricted to a visual icon
+/// candidate pool `allowed_ids` with a custom similarity threshold `min_score`.
+pub fn match_augment_from_text_in_subset<'a>(
+    raw_text: &str,
+    catalog: &'a HashMap<u32, AugmentCatalogItem>,
+    allowed_ids: Option<&[u32]>,
+    min_score: f64,
+) -> Option<(&'a AugmentCatalogItem, f64)> {
     // Build weighted normalized candidates: (normalized_text, candidate_weight)
     let mut candidates: Vec<(String, f64)> = Vec::new();
     let mut push_cand = |norm: String, weight: f64| {
@@ -625,6 +924,11 @@ pub fn match_augment_from_text<'a>(
 
     let mut best: Option<(&AugmentCatalogItem, f64, usize)> = None;
     for item in catalog.values() {
+        if let Some(pool) = allowed_ids {
+            if !pool.contains(&item.id) {
+                continue;
+            }
+        }
         let cn = normalize_augment_text(&item.name);
         let en = normalize_augment_text(&item.name_en);
         let cn_len = cn.chars().count();
@@ -680,7 +984,9 @@ pub fn match_augment_from_text<'a>(
     }
 
     match best {
-        Some((item, score, _)) if score >= 0.56 => Some((item, (score * 1000.0).round() / 1000.0)),
+        Some((item, score, _)) if score >= min_score => {
+            Some((item, (score * 1000.0).round() / 1000.0))
+        }
         _ => None,
     }
 }
@@ -815,6 +1121,37 @@ pub fn resolve_ocr_slots_n(
     big_data: &BigDataStageSnapshot,
     ddragon: &DDragonCatalog,
 ) -> Vec<OcrAugmentSlot> {
+    resolve_ocr_slots_with_overrides(
+        raw_texts,
+        &[],
+        bonus_texts,
+        hex_data,
+        hero_build,
+        owned_item_ids,
+        tactics,
+        special_rules,
+        current_round,
+        big_data,
+        ddragon,
+    )
+}
+
+/// Dual-channel slot assembler supporting Channel 2 official icon template overrides for any slot
+/// where primary text OCR missed or returned low confidence.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_ocr_slots_with_overrides(
+    raw_texts: Vec<String>,
+    icon_overrides: &[Option<(u32, f64)>],
+    bonus_texts: &[String],
+    hex_data: &HexDataSnapshot,
+    hero_build: Option<&HexHeroBuildDetail>,
+    owned_item_ids: &[u32],
+    tactics: Option<&LiveTeamTactics>,
+    special_rules: &[SpecialBuildRule],
+    current_round: u8,
+    big_data: &BigDataStageSnapshot,
+    ddragon: &DDragonCatalog,
+) -> Vec<OcrAugmentSlot> {
     let global_map: HashMap<u32, &HexAugmentRankRow> = hex_data
         .augments
         .iter()
@@ -825,10 +1162,32 @@ pub fn resolve_ocr_slots_n(
         .unwrap_or_default();
 
     let n = raw_texts.len();
-    // First match all slots and deduplicate identical augment_ids (keep highest confidence only)
+    // First match all slots (merging Channel 2 icon recovery whenever text missed or had low confidence)
+    // and deduplicate identical augment_ids (keep highest confidence only).
     let mut matches: Vec<Option<(&AugmentCatalogItem, f64)>> = raw_texts
         .iter()
-        .map(|t| match_augment_from_text(t, &hex_data.catalog))
+        .enumerate()
+        .map(|(i, t)| {
+            let text_m = match_augment_from_text(t, &hex_data.catalog);
+            let icon_m = icon_overrides
+                .get(i)
+                .and_then(|o| *o)
+                .and_then(|(id, sc)| hex_data.catalog.get(&id).map(|item| (item, sc)));
+            match (text_m, icon_m) {
+                (Some((tm, tc)), Some((im, ic))) => {
+                    if tc >= 0.85 || tm.id == im.id {
+                        Some((tm, tc.max(ic)))
+                    } else if ic > tc {
+                        Some((im, ic))
+                    } else {
+                        Some((tm, tc))
+                    }
+                }
+                (Some(tm), None) => Some(tm),
+                (None, Some(im)) => Some(im),
+                (None, None) => None,
+            }
+        })
         .collect();
     for i in 0..n {
         for j in (i + 1)..n {
@@ -1126,6 +1485,67 @@ impl AugmentWatchTracker {
     }
 }
 
+/// Multi-frame non-regressing slot healing:
+/// When two consecutive watcher frames belong to the same augment choice modal (same `card_count`
+/// and at least 1 shared matched `augment_id`), preserve any previously matched slot that
+/// momentarily dropped to `matched == false` (e.g. cursor hover tooltip, animation flash, or
+/// reroll transition on another card) without ever overriding a legitimately rerolled new card.
+/// Returns `true` if at least one dropped slot was healed.
+pub fn heal_augment_event_with_prev(
+    prev: Option<&OcrAugmentResultEvent>,
+    next: &mut OcrAugmentResultEvent,
+) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    if prev.card_count != next.card_count || prev.slots.len() != next.slots.len() {
+        return false;
+    }
+
+    let shared_matches = prev
+        .slots
+        .iter()
+        .zip(next.slots.iter())
+        .filter(|(p, c)| p.matched && c.matched && p.augment_id.is_some() && p.augment_id == c.augment_id)
+        .count();
+    if shared_matches == 0 {
+        return false;
+    }
+
+    let mut used_ids: std::collections::HashSet<u32> = next
+        .slots
+        .iter()
+        .filter(|s| s.matched)
+        .filter_map(|s| s.augment_id)
+        .collect();
+
+    let mut healed = false;
+    for i in 0..next.slots.len() {
+        if !next.slots[i].matched && prev.slots[i].matched {
+            if let Some(pid) = prev.slots[i].augment_id {
+                if used_ids.insert(pid) {
+                    let mut restored = prev.slots[i].clone();
+                    restored.is_best_pick = false;
+                    next.slots[i] = restored;
+                    healed = true;
+                }
+            }
+        }
+    }
+
+    // If healing restored a previously-best slot when no other slot changed, preserve consistency:
+    // if `next` has no best pick yet but `prev` had one that still exists unchanged, restore it.
+    if healed && !next.slots.iter().any(|s| s.is_best_pick) {
+        if let Some((bi, prev_best)) = prev.slots.iter().enumerate().find(|(_, s)| s.is_best_pick) {
+            if next.slots[bi].matched && next.slots[bi].augment_id == prev_best.augment_id {
+                next.slots[bi].is_best_pick = true;
+            }
+        }
+    }
+
+    healed
+}
+
 /// Smart-windowed KIWI auto-detect scheduler:
 /// In KIWI (standard, extra-21, KDA cards, quests), augments are ONLY selectable at opening fountain
 /// or after dying. Therefore we keep normal alive combat strictly 0% CPU / 0 captures, with NO 4-round cap:
@@ -1383,7 +1803,7 @@ pub fn run_champ_select_cards_ocr_with_hint(
     }
     let resolve_layout = |norms: &[(f64, f64, f64, f64)], min_valid: usize| -> Vec<i64> {
         let rects = rects_from_norm(lobby_rect, norms);
-        let Ok(texts) = recognize_slice_winrt(&rects) else {
+        let Ok((texts, _engine)) = recognize_title_rects(&rects, true) else {
             return Vec::new();
         };
         let mut ids = Vec::with_capacity(texts.len());
@@ -1435,8 +1855,71 @@ fn count_unique_augment_matches(texts: &[String], catalog: &HashMap<u32, Augment
     ids.len()
 }
 
-/// Run synchronous GDI screen crop + native WinRT `Windows.Media.Ocr` on the 3-choice or 4-choice
-/// augment card title boxes, plus secondary card-body bonus OCR (extra gold / anvils / encounter stats).
+/// Channel 2 official icon template recovery:
+/// Only captures icon boxes for slots where primary text OCR missed or returned `< 0.85` confidence,
+/// keeping zero-card idle probes and clean 3/3 PaddleOCR hits at 0ms extra overhead.
+fn recover_weak_slots_with_icons(
+    game_rect: ScreenRect,
+    card_count: usize,
+    chosen_texts: &[String],
+    catalog: &HashMap<u32, AugmentCatalogItem>,
+) -> Vec<Option<(u32, f64)>> {
+    let mut overrides = vec![None; chosen_texts.len()];
+    let icon_index = icon_match::global_index();
+    if icon_index.groups.is_empty() {
+        return overrides;
+    }
+
+    let text_matches: Vec<Option<(&AugmentCatalogItem, f64)>> = chosen_texts
+        .iter()
+        .map(|t| match_augment_from_text(t, catalog))
+        .collect();
+    let matched_any = text_matches.iter().any(|m| m.is_some());
+    if !matched_any {
+        return overrides;
+    }
+
+    let icon_rects = augment_icon_crop_rects(game_rect, card_count);
+    for (i, text) in chosen_texts.iter().enumerate() {
+        let needs_check = match text_matches[i] {
+            Some((_, conf)) => conf < 0.85,
+            None => true,
+        };
+        if !needs_check {
+            continue;
+        }
+        let Some(&icon_rect) = icon_rects.get(i) else {
+            continue;
+        };
+        let Ok(icon_img) = capture_bgra_rect_raw(icon_rect) else {
+            continue;
+        };
+        match icon_index.match_bgra(&icon_img) {
+            icon_match::IconMatchOutcome::UniqueDirect {
+                augment_id, score, ..
+            } => {
+                overrides[i] = Some((augment_id, (score as f64 * 1000.0).round() / 1000.0));
+            }
+            icon_match::IconMatchOutcome::CandidatePool {
+                augment_ids,
+                top_score,
+            } => {
+                if let Some((meta, text_sim)) =
+                    match_augment_from_text_in_subset(text, catalog, Some(&augment_ids), 0.34)
+                {
+                    let combined = ((text_sim * 0.55 + top_score as f64 * 0.45) * 1000.0).round() / 1000.0;
+                    overrides[i] = Some((meta.id, combined.clamp(0.65, 0.99)));
+                }
+            }
+            icon_match::IconMatchOutcome::NoMatch => {}
+        }
+    }
+    overrides
+}
+
+/// Run synchronous GDI screen crop + dual-engine OCR (PaddleOCR v4 ONNX primary + WinRT fallback)
+/// on 3-choice or 4-choice augment card title boxes, plus Channel 2 official icon recovery for weak slots
+/// and secondary card-body bonus OCR (extra gold / anvils / encounter stats).
 /// Must be called inside `tokio::task::spawn_blocking`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_augment_ocr(
@@ -1455,13 +1938,18 @@ pub fn run_native_augment_ocr(
     let enemy_summary = tactics.map(|t| format!("{}（{}）", t.enemy_summary, t.enemy_damage_hint));
     let self_archetype_label = tactics.map(|t| t.self_archetype_label.clone());
     let big_data_matches = big_data.high_matches;
+    let default_source = if paddle::is_ready() {
+        "paddle-onnx"
+    } else {
+        "winrt-ocr"
+    };
 
     let Some(rect) = game_rect else {
         let empty = [String::new(), String::new(), String::new()];
         return OcrAugmentResultEvent {
             timestamp_ms: now_ms(),
             elapsed_ms: started.elapsed().as_millis() as u64,
-            source: "winrt-ocr".to_string(),
+            source: default_source.to_string(),
             window_found: false,
             hero_champion_id,
             current_round,
@@ -1475,14 +1963,14 @@ pub fn run_native_augment_ocr(
     };
 
     let crops_3 = augment_crop_rects(rect);
-    let texts_3 = match recognize_slice_winrt(&crops_3) {
+    let (texts_3, engine_source) = match recognize_title_rects(&crops_3, true) {
         Ok(v) => v,
         Err(err) => {
             let empty = [String::new(), String::new(), String::new()];
             return OcrAugmentResultEvent {
                 timestamp_ms: now_ms(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                source: "winrt-ocr".to_string(),
+                source: default_source.to_string(),
                 window_found: true,
                 hero_champion_id,
                 current_round,
@@ -1501,7 +1989,7 @@ pub fn run_native_augment_ocr(
     // Probe 4-choice layout whenever 3-card didn't cleanly hit all 3 cards (covers random 4-choice encounters!)
     let (chosen_texts, card_count) = if hits_3 < 3 {
         let crops_4 = augment_crop_rects_4(rect);
-        if let Ok(texts_4) = recognize_slice_winrt(&crops_4) {
+        if let Ok((texts_4, _)) = recognize_title_rects(&crops_4, true) {
             let hits_4 = count_unique_augment_matches(&texts_4, &hex_data.catalog);
             if hits_4 >= 3 && hits_4 > hits_3 {
                 (texts_4, 4usize)
@@ -1515,19 +2003,40 @@ pub fn run_native_augment_ocr(
         (texts_3, 3usize)
     };
 
+    // Channel 2: Official large_Icon template recovery for any missed or low-confidence slot
+    let icon_overrides = recover_weak_slots_with_icons(rect, card_count, &chosen_texts, &hex_data.catalog);
+    let icon_recovered_any = icon_overrides.iter().any(|o| o.is_some());
+
+    let effective_hits = {
+        let mut ids = std::collections::HashSet::new();
+        for (i, t) in chosen_texts.iter().enumerate() {
+            if let Some((meta, _)) = match_augment_from_text(t, &hex_data.catalog) {
+                ids.insert(meta.id);
+            } else if let Some((id, _)) = icon_overrides.get(i).and_then(|o| *o) {
+                ids.insert(id);
+            }
+        }
+        ids.len()
+    };
+
     // Only run secondary bonus-zone OCR when >= 2 augment cards are actually visible (zero wasted work!)
-    let chosen_hits = count_unique_augment_matches(&chosen_texts, &hex_data.catalog);
-    let bonus_texts = if chosen_hits >= 2 {
+    let bonus_texts = if effective_hits >= 2 {
         let bonus_rects = augment_bonus_crop_rects(rect, card_count);
-        recognize_slice_winrt(&bonus_rects).unwrap_or_default()
+        recognize_bonus_rects_winrt(&bonus_rects).unwrap_or_default()
     } else {
         Vec::new()
+    };
+
+    let source_label = if icon_recovered_any {
+        format!("{engine_source}+icon")
+    } else {
+        engine_source.to_string()
     };
 
     OcrAugmentResultEvent {
         timestamp_ms: now_ms(),
         elapsed_ms: started.elapsed().as_millis() as u64,
-        source: "winrt-ocr".to_string(),
+        source: source_label,
         window_found: true,
         hero_champion_id,
         current_round,
@@ -1536,8 +2045,9 @@ pub fn run_native_augment_ocr(
         self_archetype_label,
         error: None,
         card_count: card_count as u8,
-        slots: resolve_ocr_slots_n(
+        slots: resolve_ocr_slots_with_overrides(
             chosen_texts,
+            &icon_overrides,
             &bonus_texts,
             hex_data,
             hero_build,
@@ -1551,8 +2061,9 @@ pub fn run_native_augment_ocr(
     }
 }
 
+/// Capture raw 1x BGRA pixels via Win32 GDI `BitBlt` (zero temp files, zero memory reading).
 #[cfg(windows)]
-fn capture_bgra_rect_2x(rect: ScreenRect) -> Result<(Vec<u8>, i32, i32), String> {
+fn capture_bgra_rect_raw(rect: ScreenRect) -> Result<BgraImage, String> {
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
         SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -1612,43 +2123,71 @@ fn capture_bgra_rect_2x(rect: ScreenRect) -> Result<(Vec<u8>, i32, i32), String>
             return Err("BitBlt 截屏失败".to_string());
         }
 
-        // Upscale 2x with true bilinear interpolation + alpha=255 for sharper WinRT OCR on small CJK fonts
-        let out_w = w * 2;
-        let out_h = h * 2;
-        let mut dst = vec![255u8; (out_w as usize) * (out_h as usize) * 4];
-        let wu = w as usize;
-        let hu = h as usize;
-        let owu = out_w as usize;
-        for oy in 0..(out_h as usize) {
-            let fy = oy as f32 * 0.5;
-            let y0 = (fy.floor() as usize).min(hu - 1);
-            let y1 = (y0 + 1).min(hu - 1);
-            let wy = fy - y0 as f32;
-            for ox in 0..owu {
-                let fx = ox as f32 * 0.5;
-                let x0 = (fx.floor() as usize).min(wu - 1);
-                let x1 = (x0 + 1).min(wu - 1);
-                let wx = fx - x0 as f32;
-                let i00 = (y0 * wu + x0) * 4;
-                let i10 = (y0 * wu + x1) * 4;
-                let i01 = (y1 * wu + x0) * 4;
-                let i11 = (y1 * wu + x1) * 4;
-                let di = (oy * owu + ox) * 4;
-                for c in 0..3 {
-                    let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
-                    let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
-                    dst[di + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
-                }
-                dst[di + 3] = 255;
-            }
-        }
-
-        Ok((dst, out_w, out_h))
+        Ok(BgraImage {
+            width: w as usize,
+            height: h as usize,
+            data: src,
+        })
     }
 }
 
+#[cfg(not(windows))]
+fn capture_bgra_rect_raw(_rect: ScreenRect) -> Result<BgraImage, String> {
+    Err("GDI 截屏仅支持 Windows 平台".to_string())
+}
+
+/// Dual-engine single-line title recognizer:
+/// - When PaddleOCR v4 ONNX is ready: captures 1x BGRA -> adaptive white-text bbox -> parallel ONNX
+///   batch inference (~30ms for 3 cards), with a raw-crop retry if any single card returned low confidence.
+/// - While model is downloading or offline: automatically falls back to contrast-inverted WinRT OCR.
+fn recognize_title_rects(
+    rects: &[ScreenRect],
+    adaptive_crop: bool,
+) -> Result<(Vec<String>, &'static str), String> {
+    let mut raw_imgs = Vec::with_capacity(rects.len());
+    for &r in rects {
+        raw_imgs.push(capture_bgra_rect_raw(r)?);
+    }
+
+    let prepared: Vec<BgraImage> = if adaptive_crop {
+        raw_imgs.iter().map(extract_adaptive_title_crop).collect()
+    } else {
+        raw_imgs.clone()
+    };
+
+    if let Some(engine) = paddle::global_engine() {
+        let batch = engine.recognize_bgra_batch(&prepared);
+        let mut texts = Vec::with_capacity(batch.len());
+        for (i, (txt, conf)) in batch.into_iter().enumerate() {
+            if adaptive_crop && (txt.is_empty() || conf < 0.65) {
+                if let Ok((retry_txt, retry_conf)) = engine.recognize_bgra(&raw_imgs[i]) {
+                    if !retry_txt.is_empty() && retry_conf > conf {
+                        texts.push(retry_txt);
+                        continue;
+                    }
+                }
+            }
+            texts.push(txt);
+        }
+        return Ok((texts, "paddle-onnx"));
+    }
+
+    let texts = recognize_bgra_slice_winrt(&prepared, true)?;
+    Ok((texts, "winrt-ocr"))
+}
+
+/// Multi-line bonus body text recognizer (uses luminance-inverted WinRT OCR with white border padding
+/// so colored green/gold/orange keywords like "获得 500金币" stay crisp across multiple lines).
+fn recognize_bonus_rects_winrt(rects: &[ScreenRect]) -> Result<Vec<String>, String> {
+    let mut imgs = Vec::with_capacity(rects.len());
+    for &r in rects {
+        imgs.push(capture_bgra_rect_raw(r)?);
+    }
+    recognize_bgra_slice_winrt(&imgs, false)
+}
+
 #[cfg(windows)]
-fn recognize_slice_winrt(rects: &[ScreenRect]) -> Result<Vec<String>, String> {
+fn recognize_bgra_slice_winrt(imgs: &[BgraImage], is_title: bool) -> Result<Vec<String>, String> {
     use windows::core::HSTRING;
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
@@ -1661,9 +2200,9 @@ fn recognize_slice_winrt(rects: &[ScreenRect]) -> Result<Vec<String>, String> {
         .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
         .ok_or_else(|| "Windows.Media.Ocr 引擎初始化失败（请确认系统已安装中文语言包）".to_string())?;
 
-    let mut out = Vec::with_capacity(rects.len());
-    for &rect in rects {
-        let (bgra, w, h) = capture_bgra_rect_2x(rect)?;
+    let mut out = Vec::with_capacity(imgs.len());
+    for img in imgs {
+        let (bgra, w, h) = preprocess_bgra_for_winrt(img, is_title);
         let ibuf = CryptographicBuffer::CreateFromByteArray(&bgra)
             .map_err(|e| format!("CreateFromByteArray 失败: {e}"))?;
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
@@ -1712,7 +2251,7 @@ fn recognize_slice_winrt(rects: &[ScreenRect]) -> Result<Vec<String>, String> {
 }
 
 #[cfg(not(windows))]
-fn recognize_slice_winrt(_rects: &[ScreenRect]) -> Result<Vec<String>, String> {
+fn recognize_bgra_slice_winrt(_imgs: &[BgraImage], _is_title: bool) -> Result<Vec<String>, String> {
     Err("WinRT OCR 仅支持 Windows 平台".to_string())
 }
 
@@ -2084,5 +2623,155 @@ mod tests {
         assert_eq!(merge_champ_select_cards(&[79, 99, 27], &[79, 0, 27]), vec![79, 99, 27]);
         // Duplicate champion across slots rejected during merge
         assert_eq!(merge_champ_select_cards(&[79, 0, 27], &[0, 79, 0]), vec![79, 0, 27]);
+    }
+
+    #[test]
+    fn adaptive_title_crop_strips_card_border_and_isolates_white_title() {
+        // 200x48 dark card band with a bright silver border on x=0..4 and white title at y=14..28, x=60..140
+        let w = 200usize;
+        let h = 48usize;
+        let mut data = vec![0u8; w * h * 4];
+        for i in 0..(w * h) {
+            data[i * 4] = 22;
+            data[i * 4 + 1] = 19;
+            data[i * 4 + 2] = 6;
+            data[i * 4 + 3] = 255;
+        }
+        // Left silver card border (should be excluded by outer 5% edge mask!)
+        for y in 0..h {
+            for x in 0..5 {
+                let i = (y * w + x) * 4;
+                data[i] = 210;
+                data[i + 1] = 210;
+                data[i + 2] = 210;
+            }
+        }
+        // White title glyphs in center
+        for y in 14..28 {
+            for x in 60..140 {
+                let i = (y * w + x) * 4;
+                data[i] = 245;
+                data[i + 1] = 245;
+                data[i + 2] = 245;
+            }
+        }
+        // Lower tag pill below dark gap (y=36..44) — must NOT merge into title crop!
+        for y in 36..44 {
+            for x in 80..120 {
+                let i = (y * w + x) * 4;
+                data[i] = 180;
+                data[i + 1] = 180;
+                data[i + 2] = 180;
+            }
+        }
+
+        let img = BgraImage { width: w, height: h, data };
+        let cropped = extract_adaptive_title_crop(&img);
+        assert!(cropped.width < 130, "expected tight width, got {}", cropped.width);
+        assert!(cropped.height <= 28, "expected title band without lower pill, got {}", cropped.height);
+    }
+
+    #[test]
+    fn winrt_preprocessing_inverts_white_on_dark_with_white_border() {
+        let w = 20usize;
+        let h = 10usize;
+        let mut data = vec![0u8; w * h * 4];
+        for i in 0..(w * h) {
+            data[i * 4] = 15;
+            data[i * 4 + 1] = 15;
+            data[i * 4 + 2] = 10;
+            data[i * 4 + 3] = 255;
+        }
+        // Pure white text pixel at (10, 5)
+        let p = (5 * w + 10) * 4;
+        data[p] = 250;
+        data[p + 1] = 250;
+        data[p + 2] = 250;
+
+        let img = BgraImage { width: w, height: h, data };
+        let (out, ow, oh) = preprocess_bgra_for_winrt(&img, true);
+        assert_eq!(ow, (w * 2 + 40) as i32);
+        assert_eq!(oh, (h * 2 + 40) as i32);
+        // Border pixel at (0, 0) must be pure white (255)
+        assert_eq!(out[0], 255);
+        // Dark background inside crop at (20, 20) must invert to pure white (255)
+        let bg_idx = (20 * ow as usize + 20) * 4;
+        assert_eq!(out[bg_idx], 255);
+        // White text pixel at (20 + 20, 20 + 10) must invert to crisp black ink (< 30)
+        let ink_idx = (30 * ow as usize + 40) * 4;
+        assert!(out[ink_idx] < 30, "expected dark ink, got {}", out[ink_idx]);
+    }
+
+    #[test]
+    fn heal_augment_event_preserves_transient_drop_without_blocking_reroll() {
+        let hex = HexDataSnapshot {
+            catalog: sample_catalog(),
+            ..Default::default()
+        };
+        let dd = DDragonCatalog::default();
+        let bd = BigDataStageSnapshot::default();
+        let make_ev = |raws: [&str; 3]| OcrAugmentResultEvent {
+            timestamp_ms: 0,
+            elapsed_ms: 30,
+            source: "paddle-onnx".to_string(),
+            window_found: true,
+            hero_champion_id: 1,
+            current_round: 1,
+            big_data_matches: 0,
+            enemy_summary: None,
+            self_archetype_label: None,
+            error: None,
+            card_count: 3,
+            slots: resolve_ocr_slots(
+                [raws[0].into(), raws[1].into(), raws[2].into()],
+                &hex,
+                None,
+                &[],
+                None,
+                &[],
+                1,
+                &bd,
+                &dd,
+            ),
+        };
+
+        let prev = make_ev(["珠光护手", "逃跑计划", "歌利亚巨人"]);
+        // Frame 2: slot 1 momentarily occluded -> should heal back to 逃跑计划
+        let mut dropped = make_ev(["珠光护手", "", "歌利亚巨人"]);
+        assert!(heal_augment_event_with_prev(Some(&prev), &mut dropped));
+        assert!(dropped.slots[1].matched);
+        assert_eq!(dropped.slots[1].augment_id, Some(2001));
+
+        // Frame 3: user rerolled slot 1 to 会心防御 -> must NOT overwrite the new rerolled card!
+        let mut rerolled = make_ev(["珠光护手", "会心防御", "歌利亚巨人"]);
+        assert!(!heal_augment_event_with_prev(Some(&prev), &mut rerolled));
+        assert_eq!(rerolled.slots[1].augment_id, Some(2003));
+    }
+
+    #[test]
+    fn icon_override_rescues_unmatched_slot_in_dual_channel_resolution() {
+        let hex = HexDataSnapshot {
+            catalog: sample_catalog(),
+            ..Default::default()
+        };
+        let dd = DDragonCatalog::default();
+        let bd = BigDataStageSnapshot::default();
+        let slots = resolve_ocr_slots_with_overrides(
+            vec!["珠光护手".into(), "".into(), "歌利亚巨人".into()],
+            &[None, Some((2001, 0.992)), None],
+            &[],
+            &hex,
+            None,
+            &[],
+            None,
+            &[],
+            1,
+            &bd,
+            &dd,
+        );
+        assert!(slots[0].matched && slots[0].augment_id == Some(1004));
+        assert!(slots[1].matched && slots[1].augment_id == Some(2001));
+        assert_eq!(slots[1].name.as_deref(), Some("逃跑计划"));
+        assert!(slots[2].matched && slots[2].augment_id == Some(1022));
     }
 }

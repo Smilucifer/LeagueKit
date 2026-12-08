@@ -1,12 +1,16 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
+import pkg from "../../package.json";
 import { isTauriRuntime, safeInvoke, safeListen } from "@/lib/tauri";
 import type {
   ConnectionSnapshot,
   HotkeyBindStatus,
   HotkeyProbeItem,
+  OcrEngineStatus,
   OverlayLayoutConfig,
   OverlayStateEvent,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   WindowModeCheck,
 } from "@/types/ipc";
 
@@ -49,6 +53,7 @@ export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
 
 export const useAppStore = defineStore("app", () => {
   const inTauri = ref(isTauriRuntime());
+  const appVersion = pkg.version;
   const activeTab = ref<MainTab>("match-history");
   const sidebarCollapsed = ref(false);
 
@@ -69,6 +74,11 @@ export const useAppStore = defineStore("app", () => {
   const hotkeys = ref<HotkeyProbeItem[]>([]);
   const hotkeysLoading = ref(false);
   const hotkeyStatus = ref<HotkeyBindStatus | null>(null);
+  const ocrEngineStatus = ref<OcrEngineStatus | null>(null);
+  const updateInfo = ref<UpdateCheckResult | null>(null);
+  const updateChecking = ref(false);
+  const updateInstalling = ref(false);
+  const updateProgress = ref<UpdateProgressEvent | null>(null);
   const windowMode = ref<WindowModeCheck | null>(null);
   const layout = ref<OverlayLayoutConfig>(structuredClone(DEFAULT_LAYOUT));
   const savedLayoutJson = ref<string>(JSON.stringify(DEFAULT_LAYOUT));
@@ -107,6 +117,11 @@ export const useAppStore = defineStore("app", () => {
   async function checkWindowMode() {
     const res = await safeInvoke<WindowModeCheck>("check_game_window_mode");
     if (res) windowMode.value = res;
+  }
+
+  async function refreshOcrEngineStatus() {
+    const res = await safeInvoke<OcrEngineStatus>("get_ocr_engine_status");
+    if (res) ocrEngineStatus.value = res;
   }
 
   async function loadLayout() {
@@ -179,6 +194,59 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  async function checkForUpdates(silent = false): Promise<UpdateCheckResult | null> {
+    if (updateChecking.value) return updateInfo.value;
+    updateChecking.value = true;
+    try {
+      const res = await safeInvoke<UpdateCheckResult>("check_app_update");
+      if (res) {
+        updateInfo.value = res;
+        if (!silent) {
+          if (res.error && !res.updateAvailable) {
+            flashNotice(`检查更新失败：${res.error}`, 4000);
+          } else if (res.updateAvailable) {
+            flashNotice(`发现新版本 v${res.latestVersion}`, 3500);
+          } else {
+            flashNotice(`当前 v${res.currentVersion} 已是最新版本`, 2600);
+          }
+        }
+        return res;
+      }
+      return null;
+    } finally {
+      updateChecking.value = false;
+    }
+  }
+
+  async function installUpdate(): Promise<boolean> {
+    if (updateInstalling.value) return false;
+    updateInstalling.value = true;
+    updateProgress.value = {
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: updateInfo.value?.setupSizeBytes ?? 0,
+      percent: 0,
+      message: "正在准备下载更新包…",
+    };
+    try {
+      await safeInvoke("install_app_update", { info: updateInfo.value });
+      return true;
+    } catch (e) {
+      const msg = String(e);
+      updateProgress.value = {
+        stage: "error",
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: 0,
+        message: msg,
+      };
+      flashNotice(`更新失败：${msg}`, 5000);
+      return false;
+    } finally {
+      updateInstalling.value = false;
+    }
+  }
+
   async function bootstrap() {
     if (initialized) return;
     initialized = true;
@@ -193,6 +261,15 @@ export const useAppStore = defineStore("app", () => {
       safeListen<HotkeyBindStatus>("hotkeys:status", (payload) => {
         hotkeyStatus.value = payload;
       }),
+      safeListen<OcrEngineStatus>("ocr:engine-status", (payload) => {
+        ocrEngineStatus.value = payload;
+      }),
+      safeListen<UpdateCheckResult>("updater:available", (payload) => {
+        updateInfo.value = payload;
+      }),
+      safeListen<UpdateProgressEvent>("updater:progress", (payload) => {
+        updateProgress.value = payload;
+      }),
       safeListen<WindowModeCheck>("window-mode:update", (payload) => {
         windowMode.value = payload;
       }),
@@ -203,6 +280,7 @@ export const useAppStore = defineStore("app", () => {
       loadLayout(),
       probeHotkeys(),
       checkWindowMode(),
+      refreshOcrEngineStatus(),
     ]);
 
     await safeInvoke("frontend_ready");
@@ -210,12 +288,18 @@ export const useAppStore = defineStore("app", () => {
 
   return {
     inTauri,
+    appVersion,
     activeTab,
     sidebarCollapsed,
     connection,
     hotkeys,
     hotkeysLoading,
     hotkeyStatus,
+    ocrEngineStatus,
+    updateInfo,
+    updateChecking,
+    updateInstalling,
+    updateProgress,
     windowMode,
     layout,
     savedLayoutJson,
@@ -225,6 +309,8 @@ export const useAppStore = defineStore("app", () => {
     refreshConnection,
     probeHotkeys,
     checkWindowMode,
+    checkForUpdates,
+    installUpdate,
     saveLayout,
     revertUnsavedLayout,
     resetLayout,

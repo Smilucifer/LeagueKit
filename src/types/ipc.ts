@@ -63,6 +63,40 @@ export interface HotkeyBindStatus {
   riotElevated?: boolean;
 }
 
+export interface OcrEngineStatus {
+  engine: string;
+  paddleReady: boolean;
+  downloading: boolean;
+  modelPath: string;
+  iconTemplatesCount: number;
+  lastError: string | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseTag: string;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  htmlUrl: string;
+  setupAssetName: string | null;
+  setupDownloadUrl: string | null;
+  setupSizeBytes: number;
+  expectedSha256: string | null;
+  isInstalledMode: boolean;
+  error: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "checking" | "downloading" | "verifying" | "installing" | "error" | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
 export interface WindowModeCheck {
   found: boolean;
   configPath: string | null;

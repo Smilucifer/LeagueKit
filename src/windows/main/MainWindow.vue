@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   Search,
   Sparkles,
+  Download,
   X,
 } from "lucide-vue-next";
 import {
@@ -107,7 +108,7 @@ async function onSearchSubmit() {
           <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
             <div class="flex items-center gap-1.5">
               <span class="truncate text-[13.5px] font-semibold tracking-tight text-white">LeagueKit</span>
-              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[11px] font-medium text-[#9aa5b8]">v1.0.0</span>
+              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[11px] font-medium text-[#9aa5b8]">v{{ store.appVersion }}</span>
             </div>
             <div class="mt-0.5 text-[11px] text-[#7c879b]">KIWI &amp; Rift Companion</div>
           </div>
@@ -338,6 +339,21 @@ async function onSearchSubmit() {
           >
             {{ store.connection.sgpReady ? "SGP" : "LCU" }}
           </span>
+
+          <button
+            v-if="store.inTauri && store.updateInfo?.updateAvailable"
+            type="button"
+            class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-[#38bdf8]/45 bg-[#38bdf8]/15 px-2.5 text-[11px] font-semibold text-[#7dd3fc] transition-colors hover:bg-[#38bdf8]/25"
+            :title="`发现新版本 v${store.updateInfo.latestVersion}，前往设置页一键静默更新`"
+            @click="store.activeTab = 'settings'"
+          >
+            <Download class="h-3.5 w-3.5" />
+            {{
+              store.updateInstalling && store.updateProgress
+                ? `更新中 ${store.updateProgress.percent}%`
+                : `新版本 v${store.updateInfo.latestVersion}`
+            }}
+          </button>
 
           <button
             v-if="store.inTauri && store.hotkeyStatus?.riotElevated && !store.hotkeyStatus?.selfElevated"

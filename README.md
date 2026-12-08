@@ -1,8 +1,8 @@
 # LeagueKit
 
-**LeagueKit v1.0.0** 是一款面向《英雄联盟》国服（海克斯大乱斗 KIWI / 极地大乱斗 ARAM / 召唤师峡谷排位）的本地只读桌面辅助与复盘工具，基于 **Tauri 2 + Rust + Vue 3 + Tailwind CSS** 构建。
+**LeagueKit v1.1.0** 是一款面向《英雄联盟》国服（海克斯大乱斗 KIWI / 极地大乱斗 ARAM / 召唤师峡谷排位）的本地只读桌面辅助与复盘工具，基于 **Tauri 2 + Rust + Vue 3 + Tailwind CSS** 构建。
 
-> **合规声明**：本工具严格只读，仅通过官方本地 LCU / SGP / Live Client Data (`127.0.0.1:2999`)、Win32 GDI 屏幕区域截图与 Windows 原生 `Windows.Media.Ocr` 工作；**绝不读取游戏内存、绝不注入进程、绝不修改客户端文件、绝不安装底层键盘钩子**。
+> **合规声明**：本工具严格只读，仅通过官方本地 LCU / SGP / Live Client Data (`127.0.0.1:2999`)、Win32 GDI 屏幕区域截图、纯 Rust 本地 PaddleOCR v4 ONNX（`tract-onnx`）与 Windows 原生 `Windows.Media.Ocr` 工作；**绝不读取游戏内存、绝不注入进程、绝不修改客户端文件、绝不安装底层键盘钩子**。
 
 ---
 
@@ -22,6 +22,10 @@
   - 每次阵亡自动核查敌方 5 人实时已购装备，针对叠甲、叠魔抗、堆血/心之钢、高回复、多盾、多暴击、多魔伤/物伤与强控给出点名针对出装与买装金币差额。
 - **三引擎全局热键**
   - `RegisterHotKey` + `RIDEV_INPUTSINK` Raw Input + `30ms WM_TIMER GetAsyncKeyState` 三重冗余（默认 `F8` 手动触发强化 OCR、`F6` 显隐右侧浮窗），不拦截 `Esc`。
+- **双通道高精度识别引擎（纯 Rust PaddleOCR v4 ONNX + 官方图标校验）**
+  - 启动后按需下载 Apache-2.0 官方 `ch_PP-OCRv4_rec_mobile.onnx` 与字典至 `%APPDATA%\LeagueKit\models\`（强制 SHA-256 校验），零 Python / 零外部 DLL，自适应白字标题定位 + 官方 `large_Icon` 32×32 NCC 弱卡兜底 + 多帧不回退自愈；离线或下载中自动回退升级版 WinRT OCR。
+- **应用内一键静默更新**
+  - 自动检查 GitHub Releases 最新版本，支持直连与国内加速镜像回退，强制校验 `SHA256SUMS.txt` 后静默覆盖原安装目录并自动重启，战绩库、OCR 模型与布局配置全部保留。
 
 ---
 
@@ -55,7 +59,7 @@ pnpm tauri build --bundles nsis
 ## 隐私与网络连接说明
 
 - 本程序**不含任何遥测、统计上报、广告或第三方用户数据收集**，所有战绩缓存与布局配置均仅保存在本地 `%APPDATA%\LeagueKit`。
-- 网络访问仅限本机回环（`127.0.0.1` 的 LCU / Live Client Data 只读接口）及公开游戏数据接口（Riot Data Dragon、腾讯 101 / gtimg 与 SGP 只读战绩查询）。
+- 网络访问仅限本机回环（`127.0.0.1` 的 LCU / Live Client Data 只读接口）、公开游戏数据接口（Riot Data Dragon、腾讯 101 / gtimg 与 SGP 只读战绩查询）、官方开源 OCR 模型下载（ModelScope / HuggingFace `RapidOCR` Apache-2.0 模型，带 SHA-256 校验）以及 GitHub Releases 版本检查与更新包下载（带 `SHA256SUMS.txt` 校验）。
 
 ---
 

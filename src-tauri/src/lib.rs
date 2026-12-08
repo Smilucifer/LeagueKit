@@ -6,6 +6,7 @@ pub mod scoring;
 pub mod single_instance;
 pub mod sources;
 pub mod storage;
+pub mod updater;
 
 use fsm::AppRuntimeState;
 use lcu::live::{LiveClientSnapshot, LiveGameSnapshot};
@@ -378,6 +379,39 @@ async fn get_last_ocr_result(
 }
 
 #[tauri::command]
+async fn get_ocr_engine_status() -> Result<ocr::paddle::OcrEngineStatus, String> {
+    Ok(ocr::paddle::status_snapshot(
+        ocr::icon_match::loaded_template_count(),
+    ))
+}
+
+#[tauri::command]
+async fn check_app_update(
+    state: State<'_, ManagedState>,
+) -> Result<updater::UpdateCheckResult, String> {
+    Ok(updater::check_for_updates(&state.0.hex_http).await)
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+    info: Option<updater::UpdateCheckResult>,
+) -> Result<(), String> {
+    let target = match info {
+        Some(i) if i.update_available && i.expected_sha256.is_some() => i,
+        _ => updater::check_for_updates(&state.0.hex_http).await,
+    };
+    updater::download_and_prepare_update(&app, &state.0.hex_http, &target).await?;
+    // Gracefully release global hotkeys and overlays so the silent NSIS handoff script can overwrite & relaunch
+    state.0.hotkeys.shutdown();
+    overlay::hide_all_overlays(&app);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 async fn trigger_augment_ocr(
     app: AppHandle,
     state: State<'_, ManagedState>,
@@ -457,7 +491,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id("leaguekit-tray")
         .menu(&menu)
-        .tooltip("LeagueKit v1.0.0")
+        .tooltip(concat!("LeagueKit v", env!("CARGO_PKG_VERSION")))
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
                 if let Some(win) = app.get_webview_window("main") {
@@ -552,10 +586,47 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     let hex_snap = sources::hex101::load_or_fetch_hex_data(&st.hex_http, false).await;
                     if !hex_snap.catalog.is_empty() || !hex_snap.augments.is_empty() {
+                        let catalog_for_icons = hex_snap.catalog.clone();
                         let mut guard = st.hex_data.write().await;
                         *guard = Arc::new(hex_snap);
                         drop(guard);
                         let _ = ah.emit("hexdata:ready", true);
+
+                        // Build or load official large_Icon 32x32 template cache for Channel 2 OCR recovery
+                        let http_icons = st.hex_http.clone();
+                        let ah_icons = ah.clone();
+                        tauri::async_runtime::spawn(async move {
+                            ocr::icon_match::ensure_templates_ready(http_icons, catalog_for_icons).await;
+                            let _ = ah_icons.emit(
+                                "ocr:engine-status",
+                                ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
+                            );
+                        });
+                    }
+                });
+            }
+            // Non-blocking startup initialization for pure-Rust PaddleOCR v4 ONNX engine
+            // (downloads official Apache-2.0 model on first launch; seamlessly uses WinRT fallback until ready)
+            {
+                let st = Arc::clone(&runtime_for_setup);
+                let ah = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    ocr::paddle::ensure_initialized(st.hex_http.clone()).await;
+                    let _ = ah.emit(
+                        "ocr:engine-status",
+                        ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
+                    );
+                });
+            }
+            // One-shot silent startup update check (5s delayed; never auto-installs without user click)
+            {
+                let st = Arc::clone(&runtime_for_setup);
+                let ah = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let info = updater::check_for_updates(&st.hex_http).await;
+                    if info.update_available {
+                        let _ = ah.emit("updater:available", &info);
                     }
                 });
             }
@@ -577,9 +648,11 @@ pub fn run() {
                     if let Ok(check) = tokio::task::spawn_blocking(overlay::check_game_window_mode).await {
                         if check.found && !check.overlay_compatible {
                             if let Some(tray) = ah.tray_by_id("leaguekit-tray") {
-                                let _ = tray.set_tooltip(Some(
-                                    "LeagueKit v1.0.0 · 警告：游戏为全屏独占，请切无边框以显示悬浮窗",
-                                ));
+                                let _ = tray.set_tooltip(Some(concat!(
+                                    "LeagueKit v",
+                                    env!("CARGO_PKG_VERSION"),
+                                    " · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
+                                )));
                             }
                         }
                     }
@@ -632,6 +705,9 @@ pub fn run() {
             get_hero_build_detail,
             refresh_live_game,
             get_last_ocr_result,
+            get_ocr_engine_status,
+            check_app_update,
+            install_app_update,
             trigger_augment_ocr,
             toggle_picked_augment,
             set_augment_round,

@@ -538,6 +538,7 @@ pub fn spawn_augment_ocr_watcher(
         };
 
         let mut watch_tracker = ocr::AugmentWatchTracker::default();
+        let mut last_emitted_event: Option<OcrAugmentResultEvent> = None;
         let mut scan_idx: usize = 0;
         let mut current_card_count: usize = 3;
         let mut last_hovered_slot: Option<usize> = None;
@@ -574,6 +575,7 @@ pub fn spawn_augment_ocr_watcher(
                     }
                 }
             }
+            last_emitted_event = Some(first_ev.clone());
             {
                 let mut guard = state.last_ocr_result.write().await;
                 *guard = Some(first_ev.clone());
@@ -606,7 +608,7 @@ pub fn spawn_augment_ocr_watcher(
                 rect.and_then(|r| ocr::detect_cursor_card_slot_n(r, current_card_count));
             let tab_held = ocr::is_scoreboard_tab_held();
 
-            let Ok(event) = run_once(rect).await else {
+            let Ok(mut event) = run_once(rect).await else {
                 break;
             };
             if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
@@ -615,6 +617,10 @@ pub fn spawn_augment_ocr_watcher(
             if event.card_count == 3 || event.card_count == 4 {
                 current_card_count = event.card_count as usize;
             }
+
+            // Multi-frame non-regressing slot healing: preserve previously matched cards across
+            // transient animation/hover drops without blocking rerolls.
+            ocr::heal_augment_event_with_prev(last_emitted_event.as_ref(), &mut event);
 
             // Only update last_hovered_slot on valid modal frames (>=2 matched cards)
             if event.slots.iter().filter(|s| s.matched).count() >= 2 {
@@ -629,6 +635,7 @@ pub fn spawn_augment_ocr_watcher(
             let action = watch_tracker.step_with_context(&event.slots, tab_held, clicked_card_recently);
 
             if scan_idx == 0 {
+                last_emitted_event = Some(event.clone());
                 {
                     let mut guard = state.last_ocr_result.write().await;
                     *guard = Some(event.clone());
@@ -643,6 +650,7 @@ pub fn spawn_augment_ocr_watcher(
             } else {
                 match action {
                     ocr::AugmentWatchAction::EmitAndKeepWatching => {
+                        last_emitted_event = Some(event.clone());
                         {
                             let mut guard = state.last_ocr_result.write().await;
                             *guard = Some(event.clone());
@@ -870,9 +878,13 @@ fn update_tray_window_mode_advisory(app: &AppHandle, install_dir: Option<&std::p
     let _ = app.emit("window-mode:update", &check);
     if let Some(tray) = app.tray_by_id("leaguekit-tray") {
         let tip = if check.found && !check.overlay_compatible {
-            "LeagueKit v1.0.0 · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
+            concat!(
+                "LeagueKit v",
+                env!("CARGO_PKG_VERSION"),
+                " · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
+            )
         } else {
-            "LeagueKit v1.0.0"
+            concat!("LeagueKit v", env!("CARGO_PKG_VERSION"))
         };
         let _ = tray.set_tooltip(Some(tip));
     }
