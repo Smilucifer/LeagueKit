@@ -160,13 +160,17 @@ jobs:
         if: ${{ needs.build-windows.outputs.tag != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.build-windows.outputs.tag }}
           VERSION: ${{ needs.build-windows.outputs.version }}
           SIGNED: ${{ vars.SIGNPATH_ENABLED }}
         shell: pwsh
         run: |
+          $assets = @(Get-ChildItem -Path "release-out" -File | Where-Object { $_.Name -like "*.exe" -or $_.Name -eq "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($assets.Count -eq 0) { throw "No release assets found in release-out/" }
+
           $exists = $true
-          gh release view $env:TAG *> $null
+          gh release view $env:TAG --repo $env:REPO *> $null
           if ($LASTEXITCODE -ne 0) { $exists = $false }
 
           $sigNote = if ($env:SIGNED -eq "true") {
@@ -176,9 +180,10 @@ jobs:
           }
 
           if ($exists) {
-            gh release upload $env:TAG release-out/*.exe release-out/SHA256SUMS.txt --clobber
+            gh release upload $env:TAG @assets --repo $env:REPO --clobber
           } else {
-            gh release create $env:TAG release-out/*.exe release-out/SHA256SUMS.txt `
+            gh release create $env:TAG @assets --repo $env:REPO `
               --title "LeagueKit $env:TAG" `
               --notes "LeagueKit v$env:VERSION Windows x64 Release.`n`n$sigNote"
           }
+          if ($LASTEXITCODE -ne 0) { throw "gh release command failed with exit code $LASTEXITCODE" }
