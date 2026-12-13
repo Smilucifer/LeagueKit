@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
@@ -51,6 +51,7 @@ function pct(v: number | null | undefined): string {
 function isAugmentAdvisory(adv: BuildAdvisory): boolean {
   return (
     adv.triggerSource === "augment" ||
+    adv.kind === "destiny_weapon" ||
     adv.kind === "special" ||
     adv.kind === "augment_synergy"
   );
@@ -248,10 +249,15 @@ const deathAuditCount = computed(() => liveStore.client.deathAuditCount ?? 0);
 
 const threatTags = computed(() => (tactics.value?.threatTags ?? []).slice(0, 4));
 
-// Section A: Augment-Linked Synergy Advisories
+// Section A: Augment-Linked Synergy Advisories (pin destiny_weapon first)
 const augmentAdvisories = computed<BuildAdvisory[]>(() => {
   const all = (liveStore.client.buildAdvisories || []).filter(isAugmentAdvisory);
-  const sorted = [...all].sort((a, b) => Number(a.satisfied) - Number(b.satisfied));
+  const sorted = [...all].sort((a, b) => {
+    const aDest = a.kind === "destiny_weapon" && !a.satisfied ? 0 : 1;
+    const bDest = b.kind === "destiny_weapon" && !b.satisfied ? 0 : 1;
+    if (aDest !== bDest) return aDest - bDest;
+    return Number(a.satisfied) - Number(b.satisfied);
+  });
   return sorted.slice(0, 2);
 });
 
@@ -277,6 +283,16 @@ const isDense = computed(
 
 // Section C: Full Progression Data
 const topSkill = computed(() => build.value?.skills?.[0] ?? null);
+const heroGuide = computed(() => build.value?.guide ?? null);
+const skillMainLabel = computed(() => {
+  if (heroGuide.value?.skillMainLabel) return heroGuide.value.skillMainLabel;
+  const qwe = topSkill.value?.qwe;
+  if (!qwe || qwe.length === 0) return "";
+  return qwe.length >= 2 ? `主${qwe[0]}副${qwe[1]}` : `主${qwe[0]}`;
+});
+const hasGuideInsights = computed(() =>
+  Boolean(heroGuide.value && (heroGuide.value.skillReason || heroGuide.value.playTip || heroGuide.value.avoidTip))
+);
 
 const starterItems = computed<Array<{ id: number; count: number }>>(() => {
   const rawIds = build.value?.starter?.[0]?.itemIds ?? [];
@@ -309,7 +325,57 @@ const bootIds = computed<number[]>(() => {
   return out;
 });
 
-const coreRoutes = computed(() => (build.value?.core ?? []).slice(0, 2));
+const buildArchetypes = computed(() => build.value?.buildArchetypes ?? []);
+const manualArchetypeKey = ref<string | null>(null);
+watch(
+  () => build.value?.championId,
+  () => {
+    manualArchetypeKey.value = null;
+  }
+);
+
+const autoArchetypeKey = computed<string | null>(() => {
+  const list = buildArchetypes.value;
+  if (list.length < 2) return null;
+  const picked = new Set(liveStore.client.pickedAugments || []);
+  const findKey = (preds: string[]) =>
+    list.find((a) => preds.some((p) => a.key.toLowerCase().includes(p)))?.key ?? null;
+
+  // Stat-conversion & build-defining augments steer archetype automatically
+  if (picked.has(1205) || picked.has(1156) || picked.has(3059) || picked.has(3150)) {
+    const k = findKey(["ap", "mage"]);
+    if (k) return k;
+  }
+  if (picked.has(1206) || picked.has(3018) || picked.has(1336)) {
+    const k = findKey(["crit", "ad", "lethality"]);
+    if (k) return k;
+  }
+  if (picked.has(1152) || picked.has(1319)) {
+    const k = findKey(["tank", "bruiser"]);
+    if (k) return k;
+  }
+  if (tactics.value?.selfDamageProfile === "ap") {
+    const k = findKey(["ap", "mage", "hybrid"]);
+    if (k) return k;
+  } else if (tactics.value?.selfDamageProfile === "tank") {
+    const k = findKey(["tank", "bruiser"]);
+    if (k) return k;
+  }
+  return list[0].key;
+});
+
+const activeArchetypeKey = computed(() => manualArchetypeKey.value ?? autoArchetypeKey.value);
+
+const coreRoutes = computed(() => {
+  const archs = buildArchetypes.value;
+  if (archs.length >= 2 && activeArchetypeKey.value) {
+    const hit = archs.find((a) => a.key === activeArchetypeKey.value);
+    if (hit && hit.core.length > 0) {
+      return hit.core.slice(0, 2);
+    }
+  }
+  return (build.value?.core ?? []).slice(0, 2);
+});
 
 const topFullBuildWinRate = computed<number | null>(() => {
   const rows = build.value?.situational ?? [];
@@ -575,24 +641,42 @@ const formattedCurrentGold = computed(() =>
           <div
             v-for="adv in augmentAdvisories"
             :key="adv.id"
-            class="rounded-lg border border-[#f5c97a]/55 bg-gradient-to-r from-[#241b0d] to-[#121622] px-2 shadow-[inset_0_1px_0_rgba(254,240,138,0.16)]"
-            :class="isDense ? 'py-1' : 'py-1.5'"
+            class="rounded-lg border px-2 shadow-[inset_0_1px_0_rgba(254,240,138,0.16)]"
+            :class="[
+              adv.kind === 'destiny_weapon' && !adv.satisfied
+                ? 'border-[#fbbf24]/85 bg-gradient-to-r from-[#3a2207] via-[#24190c] to-[#121622] shadow-[0_0_14px_rgba(245,158,11,0.22)]'
+                : 'border-[#f5c97a]/55 bg-gradient-to-r from-[#241b0d] to-[#121622]',
+              isDense ? 'py-1' : 'py-1.5',
+            ]"
           >
             <div class="flex items-center justify-between gap-1.5">
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1">
+                  <span
+                    v-if="adv.kind === 'destiny_weapon' && !adv.satisfied"
+                    class="shrink-0 rounded bg-[#f59e0b] px-1 py-[1px] text-[9px] font-black leading-none text-[#140f05]"
+                  >
+                    首件必锁
+                  </span>
                   <span class="truncate text-[11.5px] font-extrabold leading-tight text-[#fef08a]">
                     {{ adv.title }}
                   </span>
                   <span
-                    v-if="adv.satisfied"
+                    v-if="adv.kind === 'destiny_weapon' && !adv.satisfied"
+                    class="shrink-0 text-[9px] font-bold leading-none text-[#fca5a5]"
+                  >
+                    不可售出
+                  </span>
+                  <span
+                    v-else-if="adv.satisfied"
                     class="shrink-0 rounded border border-[#34d399]/60 bg-[#064e3b]/85 px-1 py-[1px] text-[9px] font-bold leading-none text-[#6ee7b7]"
                   >
-                    已配齐
+                    {{ adv.kind === 'destiny_weapon' ? '已锁定' : '已配齐' }}
                   </span>
                 </div>
                 <div
-                  class="mt-0.5 truncate text-[10.5px] leading-tight text-[#e5d5b3]"
+                  class="mt-0.5 text-[10.5px] leading-tight text-[#e5d5b3]"
+                  :class="adv.kind === 'destiny_weapon' && !adv.satisfied ? 'line-clamp-2' : 'truncate'"
                   :title="adv.detail"
                 >
                   {{ adv.detail }}
@@ -767,14 +851,17 @@ const formattedCurrentGold = computed(() =>
               </div>
               <div
                 v-if="topSkill"
-                class="num mt-1 flex items-center gap-0.5 text-[12px] font-black leading-none text-[#7dd3fc]"
+                class="mt-1 flex items-center gap-1 leading-none"
               >
-                <template v-for="(key, idx) in topSkill.qwe.slice(0, 3)" :key="idx">
-                  <span>{{ key }}</span>
-                  <span v-if="idx < Math.min(topSkill.qwe.length, 3) - 1" class="text-[10px] text-[#64748b]">
-                    &gt;
-                  </span>
-                </template>
+                <span
+                  v-if="skillMainLabel"
+                  class="shrink-0 rounded border border-[#38d9e8]/55 bg-[#38d9e8]/18 px-1 py-[1px] text-[10.5px] font-black text-[#fff]"
+                >
+                  {{ skillMainLabel }}
+                </span>
+                <span class="num truncate text-[10.5px] font-bold text-[#7dd3fc]">
+                  {{ topSkill.qwe.slice(0, 3).join(">") }}
+                </span>
               </div>
               <div v-else class="mt-1 text-[10.5px] text-[#64748b]">—</div>
             </div>
@@ -845,6 +932,83 @@ const formattedCurrentGold = computed(() =>
                 </div>
                 <span v-if="!bootIds.length" class="text-[10.5px] text-[#64748b]">—</span>
               </div>
+            </div>
+          </div>
+
+          <!-- C1.5. Curated / High-Elo KIWI Guide & Anti-Trap Insight Strip -->
+          <div
+            v-if="hasGuideInsights && heroGuide"
+            class="flex shrink-0 flex-col gap-1 rounded-lg border border-[#38d9e8]/35 bg-gradient-to-br from-[#0d2032]/[0.92] to-[#0c1220]/[0.95] px-2"
+            :class="isDense ? 'py-1' : 'py-1.5'"
+          >
+            <div class="flex items-center justify-between gap-1.5 text-[10px] leading-none">
+              <span class="font-extrabold text-[#7dd3fc]">海斗高分要点</span>
+              <div class="flex items-center gap-1">
+                <span
+                  v-if="heroGuide.ludenFiltered"
+                  class="rounded border border-[#34d399]/45 bg-[#10b981]/15 px-1 py-[1px] text-[9px] font-bold text-[#6ee7b7]"
+                >
+                  已去卢登
+                </span>
+                <span
+                  class="rounded border px-1 py-[1px] text-[9px] font-bold"
+                  :class="
+                    heroGuide.isCurated
+                      ? 'border-[#f5c97a]/50 bg-[#f5c97a]/15 text-[#fde68a]'
+                      : 'border-[#34d399]/45 bg-[#10b981]/15 text-[#6ee7b7]'
+                  "
+                >
+                  {{ heroGuide.sourceLabel }}
+                </span>
+              </div>
+            </div>
+            <div class="flex flex-col gap-0.5 text-[10.5px] leading-[1.35] text-[#dbeafe]">
+              <div v-if="heroGuide.skillReason" class="flex items-start gap-1">
+                <span
+                  class="mt-[1px] shrink-0 rounded border border-[#38bdf8]/40 bg-[#38bdf8]/18 px-1 py-[0.5px] text-[9px] font-extrabold leading-none text-[#7dd3fc]"
+                >
+                  加点
+                </span>
+                <span class="min-w-0 flex-1">{{ heroGuide.skillReason }}</span>
+              </div>
+              <div v-if="heroGuide.playTip" class="flex items-start gap-1">
+                <span
+                  class="mt-[1px] shrink-0 rounded border border-[#f5c97a]/40 bg-[#f5c97a]/16 px-1 py-[0.5px] text-[9px] font-extrabold leading-none text-[#fde68a]"
+                >
+                  打法
+                </span>
+                <span class="min-w-0 flex-1">{{ heroGuide.playTip }}</span>
+              </div>
+              <div v-if="heroGuide.avoidTip" class="flex items-start gap-1">
+                <span
+                  class="mt-[1px] shrink-0 rounded border border-[#fb7185]/45 bg-[#f43f5e]/18 px-1 py-[0.5px] text-[9px] font-extrabold leading-none text-[#fda4af]"
+                >
+                  避坑
+                </span>
+                <span class="min-w-0 flex-1">{{ heroGuide.avoidTip }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- C1.8. Multi-Archetype Auto Indicator (for dual-build champs like Kai'Sa / Malphite / Kog'Maw) -->
+          <div
+            v-if="buildArchetypes.length >= 2"
+            class="flex shrink-0 items-center justify-between gap-1.5 rounded-lg border border-white/[0.08] bg-[#101828]/[0.92] px-2 py-1 text-[10px]"
+          >
+            <span class="font-bold text-[#94a3b8]">流派路线</span>
+            <div class="flex flex-wrap items-center gap-1">
+              <span
+                v-for="arch in buildArchetypes.slice(0, 3)"
+                :key="arch.key"
+                class="num rounded border px-1.5 py-[1px] text-[10px] font-extrabold leading-none"
+                :class="
+                  activeArchetypeKey === arch.key
+                    ? 'border-[#38d9e8]/75 bg-[#38d9e8]/20 text-white'
+                    : 'border-white/12 bg-white/[0.04] text-[#94a3b8]'
+                "
+              >
+                {{ arch.label }} {{ (arch.winRate * 100).toFixed(0) }}%
+              </span>
             </div>
           </div>
 

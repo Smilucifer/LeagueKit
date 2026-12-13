@@ -31,12 +31,29 @@ const isAramOrKiwi = computed(() => {
   return liveStore.game.queueFilter === "kiwi" || liveStore.game.queueFilter === "aram";
 });
 
+const usingHighEloRatings = computed(() => {
+  const pref = layout.value?.draftRatingSource ?? "highElo";
+  return pref !== "hex101" && (matchesStore.hexData.highEloHeroes?.length ?? 0) >= 50;
+});
+
 const heroRankMap = computed(() => {
   const m = new Map<number, HexHeroRankRow>();
-  for (const h of matchesStore.hexData.heroes) {
+  const rows = usingHighEloRatings.value
+    ? matchesStore.hexData.highEloHeroes ?? []
+    : matchesStore.hexData.heroes;
+  for (const h of rows) {
     m.set(h.championId, h);
   }
   return m;
+});
+
+const ratingSourceShortLabel = computed(() => {
+  if (!isKiwi.value) return "大乱斗";
+  if (usingHighEloRatings.value) {
+    const v = matchesStore.hexData.highEloVersion;
+    return v ? `全球高分 ${v}` : "全球高分";
+  }
+  return "海斗 101";
 });
 
 function heroGradeFromRow(row?: HexHeroRankRow): string {
@@ -197,6 +214,90 @@ const topHeroAugments = computed(() => {
     };
   });
 });
+
+const topSummonerSpells = computed(() => {
+  const pair = localBuild.value?.summoners?.[0];
+  if (!pair || pair.spellIds.length < 2) return [];
+  return pair.spellIds
+    .map((id) => ({
+      id,
+      iconUrl: matchesStore.summonerSpellIconUrl(id),
+    }))
+    .filter((sp): sp is { id: number; iconUrl: string } => Boolean(sp.iconUrl));
+});
+
+// KIWI / ARAM ChampSelect team composition gap check & bench fill badges
+const kiwiCompNeeds = computed(() => {
+  if (!isAramOrKiwi.value) {
+    return { needFrontline: false, needAd: false, needAp: false, alertText: "" };
+  }
+  let picked = 0;
+  let tank = 0;
+  let ap = 0;
+  let ad = 0;
+  for (const p of myTeam.value) {
+    if (!p.championId || p.championId <= 0) continue;
+    picked += 1;
+    const tags = matchesStore.championMeta(p.championId)?.tags ?? [];
+    if (tags.includes("Tank")) tank += 1;
+    if (tags.includes("Mage")) ap += 1;
+    if (tags.includes("Marksman") || tags.includes("Fighter") || tags.includes("Assassin")) ad += 1;
+  }
+  if (picked < 3) {
+    return { needFrontline: false, needAd: false, needAp: false, alertText: "" };
+  }
+  const needFrontline = tank === 0;
+  const needAd = ad === 0;
+  const needAp = ap === 0;
+
+  const benchNamesFor = (kind: "frontline" | "ad" | "ap"): string[] => {
+    return benchSlotsInOrder.value
+      .filter((h) => h.championId > 0 && ["S", "A", "B"].includes(h.grade))
+      .filter((h) => {
+        const tags = matchesStore.championMeta(h.championId)?.tags ?? [];
+        if (kind === "frontline") return tags.includes("Tank");
+        if (kind === "ad") return tags.includes("Marksman") || tags.includes("Fighter");
+        return tags.includes("Mage");
+      })
+      .sort((a, b) => (b.winRate ?? 0) - (a.winRate ?? 0))
+      .slice(0, 2)
+      .map((h) => h.name);
+  };
+
+  let alertText = "";
+  if (needFrontline) {
+    const names = benchNamesFor("frontline");
+    alertText = names.length
+      ? `🛡 我方 0 前排 · 备战席有「${names.join(" / ")}」可补位`
+      : "🛡 我方偏脆 0 前排，注意留控或补坦";
+  } else if (needAd) {
+    const names = benchNamesFor("ad");
+    alertText = names.length
+      ? `⚔ 我方纯法伤 · 备战席有「${names.join(" / ")}」可补 AD`
+      : "⚔ 我方偏全法伤，易被魔抗克制";
+  } else if (needAp) {
+    const names = benchNamesFor("ap");
+    alertText = names.length
+      ? `✨ 我方纯物理 · 备战席有「${names.join(" / ")}」可补 AP`
+      : "✨ 我方偏全物理，建议补 AP 伤害";
+  }
+  return { needFrontline, needAd, needAp, alertText };
+});
+
+function benchFillBadge(h: CandidateHeroView): { label: string; cls: string } | null {
+  if (h.championId <= 0 || !["S", "A", "B"].includes(h.grade)) return null;
+  const tags = matchesStore.championMeta(h.championId)?.tags ?? [];
+  if (kiwiCompNeeds.value.needFrontline && tags.includes("Tank")) {
+    return { label: "补前排", cls: "bg-[#0ea5e9] text-[#041b2c]" };
+  }
+  if (kiwiCompNeeds.value.needAd && (tags.includes("Marksman") || tags.includes("Fighter"))) {
+    return { label: "补AD", cls: "bg-[#f59e0b] text-[#1a1102]" };
+  }
+  if (kiwiCompNeeds.value.needAp && tags.includes("Mage")) {
+    return { label: "补AP", cls: "bg-[#c084fc] text-[#1a0529]" };
+  }
+  return null;
+}
 
 // ========================
 // Summoner's Rift Ranked Mode Helpers
@@ -382,10 +483,19 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
             :class="[
               h.championId === bestBenchId
                 ? 'border-[#f5c97a]/90 bg-[#1e170b]/95 ring-1 ring-[#f5c97a]/55'
-                : 'border-white/20 bg-[#090e17]/94',
+                : benchFillBadge(h)
+                  ? 'border-[#38d9e8]/80 bg-[#091624]/95 ring-1 ring-[#38d9e8]/45'
+                  : 'border-white/20 bg-[#090e17]/94',
               hoveredTipId === `draft-bench-${h.slotIndex}-${h.championId}` ? 'z-50' : 'z-10',
             ]"
           >
+            <span
+              v-if="benchFillBadge(h)"
+              class="absolute -top-2.5 left-1/2 -translate-x-1/2 whitespace-nowrap rounded px-1 py-[0.5px] text-[8.5px] font-black leading-none shadow"
+              :class="benchFillBadge(h)?.cls"
+            >
+              {{ benchFillBadge(h)?.label }}
+            </span>
             <div class="flex items-center gap-1 leading-none">
               <span
                 class="flex h-5 min-w-[20px] items-center justify-center rounded border px-1 text-[12.5px] font-black leading-none"
@@ -435,7 +545,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
             <div class="min-w-0 leading-tight">
               <div class="truncate text-[14px] font-bold text-white">{{ localChampView.name }}</div>
               <div class="num text-[11px] text-[#94a3b8]">
-                <template v-if="localChampView.rank">#{{ localChampView.rank }} · </template>{{ isKiwi ? "海斗 101" : "大乱斗" }}
+                <template v-if="localChampView.rank">#{{ localChampView.rank }} · </template>{{ ratingSourceShortLabel }}
               </div>
             </div>
           </div>
@@ -465,9 +575,32 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
         </div>
 
         <div v-if="localBuild" class="mt-2 flex flex-col gap-1.5 text-[12px]">
-          <div v-if="localBuild.skills.length" class="flex items-center justify-between">
-            <span class="text-[#94a3b8]">加点</span>
-            <span class="num font-bold text-[#7dd3fc]">{{ localBuild.skills[0].qwe.join(" > ") }}</span>
+          <div v-if="localBuild.skills.length || topSummonerSpells.length" class="flex items-center justify-between gap-1.5">
+            <span class="text-[#94a3b8]">{{ topSummonerSpells.length ? "加点 / 技能" : "加点" }}</span>
+            <div class="flex items-center gap-1.5">
+              <span
+                v-if="localBuild.guide?.skillMainLabel"
+                class="rounded border border-[#38d9e8]/50 bg-[#38d9e8]/15 px-1.5 py-[1px] text-[11px] font-black leading-none text-[#7dd3fc]"
+              >
+                {{ localBuild.guide.skillMainLabel }}
+              </span>
+              <span v-if="localBuild.skills.length" class="num font-bold text-[#cbd5e1]">{{ localBuild.skills[0].qwe.join(" > ") }}</span>
+              <div v-if="topSummonerSpells.length" class="flex items-center gap-0.5 pl-0.5">
+                <img
+                  v-for="sp in topSummonerSpells"
+                  :key="sp.id"
+                  :src="sp.iconUrl"
+                  alt=""
+                  class="h-[18px] w-[18px] rounded border border-white/25 object-cover"
+                />
+              </div>
+              <span
+                v-if="localBuild.guide?.isCurated"
+                class="rounded border border-[#f5c97a]/50 bg-[#f5c97a]/15 px-1 py-[1px] text-[9.5px] font-bold leading-none text-[#fde68a]"
+              >
+                精修
+              </span>
+            </div>
           </div>
           <div v-if="localBuild.core.length" class="flex items-center justify-between gap-2">
             <span class="text-[#94a3b8]">核心</span>
@@ -481,6 +614,19 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
                 />
               </template>
             </div>
+          </div>
+          <div
+            v-if="kiwiCompNeeds.alertText"
+            class="mt-0.5 rounded-lg border border-[#38bdf8]/45 bg-[#0284c7]/18 px-2 py-1 text-[10.5px] font-bold leading-tight text-[#bae6fd]"
+          >
+            {{ kiwiCompNeeds.alertText }}
+          </div>
+          <div
+            v-if="localBuild.guide?.playTip || localBuild.guide?.skillReason"
+            class="mt-0.5 rounded-lg border border-[#f5c97a]/30 bg-[#f5c97a]/[0.08] px-2 py-1.5 text-[10.5px] leading-[1.38] text-[#e2e8f0]"
+          >
+            <span class="font-extrabold text-[#fde68a]">海斗要点：</span>
+            <span>{{ localBuild.guide?.playTip || localBuild.guide?.skillReason }}</span>
           </div>
           <div v-if="isKiwi && topHeroAugments.length" class="mt-0.5 flex flex-wrap gap-1.5 border-t border-white/8 pt-1.5">
             <span

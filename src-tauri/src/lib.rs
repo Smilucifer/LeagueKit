@@ -195,7 +195,16 @@ async fn get_hex_data(
             return Ok((*current).clone());
         }
     }
-    let loaded = sources::hex101::load_or_fetch_hex_data(&state.0.hex_http, force).await;
+    let (mut loaded, he_ranks) = tokio::join!(
+        sources::hex101::load_or_fetch_hex_data(&state.0.hex_http, force),
+        sources::aramkit::load_or_fetch_high_elo_champion_rankings(&state.0.hex_http, force)
+    );
+    if !he_ranks.heroes.is_empty() {
+        loaded.high_elo_heroes = he_ranks.heroes;
+        if !he_ranks.version.is_empty() {
+            loaded.high_elo_version = Some(he_ranks.version);
+        }
+    }
     if force || state.0.big_data_stages.read().await.by_augment.is_empty() {
         let st = Arc::clone(&state.0);
         tauri::async_runtime::spawn(async move {
@@ -218,6 +227,153 @@ async fn get_hex_data(
         *guard = Arc::new(loaded.clone());
     }
     Ok(loaded)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonalAugmentStatRow {
+    augment_id: u32,
+    name: String,
+    level: String,
+    level_zh: String,
+    icon_url: String,
+    games: usize,
+    wins: usize,
+    losses: usize,
+    win_rate: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersonalAugmentAudit {
+    puuid: String,
+    scanned_games: usize,
+    min_games: usize,
+    qualified_count: usize,
+    top_best: Vec<PersonalAugmentStatRow>,
+    top_traps: Vec<PersonalAugmentStatRow>,
+    all_qualified: Vec<PersonalAugmentStatRow>,
+}
+
+#[tauri::command]
+async fn get_personal_augment_audit(
+    state: State<'_, ManagedState>,
+    puuid: Option<String>,
+    min_games: Option<usize>,
+) -> Result<PersonalAugmentAudit, String> {
+    let min_g = min_games.unwrap_or(5).max(1);
+    let target_puuid = match puuid.filter(|s| !s.trim().is_empty()) {
+        Some(p) => p,
+        None => state
+            .0
+            .connection
+            .read()
+            .await
+            .summoner
+            .as_ref()
+            .map(|s| s.puuid.clone())
+            .unwrap_or_default(),
+    };
+    if target_puuid.is_empty() {
+        return Ok(PersonalAugmentAudit {
+            puuid: String::new(),
+            scanned_games: 0,
+            min_games: min_g,
+            qualified_count: 0,
+            top_best: Vec::new(),
+            top_traps: Vec::new(),
+            all_qualified: Vec::new(),
+        });
+    }
+
+    let matches = state
+        .0
+        .storage
+        .list_player_matches(&target_puuid, &[2400, 3270], 600)?;
+    let hex_data = Arc::clone(&*state.0.hex_data.read().await);
+
+    let mut scanned_games = 0usize;
+    let mut agg: std::collections::HashMap<u32, (usize, usize)> = std::collections::HashMap::new();
+    for m in &matches {
+        if m.game_duration_sec < 240 {
+            continue;
+        }
+        let Some(me) = m.participants.iter().find(|p| p.puuid == target_puuid) else {
+            continue;
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut has_any = false;
+        for &aid in &me.augments {
+            if aid == 0 || !seen.insert(aid) {
+                continue;
+            }
+            has_any = true;
+            let entry = agg.entry(aid).or_insert((0, 0));
+            entry.0 += 1;
+            if me.win {
+                entry.1 += 1;
+            }
+        }
+        if has_any {
+            scanned_games += 1;
+        }
+    }
+
+    let mut rows: Vec<PersonalAugmentStatRow> = agg
+        .into_iter()
+        .filter(|(_, (games, _))| *games >= min_g)
+        .map(|(aid, (games, wins))| {
+            let meta = hex_data.catalog.get(&aid);
+            PersonalAugmentStatRow {
+                augment_id: aid,
+                name: meta
+                    .map(|m| m.name.clone())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("强化 #{aid}")),
+                level: meta.map(|m| m.level.clone()).unwrap_or_default(),
+                level_zh: meta
+                    .map(|m| m.level_zh.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "强化".to_string()),
+                icon_url: meta.map(|m| m.icon_url.clone()).unwrap_or_default(),
+                games,
+                wins,
+                losses: games.saturating_sub(wins),
+                win_rate: (wins as f64) / (games as f64),
+            }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        b.win_rate
+            .total_cmp(&a.win_rate)
+            .then_with(|| b.games.cmp(&a.games))
+    });
+    let qualified_count = rows.len();
+    let top_best: Vec<PersonalAugmentStatRow> = rows.iter().take(5).cloned().collect();
+    let best_ids: std::collections::HashSet<u32> =
+        top_best.iter().map(|r| r.augment_id).collect();
+    let mut trap_candidates: Vec<PersonalAugmentStatRow> = rows
+        .iter()
+        .filter(|r| qualified_count < 6 || !best_ids.contains(&r.augment_id))
+        .cloned()
+        .collect();
+    trap_candidates.sort_by(|a, b| {
+        a.win_rate
+            .total_cmp(&b.win_rate)
+            .then_with(|| b.games.cmp(&a.games))
+    });
+    let top_traps: Vec<PersonalAugmentStatRow> = trap_candidates.into_iter().take(5).collect();
+
+    Ok(PersonalAugmentAudit {
+        puuid: target_puuid,
+        scanned_games,
+        min_games: min_g,
+        qualified_count,
+        top_best,
+        top_traps,
+        all_qualified: rows,
+    })
 }
 
 #[tauri::command]
@@ -619,7 +775,16 @@ pub fn run() {
                 let st = Arc::clone(&runtime_for_setup);
                 let ah = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let hex_snap = sources::hex101::load_or_fetch_hex_data(&st.hex_http, false).await;
+                    let (mut hex_snap, he_ranks) = tokio::join!(
+                        sources::hex101::load_or_fetch_hex_data(&st.hex_http, false),
+                        sources::aramkit::load_or_fetch_high_elo_champion_rankings(&st.hex_http, false)
+                    );
+                    if !he_ranks.heroes.is_empty() {
+                        hex_snap.high_elo_heroes = he_ranks.heroes;
+                        if !he_ranks.version.is_empty() {
+                            hex_snap.high_elo_version = Some(he_ranks.version);
+                        }
+                    }
                     if !hex_snap.catalog.is_empty() || !hex_snap.augments.is_empty() {
                         let catalog_for_icons = hex_snap.catalog.clone();
                         let mut guard = st.hex_data.write().await;
@@ -761,6 +926,7 @@ pub fn run() {
             hide_all_overlays,
             get_ddragon_meta,
             get_hex_data,
+            get_personal_augment_audit,
             get_patch_notes,
             sync_player_matches,
             get_match_timeline,

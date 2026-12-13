@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
+import { useAppStore } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
+import { safeInvoke } from "@/lib/tauri";
 import { hexRarityBadgeClass, hexValueTierClass } from "@/lib/scoreTheme";
-import type { HexAugmentRankRow, HexHeroRankRow } from "@/types/ipc";
-import { Sparkles, Search, RefreshCw, ArrowUpDown, Trophy, Flame, Info, ChevronLeft, ChevronRight } from "lucide-vue-next";
+import type { HexAugmentRankRow, HexHeroRankRow, PersonalAugmentAudit } from "@/types/ipc";
+import { Sparkles, Search, RefreshCw, ArrowUpDown, Trophy, Flame, Info, ChevronLeft, ChevronRight, BarChart3 } from "lucide-vue-next";
 
+const appStore = useAppStore();
 const matchesStore = useMatchesStore();
 
-type SubMode = "augments" | "heroes";
+type SubMode = "augments" | "heroes" | "personal";
 type RarityFilter = "all" | "kPrismatic" | "kGold" | "kSilver";
 type TierFilter = "all" | "夯" | "顶级" | "人上人" | "NPC" | "拉完了";
 type AugSortKey = "winRate" | "avgValueDelta" | "pickRate" | "coveredHeroCount";
@@ -24,6 +27,25 @@ const heroSortDesc = ref(true);
 const expandedAugId = ref<number | null>(null);
 const page = ref(1);
 const pageSize = 40;
+const personalAudit = ref<PersonalAugmentAudit | null>(null);
+const personalLoading = ref(false);
+
+async function loadPersonalAudit() {
+  personalLoading.value = true;
+  try {
+    const puuid =
+      matchesStore.activePuuid || appStore.connection.summoner?.puuid || undefined;
+    const res = await safeInvoke<PersonalAugmentAudit>("get_personal_augment_audit", {
+      puuid,
+      minGames: 5,
+    });
+    if (res) {
+      personalAudit.value = res;
+    }
+  } finally {
+    personalLoading.value = false;
+  }
+}
 
 const snap = computed(() => matchesStore.hexData);
 
@@ -86,10 +108,13 @@ const totalItems = computed(() =>
 const totalPages = computed(() => Math.max(1, Math.ceil(totalItems.value / pageSize)));
 const safePage = computed(() => Math.min(page.value, totalPages.value));
 
-watch(subMode, () => {
+watch(subMode, (mode) => {
   query.value = "";
   page.value = 1;
   expandedAugId.value = null;
+  if (mode === "personal") {
+    void loadPersonalAudit();
+  }
 });
 
 watch([query, rarityFilter, tierFilter, augSortKey, augSortDesc, heroSortKey, heroSortDesc], () => {
@@ -198,6 +223,16 @@ function formatDate(d: string): string {
             <span class="inline-flex items-center gap-1.5">
               <Trophy class="h-3.5 w-3.5" />
               英雄强度榜
+            </span>
+          </button>
+          <button
+            type="button"
+            :class="subMode === 'personal' ? 'is-active' : ''"
+            @click="subMode = 'personal'"
+          >
+            <span class="inline-flex items-center gap-1.5">
+              <BarChart3 class="h-3.5 w-3.5" />
+              个人符文审计
             </span>
           </button>
         </div>
@@ -449,7 +484,7 @@ function formatDate(d: string): string {
       </div>
     </div>
 
-    <div v-else class="mac-card overflow-hidden">
+    <div v-else-if="subMode === 'heroes'" class="mac-card overflow-hidden">
       <div
         class="grid grid-cols-[64px_minmax(190px,1.2fr)_72px_104px_96px_minmax(240px,1.5fr)] items-center gap-3 border-b border-white/[0.07] bg-white/[0.025] px-4 py-2.5 text-[11px] font-semibold text-[#8d98ab]"
       >
@@ -566,8 +601,110 @@ function formatDate(d: string): string {
       </div>
     </div>
 
+    <div v-else-if="subMode === 'personal'" class="flex flex-col gap-3">
+      <div class="mac-card flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+        <div>
+          <div class="text-[14px] font-bold text-white">我的个人海克斯符文胜率审计</div>
+          <div class="mt-0.5 text-[12px] text-[#8d98ab]">
+            <template v-if="personalAudit && personalAudit.scannedGames > 0">
+              统计口径：本地已存 {{ personalAudit.scannedGames }} 场有效海斗对局（仅展示样本 ≥ {{ personalAudit.minGames }} 场，共 {{ personalAudit.qualifiedCount }} 枚达标）
+            </template>
+            <template v-else>
+              纯本地 SQLite 只读统计，零网络请求；先在「战绩查询」同步本账号海斗对局即可生成
+            </template>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-2.5 text-[11px] font-medium text-[#d5dce8] transition-colors hover:bg-white/[0.1] hover:text-white disabled:opacity-50"
+          :disabled="personalLoading"
+          @click="loadPersonalAudit"
+        >
+          <RefreshCw class="h-3 w-3" :class="personalLoading ? 'animate-spin' : ''" />
+          重新统计
+        </button>
+      </div>
+
+      <div
+        v-if="!personalAudit || personalAudit.qualifiedCount === 0"
+        class="mac-card px-4 py-12 text-center text-[13px] text-[#8d98ab]"
+      >
+        {{ personalLoading ? "正在统计本地战绩库..." : "暂未找到样本 ≥ 5 场的海斗强化记录，请先在「战绩查询」同步本账号海斗战绩。" }}
+      </div>
+
+      <div v-else class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        <div class="mac-card p-3.5">
+          <div class="mb-2.5 flex items-center justify-between">
+            <span class="text-[13px] font-extrabold text-[#6ee7b7]">★ 我的本命神符（胜率 Top 5）</span>
+            <span class="text-[11px] text-[#8d98ab]">样本 ≥ {{ personalAudit.minGames }} 场</span>
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <div
+              v-for="row in personalAudit.topBest"
+              :key="row.augmentId"
+              class="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/25 px-2.5 py-2"
+            >
+              <div class="flex min-w-0 items-center gap-2">
+                <img
+                  v-if="row.iconUrl"
+                  :src="row.iconUrl"
+                  :alt="row.name"
+                  class="h-7 w-7 shrink-0 rounded-md border border-white/15 object-cover"
+                />
+                <div class="min-w-0">
+                  <div class="truncate text-[12.5px] font-bold text-white">{{ row.name }}</div>
+                  <div class="num text-[11px] text-[#8d98ab]">{{ row.levelZh }} · {{ row.games }} 场</div>
+                </div>
+              </div>
+              <div class="num flex shrink-0 items-center gap-2">
+                <div class="h-1.5 w-20 overflow-hidden rounded-full bg-white/[0.08]">
+                  <div class="h-full rounded-full bg-[#34d399]" :style="{ width: `${Math.round(row.winRate * 100)}%` }" />
+                </div>
+                <span class="w-12 text-right text-[12.5px] font-extrabold text-[#6ee7b7]">{{ formatPct(row.winRate) }}</span>
+                <span class="w-14 text-right text-[11px] text-[#8d98ab]">{{ row.wins }}胜{{ row.losses }}负</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="mac-card p-3.5">
+          <div class="mb-2.5 flex items-center justify-between">
+            <span class="text-[13px] font-extrabold text-[#fda4af]">⚠ 我的个人陷阱（胜率最低 5 枚）</span>
+            <span class="text-[11px] text-[#8d98ab]">样本 ≥ {{ personalAudit.minGames }} 场</span>
+          </div>
+          <div class="flex flex-col gap-1.5">
+            <div
+              v-for="row in personalAudit.topTraps"
+              :key="row.augmentId"
+              class="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/25 px-2.5 py-2"
+            >
+              <div class="flex min-w-0 items-center gap-2">
+                <img
+                  v-if="row.iconUrl"
+                  :src="row.iconUrl"
+                  :alt="row.name"
+                  class="h-7 w-7 shrink-0 rounded-md border border-white/15 object-cover"
+                />
+                <div class="min-w-0">
+                  <div class="truncate text-[12.5px] font-bold text-white">{{ row.name }}</div>
+                  <div class="num text-[11px] text-[#8d98ab]">{{ row.levelZh }} · {{ row.games }} 场</div>
+                </div>
+              </div>
+              <div class="num flex shrink-0 items-center gap-2">
+                <div class="h-1.5 w-20 overflow-hidden rounded-full bg-white/[0.08]">
+                  <div class="h-full rounded-full bg-[#fb7185]" :style="{ width: `${Math.round(row.winRate * 100)}%` }" />
+                </div>
+                <span class="w-12 text-right text-[12.5px] font-extrabold text-[#fda4af]">{{ formatPct(row.winRate) }}</span>
+                <span class="w-14 text-right text-[11px] text-[#8d98ab]">{{ row.wins }}胜{{ row.losses }}负</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div
-      v-if="totalPages > 1"
+      v-if="subMode !== 'personal' && totalPages > 1"
       class="mac-card flex items-center justify-between px-4 py-2.5 text-[12px] text-[#9aa5b8]"
     >
       <span class="num">共 {{ totalItems }} 条 · 第 {{ safePage }} / {{ totalPages }} 页（每页 {{ pageSize }} 条）</span>

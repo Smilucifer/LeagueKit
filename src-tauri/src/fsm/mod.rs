@@ -173,7 +173,15 @@ impl AppRuntimeState {
                 }
             }
         }
-        let fetched = hex101::load_or_fetch_hero_build(&self.hex_http, champion_id, force_refresh).await;
+        let (mut fetched, high_elo) = tokio::join!(
+            hex101::load_or_fetch_hero_build(&self.hex_http, champion_id, force_refresh),
+            crate::sources::aramkit::load_or_fetch_hero_high_elo(
+                &self.hex_http,
+                champion_id,
+                force_refresh
+            )
+        );
+        crate::sources::kiwi_guides::enrich_hero_build(&mut fetched, high_elo.as_ref());
         // Only cache non-empty hero build responses so transient failures retry cleanly
         if has_payload(&fetched) {
             {
@@ -275,6 +283,7 @@ impl AppRuntimeState {
         let live_client = self.live_client.read().await.clone();
         let live_game_champ = self.live_game.read().await.local_champion_id;
         let special_rules = self.layout.read().await.special_build_rules.clone();
+        let picked_augments = self.picked_augments.read().await.clone();
         let current_round = self.current_augment_round().await;
 
         let hero_id = if live_client.active_champion_id > 0 {
@@ -308,6 +317,7 @@ impl AppRuntimeState {
             owned_items,
             tactics,
             special_rules,
+            picked_augments,
             current_round,
         }
     }
@@ -322,6 +332,7 @@ pub struct OcrContext {
     pub owned_items: Vec<u32>,
     pub tactics: Option<ocr::tactics::LiveTeamTactics>,
     pub special_rules: Vec<overlay::SpecialBuildRule>,
+    pub picked_augments: Vec<u32>,
     pub current_round: u8,
 }
 
@@ -513,6 +524,7 @@ pub fn spawn_augment_ocr_watcher(
             owned_items,
             tactics,
             special_rules,
+            picked_augments,
             current_round,
         } = ctx;
 
@@ -524,8 +536,9 @@ pub fn spawn_augment_ocr_watcher(
             let items_c = owned_items.clone();
             let tactics_c = tactics.clone();
             let rules_c = special_rules.clone();
+            let picked_c = picked_augments.clone();
             tokio::task::spawn_blocking(move || {
-                ocr::run_native_augment_ocr(
+                let mut ev = ocr::run_native_augment_ocr(
                     rect,
                     &hex_c,
                     hero_id,
@@ -536,10 +549,18 @@ pub fn spawn_augment_ocr_watcher(
                     current_round,
                     &bd_c,
                     &dd_c,
-                )
+                );
+                ocr::apply_dual_augment_combo_boost(
+                    &mut ev.slots,
+                    &picked_c,
+                    build_c.as_ref(),
+                    &hex_c,
+                );
+                ev
             })
         };
 
+        ocr::reset_mouse_click_latch();
         let mut watch_tracker = ocr::AugmentWatchTracker::default();
         let mut last_emitted_event: Option<OcrAugmentResultEvent> = None;
         let mut scan_idx: usize = 0;
@@ -620,22 +641,31 @@ pub fn spawn_augment_ocr_watcher(
             if event.card_count == 3 || event.card_count == 4 {
                 current_card_count = event.card_count as usize;
             }
+            // Capture any click that happened during OCR inference via latched 0x8001 bit
+            if let Some(r) = rect {
+                if let Some(slot) = ocr::detect_card_body_click_n(r, current_card_count) {
+                    last_card_click = Some((Instant::now(), slot));
+                }
+            }
 
-            // Multi-frame non-regressing slot healing: preserve previously matched cards across
-            // transient animation/hover drops without blocking rerolls.
-            ocr::heal_augment_event_with_prev(last_emitted_event.as_ref(), &mut event);
-
-            // Only update last_hovered_slot on valid modal frames (>=2 matched cards)
-            if event.slots.iter().filter(|s| s.matched).count() >= 2 {
+            // Evaluate watch_tracker on RAW unhealed slots FIRST so a single post-pick background
+            // false positive can NEVER be healed into a fake 3-card match that keeps the overlay stuck!
+            let raw_matched_count = event.slots.iter().filter(|s| s.matched).count();
+            if raw_matched_count >= 2 {
                 if let Some(slot) = cursor_slot_before_scan {
                     last_hovered_slot = Some(slot);
                 }
             }
 
             let clicked_card_recently = last_card_click
-                .map(|(t, _)| t.elapsed() <= Duration::from_secs(3))
+                .map(|(t, _)| t.elapsed() <= Duration::from_secs(4))
                 .unwrap_or(false);
             let action = watch_tracker.step_with_context(&event.slots, tab_held, clicked_card_recently);
+
+            // Multi-frame non-regressing slot healing ONLY when modal is confirmed still open
+            if raw_matched_count >= 2 && action != ocr::AugmentWatchAction::DismissOverlay {
+                ocr::heal_augment_event_with_prev(last_emitted_event.as_ref(), &mut event);
+            }
 
             if scan_idx == 0 {
                 last_emitted_event = Some(event.clone());
@@ -757,7 +787,7 @@ fn spawn_silent_augment_auto_probe(
         }
 
         let res = tokio::task::spawn_blocking(move || {
-            ocr::run_native_augment_ocr(
+            let mut ev = ocr::run_native_augment_ocr(
                 Some(game_rect),
                 &ctx.hex_data,
                 ctx.hero_id,
@@ -768,7 +798,14 @@ fn spawn_silent_augment_auto_probe(
                 ctx.current_round,
                 &ctx.big_data,
                 &ctx.ddragon,
-            )
+            );
+            ocr::apply_dual_augment_combo_boost(
+                &mut ev.slots,
+                &ctx.picked_augments,
+                ctx.hero_build.as_ref(),
+                &ctx.hex_data,
+            );
+            ev
         })
         .await;
 

@@ -671,6 +671,75 @@ pub fn analyze_live_team_tactics(
     })
 }
 
+/// Official KIWI Augment ID for 命运之武器 (Weapon of Destiny).
+pub const AUGMENT_DESTINY_WEAPON_ID: u32 = 3081;
+
+fn is_destiny_weapon_augment(aid: u32, name: &str, tooltip: &str) -> bool {
+    aid == AUGMENT_DESTINY_WEAPON_ID
+        || name.contains("命运之武器")
+        || tooltip.contains("命运之武器")
+        || tooltip.contains("第一件传说级装备")
+}
+
+/// Role-based first legendary item plan for 命运之武器 (3081).
+/// Returns `(role_label, recommended_item_ids, item_names, reason)`.
+pub fn destiny_weapon_plan(
+    self_arch: KiwiArchetype,
+    self_profile: DamageProfile,
+    enemy_shield_count: usize,
+) -> (&'static str, Vec<u32>, &'static str, &'static str) {
+    match self_arch {
+        KiwiArchetype::Marksman => (
+            "射手",
+            vec![3153],
+            "破败王者之刃",
+            "攻速、攻击力、吸血全部吃满升级倍率，打前排与脆皮通吃",
+        ),
+        KiwiArchetype::Tank => (
+            "坦克",
+            vec![3084],
+            "心之钢",
+            "双重无限叠层，最大生命值与被动伤害同步膨胀",
+        ),
+        KiwiArchetype::Enchanter => (
+            "软辅",
+            vec![6621],
+            "黎明核心",
+            "治疗护盾强度与法强双吃升级，中后期奶盾拉满",
+        ),
+        KiwiArchetype::PokeMage => (
+            "法师",
+            vec![4646],
+            "风暴狂涌",
+            "高法强+百分比移速吃满升级倍率，比卢登滚雪球快得多",
+        ),
+        KiwiArchetype::Bruiser | KiwiArchetype::Assassin => {
+            if self_profile == DamageProfile::Ap {
+                (
+                    "法系战士/刺客",
+                    vec![4646],
+                    "风暴狂涌",
+                    "高法强+百分比移速吃满升级倍率，进场爆发与机动拉满",
+                )
+            } else if enemy_shield_count >= 2 {
+                (
+                    "物理战士/刺客",
+                    vec![6695, 2517],
+                    "巨蛇之牙 / 无穷饥渴",
+                    "敌方多护盾可速锁巨蛇之牙，或常规锁无穷饥渴吃满攻击与全能吸血",
+                )
+            } else {
+                (
+                    "物理战士/刺客",
+                    vec![2517, 6695],
+                    "无穷饥渴 / 巨蛇之牙",
+                    "常规首件锁无穷饥渴吃满攻击与全能吸血；敌方多护盾可锁巨蛇之牙",
+                )
+            }
+        }
+    }
+}
+
 /// Check whether a `SpecialBuildRule` matches an augment by name keywords or tooltip semantics.
 pub fn rule_matches_augment(rule: &SpecialBuildRule, meta: &AugmentCatalogItem) -> bool {
     if !rule.enabled {
@@ -721,9 +790,27 @@ pub fn evaluate_augment_with_tactics(
     let tip = &meta.tooltip;
     let combined = format!("{} {}", meta.name, tip);
 
-    // Check special build rules first (e.g. 装甲冲击 -> 多锁子甲, 攻击附带法伤 -> 界弓)
+    // Check special build rules first (e.g. 装甲冲击 -> 多锁子甲, 攻击附带法伤 -> 界弓),
+    // and provide role-aware first-item lock hint for 命运之武器 (3081).
     let matched_rule = special_rules.iter().find(|r| rule_matches_augment(r, meta));
-    let special_build_hint = matched_rule.map(|r| r.advice.clone());
+    let special_build_hint = matched_rule.map(|r| r.advice.clone()).or_else(|| {
+        if is_destiny_weapon_augment(meta.id, &meta.name, tip) {
+            let arch = tactics
+                .map(|t| t.self_archetype)
+                .unwrap_or(KiwiArchetype::Bruiser);
+            let prof = tactics
+                .map(|t| t.self_damage_profile)
+                .unwrap_or(DamageProfile::Hybrid);
+            let shields = tactics.map(|t| t.enemy_shield_count).unwrap_or(0);
+            let (role_lbl, _, item_names, _) = destiny_weapon_plan(arch, prof, shields);
+            Some(format!(
+                "首件必锁（不可售出）：{} → {}",
+                role_lbl, item_names
+            ))
+        } else {
+            None
+        }
+    });
 
     let mut bonus = 0.0_f64;
     let mut reasons: Vec<String> = Vec::new();
@@ -1134,11 +1221,252 @@ pub fn compute_build_advisories_with_audit(
         .unwrap_or(KiwiArchetype::Bruiser);
 
     let mut emitted_families: HashSet<&'static str> = HashSet::new();
+    let enemy_shields = tactics.map(|t| t.enemy_shield_count).unwrap_or(0);
+    let has_legendary_item = owned_item_ids.iter().any(|&id| {
+        let base = id % 10000;
+        let is_boot = matches!(
+            base,
+            1001 | 2422 | 3005 | 3006 | 3009 | 3010 | 3013 | 3020 | 3047 | 3111 | 3117 | 3158
+        );
+        !is_boot
+            && ddragon
+                .get_item(id)
+                .map(|it| it.gold_total >= 2200)
+                .unwrap_or(false)
+    });
+
     for &aid in picked_augments {
         if covered_aug_ids.contains(&aid) {
             continue;
         }
-        let Some(meta) = hex_data.catalog.get(&aid) else {
+        let meta_opt = hex_data.catalog.get(&aid);
+        let aug_name = meta_opt
+            .map(|m| m.name.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(if aid == AUGMENT_DESTINY_WEAPON_ID {
+                "命运之武器"
+            } else {
+                ""
+            });
+        let aug_tip = meta_opt.map(|m| m.tooltip.as_str()).unwrap_or("");
+
+        // Highest-priority permanent lock rule: 命运之武器 (3081)
+        if is_destiny_weapon_augment(aid, aug_name, aug_tip)
+            && emitted_families.insert("destiny_weapon")
+        {
+            let (role_lbl, items, item_names, reason) =
+                destiny_weapon_plan(self_arch, self_profile, enemy_shields);
+            let matched_recommended = items.iter().any(|&rid| owned_base.contains(&(rid % 10000)));
+            let locked = has_legendary_item || matched_recommended;
+            let detail = if locked {
+                format!("首件传说装已永久绑定为命运之武器（不可售出）；{role_lbl}最优锁件：{item_names}")
+            } else {
+                format!("第一件传说装永久绑定且不可售出，务必先买对！{reason}")
+            };
+            let adv = BuildAdvisory {
+                id: "aug:destiny_weapon".to_string(),
+                kind: "destiny_weapon".to_string(),
+                title: format!("命运之武器 · {}首件必锁「{}」", role_lbl, item_names),
+                detail,
+                item_ids: items,
+                priority_before_core: !locked,
+                satisfied: locked,
+                urgency: if locked { "info" } else { "high" }.to_string(),
+                trigger_source: "augment".to_string(),
+            };
+            advisories.insert(0, adv);
+            continue;
+        }
+
+        // 2b. Live 16.24-verified Upgrade / Quest / Conversion build-altering augments (exact IDs)
+        let exact_alter: Option<(&'static str, &'static str, Vec<u32>, String, bool)> = match aid {
+            // --- 9 Verified Upgrade Augments ---
+            3150 => Some((
+                "upg_stormsurge",
+                "升级必出 · 风暴狂涌",
+                vec![4646],
+                "「升级：风暴狂涌」风啸改为范围AOE引爆+最大生命值魔伤，优先补风暴狂涌吃满升级".to_string(),
+                true,
+            )),
+            1336 => Some((
+                "upg_ie",
+                "升级必出 · 无尽之刃",
+                vec![3031],
+                "「升级：无尽之刃」已送暴击率与500G，买出无尽后暴击追加高额暴伤，优先堆暴击率".to_string(),
+                true,
+            )),
+            2157 => Some((
+                "upg_dd",
+                "升级必出 · 死亡之舞",
+                vec![6333],
+                "「升级：死亡之舞」击杀立刻回复125%额外AD生命值，战士/刺客核心续航必出".to_string(),
+                true,
+            )),
+            1320 => Some((
+                "upg_collector",
+                "升级必出 · 收集者",
+                vec![6676],
+                "「升级：收集者」提高处决斩杀线并额外产金币，早出收集者快速滚雪球".to_string(),
+                true,
+            )),
+            1318 => Some((
+                "upg_zhonya",
+                "升级必出 · 中娅沙漏",
+                vec![3157],
+                "「升级：中娅」大幅减CD且金身期间可自由移动，法系/进场英雄强烈推荐必出".to_string(),
+                true,
+            )),
+            1996 => {
+                let sheen_items = match (self_arch, self_profile) {
+                    (_, DamageProfile::Ap) => vec![3100],          // 巫妖之祸
+                    (KiwiArchetype::Tank, _) => vec![6662, 3078],  // 冰脉护手 / 三相
+                    (KiwiArchetype::Marksman, _) => vec![3508, 3078], // 夺萃之镰 / 三相
+                    _ => vec![3078, 6662],                         // 三相 / 冰拳
+                };
+                Some((
+                    "upg_sheen",
+                    "升级必出 · 咒刃耀光装",
+                    sheen_items,
+                    "「升级：耀光」咒刃附加额外最大生命值伤害并回血，优先补对应耀光成装".to_string(),
+                    true,
+                ))
+            }
+            1319 => Some((
+                "upg_immolate",
+                "升级必出 · 璀璨回响 / 日炎",
+                vec![6664, 3068],
+                "「升级：献祭」灼烧敌方英雄持续产金币，优先补璀璨回响或日炎圣盾滚经济".to_string(),
+                true,
+            )),
+            2140 => Some((
+                "upg_ravenous",
+                "升级必出 · 贪欲九头蛇",
+                vec![3074],
+                "「升级：贪欲九头蛇」强化范围清线与吸血爆发，物理战士/刺客优先出贪欲九头蛇".to_string(),
+                true,
+            )),
+            2143 => Some((
+                "upg_sundered",
+                "升级必出 · 焚天",
+                vec![6610],
+                "「升级：焚天」大幅强化进场首刀暴击与回复，战士核心优先补焚天".to_string(),
+                true,
+            )),
+            // --- 4 Verified Quest / Mechanic Augments ---
+            1156 => Some((
+                "quest_wooglet",
+                "任务必合 · 大帽 + 中娅",
+                vec![3089, 3157],
+                "「沃格勒特的巫师帽」已送无用大棒，买齐死亡之帽+中娅沙漏立刻合成神级沃格勒特帽".to_string(),
+                true,
+            )),
+            2141 => Some((
+                "quest_hydra",
+                "任务必合 · 三九头蛇",
+                vec![3748, 3074, 6698],
+                "「终极九头蛇」每件九头蛇送提亚马特，凑齐巨型+贪欲+亵渎九头蛇合成终极九头蛇".to_string(),
+                true,
+            )),
+            1154 => Some((
+                "quest_urf",
+                "任务提醒 · 海牛阿福的勇士",
+                vec![],
+                "前期多蹭参与击杀完成任务白拿神装「金铲铲」，注意预留1个空装备栏".to_string(),
+                false,
+            )),
+            1337 => Some((
+                "quest_king",
+                "机制提醒 · 尊我为王",
+                vec![],
+                "买出第一件核心传说装后，立刻乘坐敌方传送门即可加冕升级该装并白嫖1枚棱彩符文！".to_string(),
+                true,
+            )),
+            // --- 7 Verified Stat-Conversion Augments ---
+            1205 => Some((
+                "conv_ad_to_ap",
+                "属性反转 · 物理转魔法",
+                vec![3004, 3161],
+                "额外攻击力高倍率转为法强，推荐魔宗 + 朔极之矛等高AD装反哺巨额法强".to_string(),
+                true,
+            )),
+            1206 => Some((
+                "conv_ap_to_ad",
+                "属性反转 · 魔法转物理",
+                vec![3089, 4645, 3115],
+                "法术强度高倍率转为额外攻击力，可出大帽/影焰/纳什之牙换取极高AD爆发".to_string(),
+                true,
+            )),
+            2018 => {
+                let items = if self_profile == DamageProfile::Ap {
+                    vec![3115, 3124]
+                } else {
+                    vec![3085, 3046, 3124]
+                };
+                Some((
+                    "conv_as_to_ah",
+                    "攻速转急速 · 纯粹主义者",
+                    items,
+                    "所有攻击速度转化为技能急速，高攻速装备（纳什/飓风/绿叉）可换海量技能CD".to_string(),
+                    false,
+                ))
+            }
+            3018 => Some((
+                "conv_as_to_critdmg",
+                "攻速转暴伤 · 大腕",
+                vec![3031, 3046, 3085],
+                "攻击速度转化为暴击伤害，优先无尽之刃 + 绿叉/飓风拉满暴击与暴伤倍率".to_string(),
+                true,
+            )),
+            3059 => Some((
+                "conv_mana_to_ap",
+                "法力转法强 · 没法力没问题",
+                vec![3003, 6657, 2503],
+                "装备法力值全部转为法强并放大总法强，优先大天使 + 时光之杖 + 黯炎火炬叠蓝量".to_string(),
+                true,
+            )),
+            3063 => Some((
+                "conv_hp_to_leth",
+                "生命转穿甲 · 溺水之赠礼",
+                vec![3071, 3053, 2501],
+                "额外生命值转化为穿甲，优先黑切 + 血手 + 霸王血铠走半肉高穿甲路线".to_string(),
+                false,
+            )),
+            3058 => Some((
+                "conv_ad_to_as",
+                "攻击转攻速 · 嗡嗡怪兽",
+                vec![3072, 3031, 3004],
+                "攻击力转化为攻速并附带魔法特效，直接堆饮血/无尽/魔宗等高AD大件白嫖极高攻速".to_string(),
+                false,
+            )),
+            _ => None,
+        };
+
+        if let Some((fam, title, items, detail, prio)) = exact_alter {
+            if emitted_families.insert(fam) {
+                let satisfied = if items.is_empty() {
+                    false
+                } else if aid == 1156 {
+                    // Wooglet's quest requires BOTH Deathcap (3089) AND Zhonya's (3157)
+                    owned_base.contains(&3089) && owned_base.contains(&3157)
+                } else {
+                    items.iter().any(|&rid| owned_base.contains(&(rid % 10000)))
+                };
+                advisories.push(BuildAdvisory {
+                    id: format!("aug:{fam}"),
+                    kind: "augment_synergy".to_string(),
+                    title: title.to_string(),
+                    detail,
+                    item_ids: items,
+                    priority_before_core: prio && !satisfied,
+                    satisfied,
+                    urgency: "high".to_string(),
+                    trigger_source: "augment".to_string(),
+                });
+                continue;
+            }
+        }
+
+        let Some(meta) = meta_opt else {
             continue;
         };
         let combined = format!("{} {}", meta.name, meta.tooltip);
@@ -1954,5 +2282,145 @@ mod tests {
         assert!(advs.iter().any(|a| a.kind == "augment_synergy" && a.title.contains("歌利亚")));
         assert!(advs.iter().any(|a| a.id == "def:crit" && a.trigger_source == "death_audit" && a.item_ids.contains(&3143)));
         assert!(advs.iter().any(|a| a.kind == "grievous" && a.trigger_source == "death_audit"));
+    }
+
+    #[test]
+    fn destiny_weapon_recommends_exact_role_first_items_and_locks_after_legendary() {
+        assert_eq!(
+            destiny_weapon_plan(KiwiArchetype::Marksman, DamageProfile::Ad, 0).1,
+            vec![3153]
+        );
+        assert_eq!(
+            destiny_weapon_plan(KiwiArchetype::Bruiser, DamageProfile::Ad, 0).1,
+            vec![2517, 6695]
+        );
+        assert_eq!(
+            destiny_weapon_plan(KiwiArchetype::Assassin, DamageProfile::Ad, 2).1,
+            vec![6695, 2517]
+        );
+        assert_eq!(
+            destiny_weapon_plan(KiwiArchetype::PokeMage, DamageProfile::Ap, 0).1,
+            vec![4646]
+        );
+        assert_eq!(
+            destiny_weapon_plan(KiwiArchetype::Tank, DamageProfile::Tank, 0).1,
+            vec![3084]
+        );
+        assert_eq!(
+            destiny_weapon_plan(KiwiArchetype::Enchanter, DamageProfile::Ap, 0).1,
+            vec![6621]
+        );
+
+        let dd = sample_ddragon();
+        let hex = HexDataSnapshot::default();
+        let tactics = LiveTeamTactics {
+            ally_summary: String::new(),
+            enemy_summary: String::new(),
+            enemy_damage_hint: String::new(),
+            self_archetype: KiwiArchetype::Marksman,
+            self_damage_profile: DamageProfile::Ad,
+            self_archetype_label: String::new(),
+            enemy_tanks: 0,
+            enemy_bruisers: 0,
+            enemy_squishies: 0,
+            enemy_poke: 0,
+            enemy_enchanters: 0,
+            enemy_ap_count: 0,
+            enemy_ad_count: 0,
+            enemy_stacked_armor: 0,
+            enemy_stacked_mr: 0,
+            ally_frontline_count: 0,
+            enemy_sustain_count: 0,
+            enemy_hp_stackers: 0,
+            enemy_shield_count: 0,
+            enemy_crit_count: 0,
+            enemy_cc_count: 0,
+            enemy_armor_names: Vec::new(),
+            enemy_mr_names: Vec::new(),
+            enemy_sustain_names: Vec::new(),
+            enemy_shield_names: Vec::new(),
+            enemy_crit_names: Vec::new(),
+            threat_tags: Vec::new(),
+        };
+        // Before buying any legendary item -> pinned first, unsatisfied, recommends 3153 BotRK
+        let before = compute_build_advisories_with_audit(
+            Some(&tactics),
+            &[3006], // boots only
+            &[AUGMENT_DESTINY_WEAPON_ID],
+            &[],
+            &hex,
+            &dd,
+            120.0,
+            false,
+        );
+        assert_eq!(before[0].kind, "destiny_weapon");
+        assert_eq!(before[0].item_ids, vec![3153]);
+        assert!(before[0].priority_before_core);
+        assert!(!before[0].satisfied);
+
+        // After buying first legendary -> marks locked / satisfied
+        let after = compute_build_advisories_with_audit(
+            Some(&tactics),
+            &[3006, 3031],
+            &[AUGMENT_DESTINY_WEAPON_ID],
+            &[],
+            &hex,
+            &dd,
+            300.0,
+            false,
+        );
+        assert_eq!(after[0].kind, "destiny_weapon");
+        assert!(after[0].satisfied);
+        assert!(!after[0].priority_before_core);
+    }
+
+    #[test]
+    fn verified_1624_upgrade_quest_and_conversion_augments_emit_exact_advisories() {
+        let dd = sample_ddragon();
+        let hex = HexDataSnapshot::default();
+        let tactics = LiveTeamTactics {
+            ally_summary: String::new(),
+            enemy_summary: String::new(),
+            enemy_damage_hint: String::new(),
+            self_archetype: KiwiArchetype::PokeMage,
+            self_damage_profile: DamageProfile::Ap,
+            self_archetype_label: String::new(),
+            enemy_tanks: 0,
+            enemy_bruisers: 0,
+            enemy_squishies: 0,
+            enemy_poke: 0,
+            enemy_enchanters: 0,
+            enemy_ap_count: 0,
+            enemy_ad_count: 0,
+            enemy_stacked_armor: 0,
+            enemy_stacked_mr: 0,
+            ally_frontline_count: 0,
+            enemy_sustain_count: 0,
+            enemy_hp_stackers: 0,
+            enemy_shield_count: 0,
+            enemy_crit_count: 0,
+            enemy_cc_count: 0,
+            enemy_armor_names: Vec::new(),
+            enemy_mr_names: Vec::new(),
+            enemy_sustain_names: Vec::new(),
+            enemy_shield_names: Vec::new(),
+            enemy_crit_names: Vec::new(),
+            threat_tags: Vec::new(),
+        };
+
+        let advs = compute_build_advisories_with_audit(
+            Some(&tactics),
+            &[],
+            &[3150, 1156, 1205, 3018],
+            &[],
+            &hex,
+            &dd,
+            240.0,
+            false,
+        );
+        assert!(advs.iter().any(|a| a.id == "aug:upg_stormsurge" && a.item_ids == vec![4646]));
+        assert!(advs.iter().any(|a| a.id == "aug:quest_wooglet" && a.item_ids == vec![3089, 3157] && !a.satisfied));
+        assert!(advs.iter().any(|a| a.id == "aug:conv_ad_to_ap" && a.item_ids == vec![3004, 3161]));
+        assert!(advs.iter().any(|a| a.id == "aug:conv_as_to_critdmg" && a.item_ids.contains(&3031)));
     }
 }

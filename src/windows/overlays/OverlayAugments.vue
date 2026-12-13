@@ -467,6 +467,20 @@ function goldTooltip(slot: OcrAugmentSlot): string {
               </div>
             </div>
 
+            <!-- Row 1.5: Dual-Augment Synergy Combo Banner (Round 2/3/4 when pairing with picked augment) -->
+            <div
+              v-if="slot.comboPartnerName && slot.comboWinRate"
+              class="mt-1 flex items-center justify-between gap-2 rounded-md border border-[#fbbf24]/70 bg-gradient-to-r from-[#78350f]/55 to-[#f59e0b]/15 px-2 py-[3px] text-[11px] font-extrabold leading-none text-[#fef3c7]"
+            >
+              <span class="truncate">
+                ⚡ 与已选「{{ slot.comboPartnerName }}」质变联动
+              </span>
+              <span class="num shrink-0 text-[#6ee7b7]">
+                {{ (slot.comboWinRate * 100).toFixed(1) }}%
+                <template v-if="slot.comboSampleCount"> · {{ slot.comboSampleCount }}场</template>
+              </span>
+            </div>
+
             <!-- Row 2: Tactical Reason + Equivalent Gold Valuation Capsule -->
             <div
               class="mt-1 flex items-center justify-between gap-2 border-t pt-1.5"

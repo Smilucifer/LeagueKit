@@ -24,6 +24,7 @@ export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
   ocrHotkey: "F8",
   toggleSideHotkey: "F6",
   autoDetectAugments: true,
+  draftRatingSource: "highElo",
   specialBuildRules: [
     {
       id: "armor_crash_chain_vest",

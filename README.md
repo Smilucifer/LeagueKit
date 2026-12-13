@@ -1,6 +1,6 @@
 # LeagueKit
 
-**LeagueKit v1.2.0** 是一款面向《英雄联盟》国服（海克斯大乱斗 KIWI / 极地大乱斗 ARAM / 召唤师峡谷排位）的本地只读桌面辅助与复盘工具，基于 **Tauri 2 + Rust + Vue 3 + Tailwind CSS** 构建。
+**LeagueKit v1.3.0** 是一款面向《英雄联盟》国服（海克斯大乱斗 KIWI / 极地大乱斗 ARAM / 召唤师峡谷排位）的本地只读桌面辅助与复盘工具，基于 **Tauri 2 + Rust + Vue 3 + Tailwind CSS** 构建。
 
 > **合规声明**：本工具严格只读，仅通过官方本地 LCU / SGP / Live Client Data (`127.0.0.1:2999`)、Win32 GDI 屏幕区域截图、纯 Rust 本地 PaddleOCR v4 ONNX（`tract-onnx`）与 Windows 原生 `Windows.Media.Ocr` 工作；**绝不读取游戏内存、绝不注入进程、绝不修改客户端文件、绝不安装底层键盘钩子**。
 

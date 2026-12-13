@@ -74,9 +74,103 @@ impl AugmentBigDataStages {
 pub struct BigDataStageSnapshot {
     pub version: String,
     pub data_date: String,
+    #[serde(default)]
+    pub data_path: String,
     pub high_matches: u64,
     pub fetched_at_ms: u64,
     pub by_augment: HashMap<u32, AugmentBigDataStages>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitHeroSkill {
+    pub order: Vec<String>,
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitHeroBuildProfile {
+    pub archetype: String,
+    pub item_ids: Vec<u32>,
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitAugmentCombo {
+    pub augment_ids: [u32; 2],
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitSummonerPair {
+    pub spell_ids: [u32; 2],
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitHeroArchetype {
+    pub key: String,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+    pub profiles: Vec<AramkitHeroBuildProfile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitHeroHighElo {
+    pub champion_id: i64,
+    pub version: String,
+    pub data_date: String,
+    pub fetched_at_ms: u64,
+    pub skills: Vec<AramkitHeroSkill>,
+    pub builds: Vec<AramkitHeroBuildProfile>,
+    #[serde(default)]
+    pub augment_combinations: Vec<AramkitAugmentCombo>,
+    #[serde(default)]
+    pub summoners: Vec<AramkitSummonerPair>,
+    #[serde(default)]
+    pub archetypes: Vec<AramkitHeroArchetype>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighEloChampionRankings {
+    pub version: String,
+    pub data_date: String,
+    pub fetched_at_ms: u64,
+    pub heroes: Vec<crate::sources::hex101::HexHeroRankRow>,
+}
+
+#[derive(Deserialize)]
+struct HeroDiskCache {
+    fetched_at_ms: u64,
+    detail: AramkitHeroHighElo,
+}
+
+#[derive(Serialize)]
+struct HeroDiskCacheWriteRef<'a> {
+    fetched_at_ms: u64,
+    detail: &'a AramkitHeroHighElo,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ManifestCache {
+    fetched_at_ms: u64,
+    version: String,
+    data_date: String,
+    data_path: String,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +248,7 @@ pub fn parse_stage_rankings(
         return BigDataStageSnapshot {
             version: version.to_string(),
             data_date: data_date.to_string(),
+            data_path: String::new(),
             high_matches,
             fetched_at_ms: now_ms(),
             by_augment,
@@ -226,10 +321,502 @@ pub fn parse_stage_rankings(
     BigDataStageSnapshot {
         version: version.to_string(),
         data_date: data_date.to_string(),
+        data_path: String::new(),
         high_matches,
         fetched_at_ms: now_ms(),
         by_augment,
     }
+}
+
+fn manifest_cache_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| {
+        d.join("LeagueKit")
+            .join("cache")
+            .join("aramkit")
+            .join("manifest-latest.json")
+    })
+}
+
+fn hero_cache_path(champion_id: i64) -> Option<PathBuf> {
+    dirs::config_dir().map(|d| {
+        d.join("LeagueKit")
+            .join("cache")
+            .join("aramkit")
+            .join(format!("hero-{champion_id}.json"))
+    })
+}
+
+fn read_hero_disk_cache(champion_id: i64) -> Option<HeroDiskCache> {
+    let p = hero_cache_path(champion_id)?;
+    let txt = std::fs::read_to_string(p).ok()?;
+    serde_json::from_str(&txt).ok()
+}
+
+fn write_hero_disk_cache(detail: &AramkitHeroHighElo) {
+    let Some(p) = hero_cache_path(detail.champion_id) else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let env = HeroDiskCacheWriteRef {
+        fetched_at_ms: now_ms(),
+        detail,
+    };
+    if let Ok(body) = serde_json::to_string(&env) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+fn read_manifest_cache() -> Option<ManifestCache> {
+    let p = manifest_cache_path()?;
+    let txt = std::fs::read_to_string(p).ok()?;
+    serde_json::from_str(&txt).ok()
+}
+
+fn write_manifest_cache(m: &ManifestCache) {
+    let Some(p) = manifest_cache_path() else {
+        return;
+    };
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string(m) {
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+}
+
+async fn resolve_latest_manifest(client: &Client, force_refresh: bool) -> Option<ManifestCache> {
+    let cached = read_manifest_cache();
+    let now = now_ms();
+    if !force_refresh {
+        if let Some(ref c) = cached {
+            if !c.data_path.is_empty() && now.saturating_sub(c.fetched_at_ms) < TTL_MS {
+                return Some(c.clone());
+            }
+        }
+    }
+    let resp = client
+        .get(VERSIONS_URL)
+        .header("User-Agent", UA_CHROME)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return cached;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let versions = val.get("versions").and_then(|v| v.as_array())?;
+    for ver_obj in versions.iter().take(3) {
+        let high_matches = ver_obj
+            .get("highMatches")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if high_matches < MIN_VERSION_HIGH_MATCHES {
+            continue;
+        }
+        let data_path = ver_obj
+            .get("dataPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_string();
+        if data_path.is_empty() {
+            continue;
+        }
+        let m = ManifestCache {
+            fetched_at_ms: now,
+            version: ver_obj
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            data_date: ver_obj
+                .get("dataDate")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            data_path,
+        };
+        write_manifest_cache(&m);
+        return Some(m);
+    }
+    cached
+}
+
+/// Parse `stats/high/champion-details/{id}.json` into high-Elo skill orders and core build profiles.
+pub fn parse_hero_high_elo(
+    champion_id: i64,
+    version: &str,
+    data_date: &str,
+    raw: &Value,
+) -> AramkitHeroHighElo {
+    let mut skills = Vec::new();
+    if let Some(arr) = raw.get("skills").and_then(|v| v.as_array()) {
+        for item in arr {
+            let order_str = item.get("order").and_then(|v| v.as_str()).unwrap_or("");
+            let order: Vec<String> = order_str
+                .split('>')
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| matches!(s.as_str(), "Q" | "W" | "E"))
+                .collect();
+            if order.len() < 2 {
+                continue;
+            }
+            skills.push(AramkitHeroSkill {
+                order,
+                sample_count: item
+                    .get("sampleCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                pick_rate: item
+                    .get("pickRate")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                win_rate: item
+                    .get("winRate")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+            });
+        }
+    }
+
+    let mut builds = Vec::new();
+    let mut parsed_archetypes = Vec::new();
+    let archetypes = raw
+        .get("builds")
+        .and_then(|b| b.get("filtered"))
+        .and_then(|f| f.get("archetypes"))
+        .and_then(|a| a.as_array());
+    if let Some(archs) = archetypes {
+        for arch in archs {
+            let arch_key = arch
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let arch_pick = arch.get("pickRate").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let arch_win = arch.get("winRate").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let Some(profiles) = arch.get("profiles").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mut arch_profiles = Vec::new();
+            for prof in profiles {
+                let item_ids: Vec<u32> = prof
+                    .get("itemSet")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.get("id").and_then(|id| id.as_u64()))
+                            .map(|id| id as u32)
+                            .filter(|&id| id > 0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if item_ids.is_empty() {
+                    continue;
+                }
+                let p = AramkitHeroBuildProfile {
+                    archetype: arch_key.clone(),
+                    item_ids,
+                    sample_count: prof
+                        .get("sampleCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    pick_rate: prof
+                        .get("pickRate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    win_rate: prof
+                        .get("winRate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                };
+                builds.push(p.clone());
+                arch_profiles.push(p);
+            }
+            if !arch_profiles.is_empty() {
+                parsed_archetypes.push(AramkitHeroArchetype {
+                    key: arch_key,
+                    pick_rate: arch_pick,
+                    win_rate: arch_win,
+                    profiles: arch_profiles,
+                });
+            }
+        }
+    }
+
+    let mut augment_combinations = Vec::new();
+    if let Some(arr) = raw.get("augmentCombinations").and_then(|v| v.as_array()) {
+        for item in arr {
+            let ids: Vec<u32> = item
+                .get("augmentIds")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_u64())
+                        .map(|n| n as u32)
+                        .filter(|&n| n > 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.len() >= 2 {
+                augment_combinations.push(AramkitAugmentCombo {
+                    augment_ids: [ids[0], ids[1]],
+                    sample_count: item
+                        .get("sampleCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    pick_rate: item
+                        .get("pickRate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    win_rate: item
+                        .get("winRate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                });
+            }
+        }
+    }
+
+    let mut summoners = Vec::new();
+    if let Some(arr) = raw.get("summoners").and_then(|v| v.as_array()) {
+        for item in arr {
+            let ids: Vec<u32> = item
+                .get("spells")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.get("id").and_then(|id| id.as_u64()))
+                        .map(|n| n as u32)
+                        .filter(|&n| n > 0)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.len() >= 2 {
+                summoners.push(AramkitSummonerPair {
+                    spell_ids: [ids[0], ids[1]],
+                    sample_count: item
+                        .get("sampleCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    pick_rate: item
+                        .get("pickRate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                    win_rate: item
+                        .get("winRate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                });
+            }
+        }
+    }
+
+    AramkitHeroHighElo {
+        champion_id,
+        version: version.to_string(),
+        data_date: data_date.to_string(),
+        fetched_at_ms: now_ms(),
+        skills,
+        builds,
+        augment_combinations,
+        summoners,
+        archetypes: parsed_archetypes,
+    }
+}
+
+fn champ_rankings_cache_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| {
+        d.join("LeagueKit")
+            .join("cache")
+            .join("aramkit")
+            .join("high-champion-rankings.json")
+    })
+}
+
+/// Parse `stats/high/champion-rankings.json` into `HexHeroRankRow` with monotonic win-rate percentile grades.
+pub fn parse_high_elo_champion_rankings(
+    version: &str,
+    data_date: &str,
+    raw: &Value,
+) -> HighEloChampionRankings {
+    let mut rows: Vec<crate::sources::hex101::HexHeroRankRow> = Vec::new();
+    if let Some(arr) = raw.get("rows").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(cid) = item.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let win_rate = item
+                .get("winRate")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let pick_rate = item
+                .get("pickRate")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let rank = item.get("rank").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let tier_label = item
+                .get("tier")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if cid <= 0 || win_rate <= 0.0 {
+                continue;
+            }
+            rows.push(crate::sources::hex101::HexHeroRankRow {
+                champion_id: cid,
+                rank,
+                rank_change: String::new(),
+                tier_label,
+                grade: String::new(),
+                win_rate,
+                pick_rate,
+                partners: Vec::new(),
+            });
+        }
+    }
+    // Sort by win_rate descending so S/A/B/C/D grade is 100% monotonic with displayed win rate
+    rows.sort_by(|a, b| {
+        b.win_rate
+            .total_cmp(&a.win_rate)
+            .then_with(|| b.pick_rate.total_cmp(&a.pick_rate))
+    });
+    let total = rows.len().max(1);
+    for (idx, row) in rows.iter_mut().enumerate() {
+        row.rank = (idx + 1) as u32;
+        let pct = (idx as f64) / (total as f64);
+        let grade = if pct < 0.16 {
+            "S"
+        } else if pct < 0.40 {
+            "A"
+        } else if pct < 0.70 {
+            "B"
+        } else if pct < 0.90 {
+            "C"
+        } else {
+            "D"
+        };
+        row.grade = grade.to_string();
+        if row.tier_label.is_empty() {
+            row.tier_label = grade.to_string();
+        }
+    }
+
+    HighEloChampionRankings {
+        version: version.to_string(),
+        data_date: data_date.to_string(),
+        fetched_at_ms: now_ms(),
+        heroes: rows,
+    }
+}
+
+/// Load global high-Elo 173-champion rankings from 6h disk cache or public static CDN.
+pub async fn load_or_fetch_high_elo_champion_rankings(
+    client: &Client,
+    force_refresh: bool,
+) -> HighEloChampionRankings {
+    let cached: Option<HighEloChampionRankings> = champ_rankings_cache_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|txt| serde_json::from_str(&txt).ok());
+    let now = now_ms();
+    if !force_refresh {
+        if let Some(ref c) = cached {
+            if c.heroes.len() >= 50 && now.saturating_sub(c.fetched_at_ms) < TTL_MS {
+                return c.clone();
+            }
+        }
+    }
+
+    let Some(manifest) = resolve_latest_manifest(client, force_refresh).await else {
+        return cached.unwrap_or_default();
+    };
+    let url = format!(
+        "{CDN_BASE}/{}/stats/high/champion-rankings.json",
+        manifest.data_path
+    );
+    match client.get(&url).header("User-Agent", UA_CHROME).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(val) => {
+                let parsed = parse_high_elo_champion_rankings(
+                    &manifest.version,
+                    &manifest.data_date,
+                    &val,
+                );
+                if parsed.heroes.len() >= 50 {
+                    if let Some(p) = champ_rankings_cache_path() {
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(body) = serde_json::to_string(&parsed) {
+                            let tmp = p.with_extension("json.tmp");
+                            if std::fs::write(&tmp, body).is_ok() {
+                                let _ = std::fs::rename(&tmp, &p);
+                            }
+                        }
+                    }
+                    return parsed;
+                }
+            }
+            Err(e) => tracing::warn!("aramkit champion-rankings JSON parse error: {e}"),
+        },
+        Ok(resp) => tracing::warn!("aramkit champion-rankings HTTP {}", resp.status()),
+        Err(e) => tracing::warn!("aramkit champion-rankings fetch error: {e}"),
+    }
+
+    cached.unwrap_or_default()
+}
+
+/// Load global high-Elo single-champion skills & core builds from 6h disk cache or public static CDN.
+pub async fn load_or_fetch_hero_high_elo(
+    client: &Client,
+    champion_id: i64,
+    force_refresh: bool,
+) -> Option<AramkitHeroHighElo> {
+    if champion_id <= 0 {
+        return None;
+    }
+    let cached = read_hero_disk_cache(champion_id);
+    let now = now_ms();
+    if !force_refresh {
+        if let Some(ref c) = cached {
+            if (!c.detail.skills.is_empty() || !c.detail.builds.is_empty())
+                && now.saturating_sub(c.fetched_at_ms) < TTL_MS
+            {
+                return Some(c.detail.clone());
+            }
+        }
+    }
+
+    let manifest = resolve_latest_manifest(client, force_refresh).await?;
+    let url = format!(
+        "{CDN_BASE}/{}/stats/high/champion-details/{champion_id}.json",
+        manifest.data_path
+    );
+    match client.get(&url).header("User-Agent", UA_CHROME).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(val) => {
+                let detail =
+                    parse_hero_high_elo(champion_id, &manifest.version, &manifest.data_date, &val);
+                if !detail.skills.is_empty() || !detail.builds.is_empty() {
+                    write_hero_disk_cache(&detail);
+                    return Some(detail);
+                }
+            }
+            Err(e) => tracing::warn!("aramkit hero {champion_id} JSON parse error: {e}"),
+        },
+        Ok(resp) => tracing::warn!("aramkit hero {champion_id} HTTP {}", resp.status()),
+        Err(e) => tracing::warn!("aramkit hero {champion_id} fetch error: {e}"),
+    }
+
+    cached.map(|c| c.detail)
 }
 
 /// Load high-Elo per-stage augment rankings from 6h disk cache or public static CDN.

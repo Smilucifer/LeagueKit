@@ -89,6 +89,10 @@ pub struct HexDataSnapshot {
     pub catalog: HashMap<u32, AugmentCatalogItem>,
     pub augments: Vec<HexAugmentRankRow>,
     pub heroes: Vec<HexHeroRankRow>,
+    #[serde(default)]
+    pub high_elo_heroes: Vec<HexHeroRankRow>,
+    #[serde(default)]
+    pub high_elo_version: Option<String>,
     pub notice: Option<String>,
 }
 
@@ -122,6 +126,57 @@ pub struct HexSkillPlan {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HeroKiwiGuideSummary {
+    /// Human-readable primary/secondary skill priority, e.g. "主E副Q", "主Q副W"
+    pub skill_main_label: String,
+    /// Ordered base skills, e.g. ["E", "Q", "W"]
+    pub skill_order: Vec<String>,
+    /// Data provenance label, e.g. "海斗精修 + 高分数据" | "高分胜率最优" | "101 兜底"
+    pub source_label: String,
+    /// True when curated high-elo KIWI guide rules were applied
+    pub is_curated: bool,
+    /// Concise skill-order explanation
+    pub skill_reason: Option<String>,
+    /// Concise gameplay tip
+    pub play_tip: Option<String>,
+    /// Concise build/pitfall warning
+    pub avoid_tip: Option<String>,
+    /// True when Luden's Companion (6655) was demoted/filtered in favor of a stronger core
+    pub luden_filtered: bool,
+    /// Patch version of high-elo dataset when merged (e.g. "16.24")
+    pub data_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexAugmentCombo {
+    pub augment_ids: [u32; 2],
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexSummonerPair {
+    pub spell_ids: [u32; 2],
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexBuildArchetype {
+    pub key: String,
+    pub label: String,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+    pub core: Vec<HexBuildItemRow>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HexHeroBuildDetail {
     pub champion_id: i64,
     pub dtstatdate: String,
@@ -134,6 +189,14 @@ pub struct HexHeroBuildDetail {
     pub situational: Vec<HexBuildItemRow>,
     pub skills: Vec<HexSkillPlan>,
     pub partners: Vec<HexSynergyPartner>,
+    #[serde(default)]
+    pub guide: Option<HeroKiwiGuideSummary>,
+    #[serde(default)]
+    pub augment_combos: Vec<HexAugmentCombo>,
+    #[serde(default)]
+    pub summoners: Vec<HexSummonerPair>,
+    #[serde(default)]
+    pub build_archetypes: Vec<HexBuildArchetype>,
     pub notice: Option<String>,
 }
 
@@ -587,6 +650,8 @@ pub async fn load_or_fetch_hex_data(client: &Client, force_refresh: bool) -> Hex
         catalog,
         augments,
         heroes,
+        high_elo_heroes: Vec::new(),
+        high_elo_version: None,
         notice: if notices.is_empty() {
             None
         } else {
@@ -785,10 +850,21 @@ fn parse_skill_plans(raw: Option<&Value>) -> Vec<HexSkillPlan> {
             win_rate: parse_basis_ratio(plan.get("qwe_w")),
         });
     }
+    // Sort by win_rate descending among plans with >=5% pick_rate (fallback to pick_rate if below floor)
     plans.sort_by(|a, b| {
-        b.pick_rate
-            .unwrap_or(0.0)
-            .total_cmp(&a.pick_rate.unwrap_or(0.0))
+        let a_ok = a.pick_rate.unwrap_or(0.0) >= 0.05;
+        let b_ok = b.pick_rate.unwrap_or(0.0) >= 0.05;
+        b_ok.cmp(&a_ok)
+            .then_with(|| {
+                b.win_rate
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.win_rate.unwrap_or(0.0))
+            })
+            .then_with(|| {
+                b.pick_rate
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.pick_rate.unwrap_or(0.0))
+            })
     });
     plans
 }
@@ -944,6 +1020,10 @@ pub fn parse_hero_build_detail(root: &Value, champion_id: i64) -> HexHeroBuildDe
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
         ),
+        guide: None,
+        augment_combos: Vec::new(),
+        summoners: Vec::new(),
+        build_archetypes: Vec::new(),
         notice: None,
     }
 }

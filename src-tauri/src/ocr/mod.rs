@@ -138,6 +138,13 @@ pub struct OcrAugmentSlot {
     pub bonus_gold_value: u32,
     #[serde(default)]
     pub bonus_gold_note: Option<String>,
+    /// Dual-augment synergy match with an already-picked augment (from global high-Elo augmentCombinations)
+    #[serde(default)]
+    pub combo_partner_name: Option<String>,
+    #[serde(default)]
+    pub combo_win_rate: Option<f64>,
+    #[serde(default)]
+    pub combo_sample_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1029,6 +1036,9 @@ fn empty_ocr_slots(raw_texts: &[String]) -> Vec<OcrAugmentSlot> {
             base_gold_value: 0,
             bonus_gold_value: 0,
             bonus_gold_note: None,
+            combo_partner_name: None,
+            combo_win_rate: None,
+            combo_sample_count: 0,
         })
         .collect()
 }
@@ -1279,6 +1289,9 @@ pub fn resolve_ocr_slots_with_overrides(
                     base_gold_value: base_gold,
                     bonus_gold_value: bonus_gold,
                     bonus_gold_note: bonus_note,
+                    combo_partner_name: None,
+                    combo_win_rate: None,
+                    combo_sample_count: 0,
                 }
             } else {
                 OcrAugmentSlot {
@@ -1315,6 +1328,9 @@ pub fn resolve_ocr_slots_with_overrides(
                     base_gold_value: 0,
                     bonus_gold_value: 0,
                     bonus_gold_note: None,
+                    combo_partner_name: None,
+                    combo_win_rate: None,
+                    combo_sample_count: 0,
                 }
             }
         })
@@ -1381,6 +1397,75 @@ pub enum AugmentWatchAction {
     DismissOverlay,
 }
 
+/// Annotate candidate OCR slots with high-Elo dual-augment synergy combinations against already-picked
+/// augments (`picked_augments` x `hero_build.augment_combos`), upgrading `is_best_pick` when a strong combo hits.
+pub fn apply_dual_augment_combo_boost(
+    slots: &mut [OcrAugmentSlot],
+    picked_augments: &[u32],
+    hero_build: Option<&HexHeroBuildDetail>,
+    hex_data: &HexDataSnapshot,
+) {
+    if picked_augments.is_empty() {
+        return;
+    }
+    let Some(build) = hero_build else {
+        return;
+    };
+    if build.augment_combos.is_empty() {
+        return;
+    }
+
+    let mut best_combo_slot: Option<(usize, f64)> = None;
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        let Some(cand_id) = slot.augment_id.filter(|_| slot.matched) else {
+            continue;
+        };
+        let mut best_for_slot: Option<(u32, f64, u64)> = None;
+        for &picked_id in picked_augments {
+            if picked_id == cand_id {
+                continue;
+            }
+            for combo in &build.augment_combos {
+                let matched_pair = (combo.augment_ids[0] == cand_id && combo.augment_ids[1] == picked_id)
+                    || (combo.augment_ids[1] == cand_id && combo.augment_ids[0] == picked_id);
+                if matched_pair
+                    && combo.sample_count >= 40
+                    && combo.win_rate >= 0.56
+                    && best_for_slot
+                        .map(|(_, prev_wr, _)| combo.win_rate > prev_wr)
+                        .unwrap_or(true)
+                {
+                    best_for_slot = Some((picked_id, combo.win_rate, combo.sample_count));
+                }
+            }
+        }
+        if let Some((partner_id, wr, samples)) = best_for_slot {
+            let partner_name = hex_data
+                .catalog
+                .get(&partner_id)
+                .map(|m| m.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("#{partner_id}"));
+            slot.combo_partner_name = Some(partner_name);
+            slot.combo_win_rate = Some(wr);
+            slot.combo_sample_count = samples;
+            if wr >= 0.58 && slot.verdict != "late_trap" {
+                slot.verdict = "strong".to_string();
+                slot.verdict_label = "质变联动 · 首选".to_string();
+                if best_combo_slot.map(|(_, prev)| wr > prev).unwrap_or(true) {
+                    best_combo_slot = Some((idx, wr));
+                }
+            }
+        }
+    }
+
+    if let Some((winner_idx, _)) = best_combo_slot {
+        for (i, s) in slots.iter_mut().enumerate() {
+            s.is_best_pick = i == winner_idx;
+        }
+    }
+}
+
 /// Deterministic state machine driving OCR-based auto-dismiss & reroll updates for the augment overlay.
 /// - Requires >= 2 matched cards to initially confirm the augment modal is open.
 /// - Once open (`has_seen_modal == true`), ANY >= 1 matched card keeps the overlay alive indefinitely
@@ -1433,17 +1518,15 @@ impl AugmentWatchTracker {
             return AugmentWatchAction::KeepWatchingSilent;
         }
 
-        // Modal has already been seen: ANY >= 1 matched card keeps it open indefinitely!
-        if matched_count >= 1 {
+        // Modal has already been seen: require >= 2 RAW matched cards to keep it open indefinitely.
+        // Single-slot (<=1) hits MUST NOT reset consecutive_misses forever, otherwise a random
+        // post-pick background false positive permanently locks the overlay on screen.
+        if matched_count >= 2 {
             self.consecutive_misses = 0;
             let layout_changed = self.last_ids.len() != n;
             if layout_changed {
                 self.last_ids = ids;
-                return if matched_count >= 2 {
-                    AugmentWatchAction::EmitAndKeepWatching
-                } else {
-                    AugmentWatchAction::KeepWatchingSilent
-                };
+                return AugmentWatchAction::EmitAndKeepWatching;
             }
             let mut real_change = false;
             let mut merged = self.last_ids.clone();
@@ -1458,24 +1541,31 @@ impl AugmentWatchTracker {
                         real_change = true;
                     }
                     (Some(_prev), None) => {
-                        // Transient hover/reroll occlusion on one slot: preserve prev ID
+                        // Transient hover/reroll occlusion on 1 of 3/4 slots: preserve prev ID
                     }
                     _ => {}
                 }
             }
             self.last_ids = merged;
-            if real_change && matched_count >= 2 {
+            if real_change {
                 AugmentWatchAction::EmitAndKeepWatching
             } else {
                 AugmentWatchAction::KeepWatchingSilent
             }
         } else {
-            // All slots matched nothing: pause miss counting while Tab scoreboard is held
+            // <= 1 slot matched on raw frame: pause miss counting while Tab scoreboard is held
             if tab_held {
                 return AugmentWatchAction::KeepWatchingSilent;
             }
             self.consecutive_misses = self.consecutive_misses.saturating_add(1);
-            let dismiss_threshold = if clicked_card_recently { 2 } else { 12 };
+            let dismiss_threshold = if clicked_card_recently {
+                2
+            } else if matched_count == 0 {
+                4
+            } else {
+                // Single-slot transient drop tolerates brief animation dips (4 frames) but never locks forever
+                5
+            };
             if self.consecutive_misses >= dismiss_threshold {
                 AugmentWatchAction::DismissOverlay
             } else {
@@ -1688,12 +1778,28 @@ fn map_nx_to_card_slot(nx: f64, card_count: usize) -> Option<usize> {
 /// Read-only check for whether the left mouse button is currently pressed inside one of the
 /// 3 or 4 augment card selection zones (excluding the bottom Reroll button strip at ny > 0.73).
 #[cfg(windows)]
+/// Clear any stale Win32 `VK_LBUTTON` edge-latch bit before starting a new augment watch session.
+#[cfg(windows)]
+pub fn reset_mouse_click_latch() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe {
+        let _ = GetAsyncKeyState(VK_LBUTTON as i32);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reset_mouse_click_latch() {}
+
+/// Detect left mouse clicks on an augment card body or confirm button (supports both 3-card & 4-card layouts).
+/// Uses `0x8001` (currently pressed OR edge-latched since last poll) so fast clicks during OCR are never missed,
+/// while excluding the bottom reroll button band (`ny > 0.80`).
+#[cfg(windows)]
 pub fn detect_card_body_click_n(game_rect: ScreenRect, card_count: usize) -> Option<usize> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    let pressed = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+    let pressed = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8001) != 0 };
     if !pressed {
         return None;
     }
@@ -1707,7 +1813,7 @@ pub fn detect_card_body_click_n(game_rect: ScreenRect, card_count: usize) -> Opt
     }
     let nx = (pt.x - safe.x) as f64 / (safe.width as f64);
     let ny = (pt.y - safe.y) as f64 / (safe.height as f64);
-    if !(0.20..=0.73).contains(&ny) {
+    if !(0.20..=0.80).contains(&ny) {
         return None;
     }
     map_nx_to_card_slot(nx, card_count)
@@ -2442,6 +2548,9 @@ mod tests {
             base_gold_value: 0,
             bonus_gold_value: 0,
             bonus_gold_note: None,
+            combo_partner_name: None,
+            combo_win_rate: None,
+            combo_sample_count: 0,
         };
 
         let mut tracker = AugmentWatchTracker::default();
@@ -2461,11 +2570,6 @@ mod tests {
         assert_eq!(tracker.step(&hover_drop), AugmentWatchAction::KeepWatchingSilent);
         assert_eq!(tracker.last_ids[2], Some(1022));
 
-        // Single-slot match after modal seen -> NEVER dismiss (hover/reroll occlusion tolerance!)
-        let one_left = vec![mk_slot(0, Some(1004)), mk_slot(1, None), mk_slot(2, None)];
-        assert_eq!(tracker.step_with_context(&one_left, false, false), AugmentWatchAction::KeepWatchingSilent);
-        assert_eq!(tracker.step_with_context(&one_left, false, false), AugmentWatchAction::KeepWatchingSilent);
-
         // Tab held while all 3 cards occluded -> pause miss counting completely!
         let gone = vec![mk_slot(0, None), mk_slot(1, None), mk_slot(2, None)];
         for _ in 0..20 {
@@ -2473,17 +2577,26 @@ mod tests {
         }
         assert_eq!(tracker.consecutive_misses, 0);
 
-        // Without card click: stays open through brief occlusions (< 12 frames), only dismisses at 12th!
-        for _ in 0..11 {
-            assert_eq!(tracker.step_with_context(&gone, false, false), AugmentWatchAction::KeepWatchingSilent);
+        // Single-slot background noise after modal closed MUST NOT lock overlay forever (dismisses at 5th frame)!
+        let one_left = vec![mk_slot(0, Some(1004)), mk_slot(1, None), mk_slot(2, None)];
+        for _ in 0..4 {
+            assert_eq!(tracker.step_with_context(&one_left, false, false), AugmentWatchAction::KeepWatchingSilent);
         }
-        assert_eq!(tracker.step_with_context(&gone, false, false), AugmentWatchAction::DismissOverlay);
+        assert_eq!(tracker.step_with_context(&one_left, false, false), AugmentWatchAction::DismissOverlay);
 
-        // With confirmed card click: fast 2-frame (~0.7s) crisp auto-dismiss!
+        // Without card click and 0 matches: dismisses cleanly at 4th frame (~1.8s), never hanging for 8s!
+        let mut no_click_tracker = AugmentWatchTracker::default();
+        assert_eq!(no_click_tracker.step_with_context(&three, false, false), AugmentWatchAction::EmitAndKeepWatching);
+        for _ in 0..3 {
+            assert_eq!(no_click_tracker.step_with_context(&gone, false, false), AugmentWatchAction::KeepWatchingSilent);
+        }
+        assert_eq!(no_click_tracker.step_with_context(&gone, false, false), AugmentWatchAction::DismissOverlay);
+
+        // With confirmed card click: fast 2-frame (~0.7s) crisp auto-dismiss even if 1 slot has noise!
         let mut click_tracker = AugmentWatchTracker::default();
         assert_eq!(click_tracker.step_with_context(&three, false, false), AugmentWatchAction::EmitAndKeepWatching);
-        assert_eq!(click_tracker.step_with_context(&gone, false, true), AugmentWatchAction::KeepWatchingSilent);
-        assert_eq!(click_tracker.step_with_context(&gone, false, true), AugmentWatchAction::DismissOverlay);
+        assert_eq!(click_tracker.step_with_context(&one_left, false, true), AugmentWatchAction::KeepWatchingSilent);
+        assert_eq!(click_tracker.step_with_context(&one_left, false, true), AugmentWatchAction::DismissOverlay);
     }
 
     #[test]
@@ -2773,5 +2886,44 @@ mod tests {
         assert!(slots[1].matched && slots[1].augment_id == Some(2001));
         assert_eq!(slots[1].name.as_deref(), Some("逃跑计划"));
         assert!(slots[2].matched && slots[2].augment_id == Some(1022));
+    }
+
+    #[test]
+    fn dual_augment_combo_boost_annotates_and_promotes_strong_synergy() {
+        let hex = HexDataSnapshot {
+            catalog: sample_catalog(),
+            ..Default::default()
+        };
+        let dd = DDragonCatalog::default();
+        let bd = BigDataStageSnapshot::default();
+        let mut slots = resolve_ocr_slots(
+            ["珠光护手".into(), "逃跑计划".into(), "歌利亚巨人".into()],
+            &hex,
+            None,
+            &[],
+            None,
+            &[],
+            2,
+            &bd,
+            &dd,
+        );
+        let build = HexHeroBuildDetail {
+            champion_id: 236,
+            augment_combos: vec![crate::sources::hex101::HexAugmentCombo {
+                augment_ids: [2003, 1004],
+                win_rate: 0.679,
+                pick_rate: 0.08,
+                sample_count: 120,
+            }],
+            ..Default::default()
+        };
+        apply_dual_augment_combo_boost(&mut slots, &[2003], Some(&build), &hex);
+        assert_eq!(slots[0].combo_partner_name.as_deref(), Some("会心防御"));
+        assert_eq!(slots[0].combo_win_rate, Some(0.679));
+        assert_eq!(slots[0].combo_sample_count, 120);
+        assert!(slots[0].is_best_pick);
+        assert_eq!(slots[0].verdict_label, "质变联动 · 首选");
+        assert!(!slots[1].is_best_pick);
+        assert!(slots[1].combo_partner_name.is_none());
     }
 }

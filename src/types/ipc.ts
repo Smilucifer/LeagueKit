@@ -167,6 +167,7 @@ export interface OverlayLayoutConfig {
   ocrHotkey: string;
   toggleSideHotkey: string;
   autoDetectAugments: boolean;
+  draftRatingSource?: "highElo" | "hex101" | string;
   specialBuildRules: SpecialBuildRule[];
   augments: OverlayBox;
   death: OverlayBox;
@@ -502,12 +503,36 @@ export interface HexHeroRankRow {
   partners: HexSynergyPartner[];
 }
 
+export interface PersonalAugmentStatRow {
+  augmentId: number;
+  name: string;
+  level: string;
+  levelZh: string;
+  iconUrl: string;
+  games: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+}
+
+export interface PersonalAugmentAudit {
+  puuid: string;
+  scannedGames: number;
+  minGames: number;
+  qualifiedCount: number;
+  topBest: PersonalAugmentStatRow[];
+  topTraps: PersonalAugmentStatRow[];
+  allQualified: PersonalAugmentStatRow[];
+}
+
 export interface HexDataSnapshot {
   dtstatdate: string;
   fetchedAtMs: number;
   catalog: Record<string, AugmentCatalogItem>;
   augments: HexAugmentRankRow[];
   heroes: HexHeroRankRow[];
+  highEloHeroes?: HexHeroRankRow[];
+  highEloVersion?: string | null;
   notice: string | null;
 }
 
@@ -542,6 +567,40 @@ export interface HexSkillPlan {
   winRate: number | null;
 }
 
+export interface HeroKiwiGuideSummary {
+  skillMainLabel: string;
+  skillOrder: string[];
+  sourceLabel: string;
+  isCurated: boolean;
+  skillReason?: string | null;
+  playTip?: string | null;
+  avoidTip?: string | null;
+  ludenFiltered: boolean;
+  dataVersion?: string | null;
+}
+
+export interface HexAugmentCombo {
+  augmentIds: [number, number];
+  sampleCount: number;
+  pickRate: number;
+  winRate: number;
+}
+
+export interface HexSummonerPair {
+  spellIds: [number, number];
+  sampleCount: number;
+  pickRate: number;
+  winRate: number;
+}
+
+export interface HexBuildArchetype {
+  key: string;
+  label: string;
+  pickRate: number;
+  winRate: number;
+  core: HexBuildItemRow[];
+}
+
 export interface HexHeroBuildDetail {
   championId: number;
   dtstatdate: string;
@@ -554,6 +613,10 @@ export interface HexHeroBuildDetail {
   situational: HexBuildItemRow[];
   skills: HexSkillPlan[];
   partners: HexSynergyPartner[];
+  guide?: HeroKiwiGuideSummary | null;
+  augmentCombos?: HexAugmentCombo[];
+  summoners?: HexSummonerPair[];
+  buildArchetypes?: HexBuildArchetype[];
   notice: string | null;
 }
 
@@ -674,6 +737,7 @@ export interface LiveTeamTactics {
 export interface BuildAdvisory {
   id: string;
   kind:
+    | "destiny_weapon"
     | "special"
     | "augment_synergy"
     | "penetration"
@@ -744,6 +808,9 @@ export interface OcrAugmentSlot {
   baseGoldValue?: number;
   bonusGoldValue?: number;
   bonusGoldNote?: string | null;
+  comboPartnerName?: string | null;
+  comboWinRate?: number | null;
+  comboSampleCount?: number;
 }
 
 export interface OcrAugmentResultEvent {

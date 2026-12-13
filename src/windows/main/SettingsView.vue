@@ -289,6 +289,41 @@ function removeSpecialBuildRule(idx: number) {
 
         <div class="mac-well mb-3 flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
           <div>
+            <div class="text-[13px] font-medium text-white">海斗选人英雄评级口径</div>
+            <div class="mt-0.5 text-[12px] text-[#8d98ab]">
+              默认采用全球高分段胜率口径（与局内高分加点/去卢登出装同源）；也可切回国服 101 全分段口径
+            </div>
+          </div>
+          <div class="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#0d1422] p-0.5 text-[12px]">
+            <button
+              type="button"
+              class="rounded-md px-2.5 py-1 font-semibold transition"
+              :class="
+                (store.layout.draftRatingSource ?? 'highElo') === 'highElo'
+                  ? 'bg-[#38d9e8]/20 text-[#7dd3fc]'
+                  : 'text-[#8d98ab] hover:text-white'
+              "
+              @click="store.layout.draftRatingSource = 'highElo'"
+            >
+              全球高分胜率
+            </button>
+            <button
+              type="button"
+              class="rounded-md px-2.5 py-1 font-semibold transition"
+              :class="
+                store.layout.draftRatingSource === 'hex101'
+                  ? 'bg-[#f5c97a]/20 text-[#fde68a]'
+                  : 'text-[#8d98ab] hover:text-white'
+              "
+              @click="store.layout.draftRatingSource = 'hex101'"
+            >
+              国服 101 全分段
+            </button>
+          </div>
+        </div>
+
+        <div class="mac-well mb-3 flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+          <div>
             <div class="text-[13px] font-medium text-white">局内侧栏（十人 / 流派）显隐热键</div>
             <div class="mt-0.5 text-[12px] text-[#8d98ab]">
               状态：

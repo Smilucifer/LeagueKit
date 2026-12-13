@@ -79,6 +79,10 @@ pub fn default_special_build_rules() -> Vec<SpecialBuildRule> {
     ]
 }
 
+fn default_draft_rating_source() -> String {
+    "highElo".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverlayLayoutConfig {
@@ -89,6 +93,9 @@ pub struct OverlayLayoutConfig {
     pub toggle_side_hotkey: String,
     #[serde(default = "default_true")]
     pub auto_detect_augments: bool,
+    /// Hero rating source on ChampSelect overlay: "highElo" (global aramkit high-elo) | "hex101" (CN 101 all-elo)
+    #[serde(default = "default_draft_rating_source")]
+    pub draft_rating_source: String,
     #[serde(default = "default_special_build_rules")]
     pub special_build_rules: Vec<SpecialBuildRule>,
     pub augments: OverlayBox,
@@ -106,6 +113,7 @@ impl Default for OverlayLayoutConfig {
             ocr_hotkey: "F8".to_string(),
             toggle_side_hotkey: "F6".to_string(),
             auto_detect_augments: true,
+            draft_rating_source: default_draft_rating_source(),
             special_build_rules: default_special_build_rules(),
             augments: OverlayBox {
                 // Horizontally centered ~1132x145 on 1920x1080 (0.205 + 0.59/2 = 0.500),
