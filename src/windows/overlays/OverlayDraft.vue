@@ -227,6 +227,43 @@ const topSummonerSpells = computed(() => {
 });
 
 // KIWI / ARAM ChampSelect team composition gap check & bench fill badges
+function classifyChampProfile(championId: number): { isTank: boolean; isAp: boolean; isAd: boolean } {
+  const meta = matchesStore.championMeta(championId);
+  const tags = meta?.tags ?? [];
+  const isTank = tags.includes("Tank");
+  const atk = meta?.attackRating ?? 0;
+  const mag = meta?.magicRating ?? 0;
+  const hasRatings = atk > 0 || mag > 0;
+
+  if (hasRatings) {
+    // Use DDragon official attack/magic ratings so AP assassins/fighters (Akali, Ekko, Fizz, Mordekaiser, etc.)
+    // are not miscounted as physical damage, while pure tanks/supports (Leona, Nautilus) are not miscounted as AP carries.
+    const isCarryClass =
+      tags.includes("Mage") ||
+      tags.includes("Assassin") ||
+      tags.includes("Fighter") ||
+      tags.includes("Marksman");
+    const magicDominant = mag >= 6 && mag > atk;
+    const physicalDominant = atk >= 6 && atk > mag;
+    const hybridStrong = mag >= 6 && atk >= 6 && mag === atk;
+    const isAp =
+      (isCarryClass && (magicDominant || hybridStrong)) ||
+      (tags.includes("Mage") && !physicalDominant);
+    const isAd =
+      (isCarryClass && (physicalDominant || hybridStrong)) ||
+      (!magicDominant &&
+        !tags.includes("Mage") &&
+        (tags.includes("Marksman") || tags.includes("Fighter") || tags.includes("Assassin")));
+    return { isTank, isAp, isAd };
+  }
+
+  // Fallback when cached DDragon meta has no ratings yet
+  const isAp = tags.includes("Mage");
+  const isAd =
+    !isAp && (tags.includes("Marksman") || tags.includes("Fighter") || tags.includes("Assassin"));
+  return { isTank, isAp, isAd };
+}
+
 const kiwiCompNeeds = computed(() => {
   if (!isAramOrKiwi.value) {
     return { needFrontline: false, needAd: false, needAp: false, alertText: "" };
@@ -238,10 +275,10 @@ const kiwiCompNeeds = computed(() => {
   for (const p of myTeam.value) {
     if (!p.championId || p.championId <= 0) continue;
     picked += 1;
-    const tags = matchesStore.championMeta(p.championId)?.tags ?? [];
-    if (tags.includes("Tank")) tank += 1;
-    if (tags.includes("Mage")) ap += 1;
-    if (tags.includes("Marksman") || tags.includes("Fighter") || tags.includes("Assassin")) ad += 1;
+    const prof = classifyChampProfile(p.championId);
+    if (prof.isTank) tank += 1;
+    if (prof.isAp) ap += 1;
+    if (prof.isAd) ad += 1;
   }
   if (picked < 3) {
     return { needFrontline: false, needAd: false, needAp: false, alertText: "" };
@@ -254,10 +291,10 @@ const kiwiCompNeeds = computed(() => {
     return benchSlotsInOrder.value
       .filter((h) => h.championId > 0 && ["S", "A", "B"].includes(h.grade))
       .filter((h) => {
-        const tags = matchesStore.championMeta(h.championId)?.tags ?? [];
-        if (kind === "frontline") return tags.includes("Tank");
-        if (kind === "ad") return tags.includes("Marksman") || tags.includes("Fighter");
-        return tags.includes("Mage");
+        const prof = classifyChampProfile(h.championId);
+        if (kind === "frontline") return prof.isTank;
+        if (kind === "ad") return prof.isAd;
+        return prof.isAp;
       })
       .sort((a, b) => (b.winRate ?? 0) - (a.winRate ?? 0))
       .slice(0, 2)
@@ -286,14 +323,14 @@ const kiwiCompNeeds = computed(() => {
 
 function benchFillBadge(h: CandidateHeroView): { label: string; cls: string } | null {
   if (h.championId <= 0 || !["S", "A", "B"].includes(h.grade)) return null;
-  const tags = matchesStore.championMeta(h.championId)?.tags ?? [];
-  if (kiwiCompNeeds.value.needFrontline && tags.includes("Tank")) {
+  const prof = classifyChampProfile(h.championId);
+  if (kiwiCompNeeds.value.needFrontline && prof.isTank) {
     return { label: "补前排", cls: "bg-[#0ea5e9] text-[#041b2c]" };
   }
-  if (kiwiCompNeeds.value.needAd && (tags.includes("Marksman") || tags.includes("Fighter"))) {
+  if (kiwiCompNeeds.value.needAd && prof.isAd) {
     return { label: "补AD", cls: "bg-[#f59e0b] text-[#1a1102]" };
   }
-  if (kiwiCompNeeds.value.needAp && tags.includes("Mage")) {
+  if (kiwiCompNeeds.value.needAp && prof.isAp) {
     return { label: "补AP", cls: "bg-[#c084fc] text-[#1a0529]" };
   }
   return null;
@@ -345,10 +382,10 @@ const riftCompSummary = computed(() => {
   for (const p of myTeam.value) {
     if (!p.championId || p.championId <= 0) continue;
     picked += 1;
-    const tags = matchesStore.championMeta(p.championId)?.tags ?? [];
-    if (tags.includes("Tank")) tank += 1;
-    if (tags.includes("Mage")) ap += 1;
-    if (tags.includes("Marksman") || tags.includes("Fighter") || tags.includes("Assassin")) ad += 1;
+    const prof = classifyChampProfile(p.championId);
+    if (prof.isTank) tank += 1;
+    if (prof.isAp) ap += 1;
+    if (prof.isAd) ad += 1;
   }
   const alerts: { text: string; cls: string }[] = [];
   if (picked >= 3 && ap === 0) {

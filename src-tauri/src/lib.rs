@@ -183,6 +183,30 @@ async fn get_ddragon_meta(
     }
 }
 
+fn merge_hex_snapshot(
+    existing: &HexDataSnapshot,
+    mut loaded: HexDataSnapshot,
+    he_ranks: sources::aramkit::HighEloChampionRankings,
+) -> HexDataSnapshot {
+    // Preserve valid 101 side when only 101 failed transiently
+    if loaded.catalog.is_empty() && loaded.augments.is_empty() && !existing.catalog.is_empty() {
+        let notice = loaded.notice.clone();
+        loaded = existing.clone();
+        loaded.notice = notice;
+    }
+    // Preserve valid high-Elo champion rankings when only aramkit failed transiently
+    if !he_ranks.heroes.is_empty() {
+        loaded.high_elo_heroes = he_ranks.heroes;
+        if !he_ranks.version.is_empty() {
+            loaded.high_elo_version = Some(he_ranks.version);
+        }
+    } else if !existing.high_elo_heroes.is_empty() {
+        loaded.high_elo_heroes = existing.high_elo_heroes.clone();
+        loaded.high_elo_version = existing.high_elo_version.clone();
+    }
+    loaded
+}
+
 #[tauri::command]
 async fn get_hex_data(
     state: State<'_, ManagedState>,
@@ -191,20 +215,14 @@ async fn get_hex_data(
     let force = force_refresh.unwrap_or(false);
     if !force {
         let current = Arc::clone(&*state.0.hex_data.read().await);
-        if !current.augments.is_empty() {
+        if !current.augments.is_empty() && !current.high_elo_heroes.is_empty() {
             return Ok((*current).clone());
         }
     }
-    let (mut loaded, he_ranks) = tokio::join!(
+    let (loaded, he_ranks) = tokio::join!(
         sources::hex101::load_or_fetch_hex_data(&state.0.hex_http, force),
         sources::aramkit::load_or_fetch_high_elo_champion_rankings(&state.0.hex_http, force)
     );
-    if !he_ranks.heroes.is_empty() {
-        loaded.high_elo_heroes = he_ranks.heroes;
-        if !he_ranks.version.is_empty() {
-            loaded.high_elo_version = Some(he_ranks.version);
-        }
-    }
     if force || state.0.big_data_stages.read().await.by_augment.is_empty() {
         let st = Arc::clone(&state.0);
         tauri::async_runtime::spawn(async move {
@@ -215,18 +233,16 @@ async fn get_hex_data(
             }
         });
     }
-    // Never overwrite valid in-memory 101 catalog/augments with an empty failed snapshot
     let existing = Arc::clone(&*state.0.hex_data.read().await);
-    if loaded.catalog.is_empty() && loaded.augments.is_empty() && !existing.catalog.is_empty() {
-        let mut merged = (*existing).clone();
-        merged.notice = loaded.notice;
-        return Ok(merged);
-    }
+    let merged = merge_hex_snapshot(&existing, loaded, he_ranks);
+    if !merged.catalog.is_empty()
+        || !merged.augments.is_empty()
+        || !merged.high_elo_heroes.is_empty()
     {
         let mut guard = state.0.hex_data.write().await;
-        *guard = Arc::new(loaded.clone());
+        *guard = Arc::new(merged.clone());
     }
-    Ok(loaded)
+    Ok(merged)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -262,7 +278,10 @@ async fn get_personal_augment_audit(
     min_games: Option<usize>,
 ) -> Result<PersonalAugmentAudit, String> {
     let min_g = min_games.unwrap_or(5).max(1);
-    let target_puuid = match puuid.filter(|s| !s.trim().is_empty()) {
+    let target_puuid = match puuid
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         Some(p) => p,
         None => state
             .0
@@ -271,7 +290,7 @@ async fn get_personal_augment_audit(
             .await
             .summoner
             .as_ref()
-            .map(|s| s.puuid.clone())
+            .map(|s| s.puuid.trim().to_string())
             .unwrap_or_default(),
     };
     if target_puuid.is_empty() {
@@ -286,94 +305,106 @@ async fn get_personal_augment_audit(
         });
     }
 
-    let matches = state
-        .0
-        .storage
-        .list_player_matches(&target_puuid, &[2400, 3270], 600)?;
+    let storage = Arc::clone(&state.0.storage);
     let hex_data = Arc::clone(&*state.0.hex_data.read().await);
+    let puuid_for_task = target_puuid.clone();
 
-    let mut scanned_games = 0usize;
-    let mut agg: std::collections::HashMap<u32, (usize, usize)> = std::collections::HashMap::new();
-    for m in &matches {
-        if m.game_duration_sec < 240 {
-            continue;
-        }
-        let Some(me) = m.participants.iter().find(|p| p.puuid == target_puuid) else {
-            continue;
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut has_any = false;
-        for &aid in &me.augments {
-            if aid == 0 || !seen.insert(aid) {
+    tokio::task::spawn_blocking(move || {
+        let matches = storage.list_player_matches(&puuid_for_task, &[2400, 3270], 600)?;
+
+        let mut scanned_games = 0usize;
+        let mut agg: std::collections::HashMap<u32, (usize, usize)> = std::collections::HashMap::new();
+        for m in &matches {
+            // Align with project-wide remake cutoff (< 300s)
+            if m.game_duration_sec < 300 {
                 continue;
             }
-            has_any = true;
-            let entry = agg.entry(aid).or_insert((0, 0));
-            entry.0 += 1;
-            if me.win {
-                entry.1 += 1;
+            let Some(me) = m.participants.iter().find(|p| p.puuid == puuid_for_task) else {
+                continue;
+            };
+            let mut seen = std::collections::HashSet::new();
+            let mut has_any = false;
+            for &aid in &me.augments {
+                if aid == 0 || !seen.insert(aid) {
+                    continue;
+                }
+                has_any = true;
+                let entry = agg.entry(aid).or_insert((0, 0));
+                entry.0 += 1;
+                if me.win {
+                    entry.1 += 1;
+                }
+            }
+            if has_any {
+                scanned_games += 1;
             }
         }
-        if has_any {
-            scanned_games += 1;
-        }
-    }
 
-    let mut rows: Vec<PersonalAugmentStatRow> = agg
-        .into_iter()
-        .filter(|(_, (games, _))| *games >= min_g)
-        .map(|(aid, (games, wins))| {
-            let meta = hex_data.catalog.get(&aid);
-            PersonalAugmentStatRow {
-                augment_id: aid,
-                name: meta
-                    .map(|m| m.name.clone())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| format!("强化 #{aid}")),
-                level: meta.map(|m| m.level.clone()).unwrap_or_default(),
-                level_zh: meta
-                    .map(|m| m.level_zh.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "强化".to_string()),
-                icon_url: meta.map(|m| m.icon_url.clone()).unwrap_or_default(),
-                games,
-                wins,
-                losses: games.saturating_sub(wins),
-                win_rate: (wins as f64) / (games as f64),
-            }
+        let mut rows: Vec<PersonalAugmentStatRow> = agg
+            .into_iter()
+            .filter(|(_, (games, _))| *games >= min_g)
+            .map(|(aid, (games, wins))| {
+                let meta = hex_data.catalog.get(&aid);
+                PersonalAugmentStatRow {
+                    augment_id: aid,
+                    name: meta
+                        .map(|m| m.name.clone())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| format!("强化 #{aid}")),
+                    level: meta.map(|m| m.level.clone()).unwrap_or_default(),
+                    level_zh: meta
+                        .map(|m| m.level_zh.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "强化".to_string()),
+                    icon_url: meta.map(|m| m.icon_url.clone()).unwrap_or_default(),
+                    games,
+                    wins,
+                    losses: games.saturating_sub(wins),
+                    win_rate: (wins as f64) / (games as f64),
+                }
+            })
+            .collect();
+
+        rows.sort_by(|a, b| {
+            b.win_rate
+                .total_cmp(&a.win_rate)
+                .then_with(|| b.games.cmp(&a.games))
+                .then_with(|| a.augment_id.cmp(&b.augment_id))
+        });
+        let qualified_count = rows.len();
+        let top_best: Vec<PersonalAugmentStatRow> = rows
+            .iter()
+            .filter(|r| r.win_rate >= 0.50)
+            .take(5)
+            .cloned()
+            .collect();
+        let best_ids: std::collections::HashSet<u32> =
+            top_best.iter().map(|r| r.augment_id).collect();
+        let mut trap_candidates: Vec<PersonalAugmentStatRow> = rows
+            .iter()
+            .filter(|r| !best_ids.contains(&r.augment_id) && r.win_rate < 0.50)
+            .cloned()
+            .collect();
+        trap_candidates.sort_by(|a, b| {
+            a.win_rate
+                .total_cmp(&b.win_rate)
+                .then_with(|| b.games.cmp(&a.games))
+                .then_with(|| a.augment_id.cmp(&b.augment_id))
+        });
+        let top_traps: Vec<PersonalAugmentStatRow> = trap_candidates.into_iter().take(5).collect();
+
+        Ok::<PersonalAugmentAudit, String>(PersonalAugmentAudit {
+            puuid: puuid_for_task,
+            scanned_games,
+            min_games: min_g,
+            qualified_count,
+            top_best,
+            top_traps,
+            all_qualified: rows,
         })
-        .collect();
-
-    rows.sort_by(|a, b| {
-        b.win_rate
-            .total_cmp(&a.win_rate)
-            .then_with(|| b.games.cmp(&a.games))
-    });
-    let qualified_count = rows.len();
-    let top_best: Vec<PersonalAugmentStatRow> = rows.iter().take(5).cloned().collect();
-    let best_ids: std::collections::HashSet<u32> =
-        top_best.iter().map(|r| r.augment_id).collect();
-    let mut trap_candidates: Vec<PersonalAugmentStatRow> = rows
-        .iter()
-        .filter(|r| qualified_count < 6 || !best_ids.contains(&r.augment_id))
-        .cloned()
-        .collect();
-    trap_candidates.sort_by(|a, b| {
-        a.win_rate
-            .total_cmp(&b.win_rate)
-            .then_with(|| b.games.cmp(&a.games))
-    });
-    let top_traps: Vec<PersonalAugmentStatRow> = trap_candidates.into_iter().take(5).collect();
-
-    Ok(PersonalAugmentAudit {
-        puuid: target_puuid,
-        scanned_games,
-        min_games: min_g,
-        qualified_count,
-        top_best,
-        top_traps,
-        all_qualified: rows,
     })
+    .await
+    .map_err(|e| format!("个人符文审计任务异常: {e}"))?
 }
 
 #[tauri::command]
@@ -775,33 +806,34 @@ pub fn run() {
                 let st = Arc::clone(&runtime_for_setup);
                 let ah = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let (mut hex_snap, he_ranks) = tokio::join!(
+                    let (loaded_hex, he_ranks) = tokio::join!(
                         sources::hex101::load_or_fetch_hex_data(&st.hex_http, false),
                         sources::aramkit::load_or_fetch_high_elo_champion_rankings(&st.hex_http, false)
                     );
-                    if !he_ranks.heroes.is_empty() {
-                        hex_snap.high_elo_heroes = he_ranks.heroes;
-                        if !he_ranks.version.is_empty() {
-                            hex_snap.high_elo_version = Some(he_ranks.version);
-                        }
-                    }
-                    if !hex_snap.catalog.is_empty() || !hex_snap.augments.is_empty() {
+                    let existing = Arc::clone(&*st.hex_data.read().await);
+                    let hex_snap = merge_hex_snapshot(&existing, loaded_hex, he_ranks);
+                    if !hex_snap.catalog.is_empty()
+                        || !hex_snap.augments.is_empty()
+                        || !hex_snap.high_elo_heroes.is_empty()
+                    {
                         let catalog_for_icons = hex_snap.catalog.clone();
                         let mut guard = st.hex_data.write().await;
                         *guard = Arc::new(hex_snap);
                         drop(guard);
                         let _ = ah.emit("hexdata:ready", true);
 
-                        // Build or load official large_Icon 32x32 template cache for Channel 2 OCR recovery
-                        let http_icons = st.hex_http.clone();
-                        let ah_icons = ah.clone();
-                        tauri::async_runtime::spawn(async move {
-                            ocr::icon_match::ensure_templates_ready(http_icons, catalog_for_icons).await;
-                            let _ = ah_icons.emit(
-                                "ocr:engine-status",
-                                ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
-                            );
-                        });
+                        if !catalog_for_icons.is_empty() {
+                            // Build or load official large_Icon 32x32 template cache for Channel 2 OCR recovery
+                            let http_icons = st.hex_http.clone();
+                            let ah_icons = ah.clone();
+                            tauri::async_runtime::spawn(async move {
+                                ocr::icon_match::ensure_templates_ready(http_icons, catalog_for_icons).await;
+                                let _ = ah_icons.emit(
+                                    "ocr:engine-status",
+                                    ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
+                                );
+                            });
+                        }
                     }
                 });
             }

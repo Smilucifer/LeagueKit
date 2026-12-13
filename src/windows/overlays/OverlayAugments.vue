@@ -386,7 +386,11 @@ function goldTooltip(slot: OcrAugmentSlot): string {
                       v-if="slot.isBestPick"
                       class="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded bg-gradient-to-r from-[#f5c97a] to-[#fef08a] px-1.5 py-[2px] text-[10.5px] font-black leading-none text-[#161006] shadow-[0_1px_6px_rgba(245,201,122,0.45)]"
                     >
-                      ★ 本局首选
+                      {{
+                        slot.verdictLabel && slot.verdictLabel.includes("质变联动")
+                          ? "★ 质变联动 · 首选"
+                          : "★ 本局首选"
+                      }}
                     </span>
                     <span
                       v-else-if="slot.verdictLabel"
@@ -470,21 +474,24 @@ function goldTooltip(slot: OcrAugmentSlot): string {
             <!-- Row 1.5: Dual-Augment Synergy Combo Banner (Round 2/3/4 when pairing with picked augment) -->
             <div
               v-if="slot.comboPartnerName && slot.comboWinRate"
-              class="mt-1 flex items-center justify-between gap-2 rounded-md border border-[#fbbf24]/70 bg-gradient-to-r from-[#78350f]/55 to-[#f59e0b]/15 px-2 py-[3px] text-[11px] font-extrabold leading-none text-[#fef3c7]"
+              class="mt-0.5 flex items-center justify-between gap-1.5 rounded-md border border-[#fbbf24]/70 bg-gradient-to-r from-[#78350f]/55 to-[#f59e0b]/15 px-1.5 py-[2px] text-[10.5px] font-extrabold leading-none text-[#fef3c7]"
             >
-              <span class="truncate">
-                ⚡ 与已选「{{ slot.comboPartnerName }}」质变联动
+              <span class="min-w-0 truncate" :title="`与已选「${slot.comboPartnerName}」质变联动`">
+                {{ isFourCards ? `⚡「${slot.comboPartnerName}」` : `⚡ 联动「${slot.comboPartnerName}」` }}
               </span>
               <span class="num shrink-0 text-[#6ee7b7]">
                 {{ (slot.comboWinRate * 100).toFixed(1) }}%
-                <template v-if="slot.comboSampleCount"> · {{ slot.comboSampleCount }}场</template>
+                <template v-if="!isFourCards && slot.comboSampleCount"> · {{ slot.comboSampleCount }}场</template>
               </span>
             </div>
 
             <!-- Row 2: Tactical Reason + Equivalent Gold Valuation Capsule -->
             <div
-              class="mt-1 flex items-center justify-between gap-2 border-t pt-1.5"
-              :class="slot.isBestPick ? 'border-[#f5c97a]/24' : 'border-white/[0.08]'"
+              class="flex items-center justify-between gap-2 border-t"
+              :class="[
+                slot.comboPartnerName && slot.comboWinRate ? 'mt-0.5 pt-1' : 'mt-1 pt-1.5',
+                slot.isBestPick ? 'border-[#f5c97a]/24' : 'border-white/[0.08]',
+              ]"
             >
               <!-- Left: Reason / Special Build / Trap Guidance -->
               <div class="flex min-w-0 flex-1 items-center gap-1">

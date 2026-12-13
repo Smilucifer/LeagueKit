@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { computed, ref, shallowRef } from "vue";
 import pkg from "../../package.json";
 import localChangelog from "@/data/changelog.json";
 import { isTauriRuntime, safeInvoke, safeListen } from "@/lib/tauri";
@@ -85,8 +85,12 @@ export const useAppStore = defineStore("app", () => {
   const updateModalOpen = ref(false);
   const changelog = ref<ChangelogEntry[]>(localChangelog as ChangelogEntry[]);
   const windowMode = ref<WindowModeCheck | null>(null);
-  const layout = ref<OverlayLayoutConfig>(structuredClone(DEFAULT_LAYOUT));
-  const savedLayoutJson = ref<string>(JSON.stringify(DEFAULT_LAYOUT));
+  function cloneLayout(src: OverlayLayoutConfig): OverlayLayoutConfig {
+    return JSON.parse(JSON.stringify(src)) as OverlayLayoutConfig;
+  }
+
+  const layout = ref<OverlayLayoutConfig>(cloneLayout(DEFAULT_LAYOUT));
+  const savedLayout = shallowRef<OverlayLayoutConfig>(cloneLayout(DEFAULT_LAYOUT));
   const overlayState = ref<OverlayStateEvent>({
     previewActive: false,
     previewRemainingSec: 0,
@@ -97,6 +101,65 @@ export const useAppStore = defineStore("app", () => {
     augmentsActive: false,
   });
   const saveNotice = ref<string | null>(null);
+  const saveNoticeKind = ref<"success" | "error">("success");
+
+  function boxEqual(
+    a: OverlayLayoutConfig["augments"],
+    b: OverlayLayoutConfig["augments"]
+  ): boolean {
+    return (
+      a.enabled === b.enabled &&
+      Math.abs(a.x - b.x) < 1e-4 &&
+      Math.abs(a.y - b.y) < 1e-4 &&
+      Math.abs(a.w - b.w) < 1e-4 &&
+      Math.abs(a.h - b.h) < 1e-4
+    );
+  }
+
+  function arrEq<T>(a: T[], b: T[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function areLayoutsEqual(a: OverlayLayoutConfig, b: OverlayLayoutConfig): boolean {
+    if (!(Math.abs(a.opacity - b.opacity) < 1e-4)) return false;
+    if (a.ocrHotkey !== b.ocrHotkey) return false;
+    if (a.toggleSideHotkey !== b.toggleSideHotkey) return false;
+    if (a.autoDetectAugments !== b.autoDetectAugments) return false;
+    if ((a.draftRatingSource ?? "highElo") !== (b.draftRatingSource ?? "highElo")) return false;
+    if (
+      !boxEqual(a.augments, b.augments) ||
+      !boxEqual(a.death, b.death) ||
+      !boxEqual(a.build, b.build) ||
+      !boxEqual(a.players, b.players) ||
+      !boxEqual(a.draft, b.draft)
+    ) {
+      return false;
+    }
+    if (a.specialBuildRules.length !== b.specialBuildRules.length) return false;
+    for (let i = 0; i < a.specialBuildRules.length; i += 1) {
+      const ra = a.specialBuildRules[i];
+      const rb = b.specialBuildRules[i];
+      if (
+        ra.id !== rb.id ||
+        ra.enabled !== rb.enabled ||
+        ra.title !== rb.title ||
+        ra.advice !== rb.advice ||
+        ra.priorityBeforeCore !== rb.priorityBeforeCore ||
+        !arrEq(ra.augmentKeywords, rb.augmentKeywords) ||
+        !arrEq(ra.tooltipAllKeywords, rb.tooltipAllKeywords) ||
+        !arrEq(ra.recommendedItemIds, rb.recommendedItemIds)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const hasUnsavedLayout = computed(() => !areLayoutsEqual(layout.value, savedLayout.value));
 
   let initialized = false;
 
@@ -132,53 +195,54 @@ export const useAppStore = defineStore("app", () => {
   async function loadLayout() {
     const cfg = await safeInvoke<OverlayLayoutConfig>("get_overlay_layout");
     if (cfg) {
-      layout.value = cfg;
-      savedLayoutJson.value = JSON.stringify(cfg);
+      layout.value = cloneLayout(cfg);
+      savedLayout.value = cloneLayout(cfg);
     }
   }
 
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
-  function flashNotice(msg: string, ms = 2600) {
+  function flashNotice(msg: string, ms = 2600, kind: "success" | "error" = "success") {
     saveNotice.value = msg;
+    saveNoticeKind.value = kind;
     if (noticeTimer) clearTimeout(noticeTimer);
     noticeTimer = setTimeout(() => {
       saveNotice.value = null;
+      saveNoticeKind.value = "success";
       noticeTimer = null;
     }, ms);
   }
 
   function revertUnsavedLayout() {
-    if (!savedLayoutJson.value) return;
-    try {
-      layout.value = JSON.parse(savedLayoutJson.value) as OverlayLayoutConfig;
-    } catch {
-      /* ignore */
+    layout.value = cloneLayout(savedLayout.value);
+    if (overlayState.value.previewActive) {
+      void hideOverlaysNow();
     }
   }
 
-  async function saveLayout(): Promise<boolean> {
+  async function saveLayout(overrideConfig?: OverlayLayoutConfig): Promise<boolean> {
     try {
+      const candidate = overrideConfig ?? layout.value;
       const saved = await safeInvoke<OverlayLayoutConfig>("save_overlay_layout", {
-        config: layout.value,
+        config: candidate,
       });
       if (saved) {
-        layout.value = saved;
-        savedLayoutJson.value = JSON.stringify(saved);
+        layout.value = cloneLayout(saved);
+        savedLayout.value = cloneLayout(saved);
         void probeHotkeys();
-        flashNotice("布局与热键配置已保存并立即生效");
+        flashNotice("布局与热键配置已保存并立即生效", 2600, "success");
         return true;
       }
-      flashNotice("保存失败：未能写入本地配置", 3500);
+      flashNotice("保存失败：未能写入本地配置", 4000, "error");
       return false;
     } catch (e) {
-      flashNotice(`保存失败：${String(e)}`, 4000);
+      flashNotice(`保存失败：${String(e)}`, 4500, "error");
       return false;
     }
   }
 
   async function resetLayout(): Promise<boolean> {
-    layout.value = structuredClone(DEFAULT_LAYOUT);
-    return saveLayout();
+    // Persist defaults first; only overwrite local state after backend confirms write
+    return saveLayout(cloneLayout(DEFAULT_LAYOUT));
   }
 
   async function triggerOverlayPreview(seconds = 8) {
@@ -194,7 +258,7 @@ export const useAppStore = defineStore("app", () => {
       await safeInvoke("relaunch_as_admin");
       return true;
     } catch (e) {
-      flashNotice(`提权重启失败：${String(e)}`, 4000);
+      flashNotice(`提权重启失败：${String(e)}`, 4000, "error");
       return false;
     }
   }
@@ -208,7 +272,7 @@ export const useAppStore = defineStore("app", () => {
         updateInfo.value = res;
         if (!silent) {
           if (res.error && !res.updateAvailable) {
-            flashNotice(`检查更新失败：${res.error}`, 4000);
+            flashNotice(`检查更新失败：${res.error}`, 4000, "error");
           } else if (res.updateAvailable) {
             flashNotice(`发现新版本 v${res.latestVersion}`, 3500);
           } else {
@@ -245,7 +309,7 @@ export const useAppStore = defineStore("app", () => {
         percent: 0,
         message: msg,
       };
-      flashNotice(`更新失败：${msg}`, 5000);
+      flashNotice(`更新失败：${msg}`, 5000, "error");
       return false;
     } finally {
       updateInstalling.value = false;
@@ -322,9 +386,10 @@ export const useAppStore = defineStore("app", () => {
     changelog,
     windowMode,
     layout,
-    savedLayoutJson,
+    hasUnsavedLayout,
     overlayState,
     saveNotice,
+    saveNoticeKind,
     bootstrap,
     refreshConnection,
     probeHotkeys,

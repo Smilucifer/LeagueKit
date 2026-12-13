@@ -791,11 +791,16 @@ pub fn compute_next_item_goal(
         })
     };
 
-    // 1. Special priority_before_core rule items (e.g., Chain Vest for Armor Crash — allows multiples!)
+    // 1. Special priority_before_core rule items (e.g. Destiny Weapon, Quest items, Armor Crash Chain Vest)
     for adv in advisories {
         if adv.priority_before_core && !adv.satisfied {
-            if let Some(&item_id) = adv.item_ids.first() {
-                if let Some(goal) = build_goal(item_id, false) {
+            let target_item = adv.item_ids.iter().copied().find(|&iid| {
+                let base = iid % 10000;
+                base == 1031 || !owned_base.contains(&base)
+            });
+            if let Some(item_id) = target_item {
+                let deduct_components = (item_id % 10000) != 1031;
+                if let Some(goal) = build_goal(item_id, deduct_components) {
                     return Some(goal);
                 }
             }
@@ -1250,6 +1255,7 @@ mod tests {
                 title: "塔姆".into(),
                 tags: vec!["Tank".into()],
                 icon_url: String::new(),
+                ..Default::default()
             },
         );
         ddragon.items.insert(

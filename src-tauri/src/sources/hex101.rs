@@ -233,16 +233,18 @@ fn write_disk_cache(key: &str, payload: &Value) {
     };
     if let Ok(body) = serde_json::to_string(&env) {
         let final_path = dir.join(format!("{key}.json"));
-        let tmp_path = dir.join(format!("{key}.json.tmp"));
-        if std::fs::write(&tmp_path, body).is_ok() {
-            let _ = std::fs::rename(&tmp_path, &final_path);
-        }
+        let _ = crate::sources::atomic_write_str(&final_path, &body);
     }
 }
 
 fn is_valid_101_payload(key: &str, val: &Value) -> bool {
     if key == "kiwi-catalog" {
         return val.as_array().map(|a| !a.is_empty()).unwrap_or(false)
+            || val
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
             || val
                 .get("augments")
                 .and_then(|v| v.as_array())
@@ -259,7 +261,7 @@ fn is_valid_101_payload(key: &str, val: &Value) -> bool {
             return false;
         }
     }
-    val.get("data").is_some()
+    extract_101_inner_json(val).is_some()
 }
 
 async fn fetch_json_cached(
@@ -293,7 +295,7 @@ async fn fetch_json_cached(
                 Ok(val)
             }
             Ok(_) => {
-                if let Some(c) = cached {
+                if let Some(c) = cached.filter(|c| is_valid_101_payload(key, &c.payload)) {
                     tracing::warn!("{key}: 101 payload rejected, falling back to cached copy");
                     Ok(c.payload)
                 } else {
@@ -301,7 +303,7 @@ async fn fetch_json_cached(
                 }
             }
             Err(e) => {
-                if let Some(c) = cached {
+                if let Some(c) = cached.filter(|c| is_valid_101_payload(key, &c.payload)) {
                     tracing::warn!("{key} JSON parse error ({e}), falling back to cached copy");
                     Ok(c.payload)
                 } else {
@@ -310,14 +312,14 @@ async fn fetch_json_cached(
             }
         },
         Ok(resp) => {
-            if let Some(c) = cached {
+            if let Some(c) = cached.filter(|c| is_valid_101_payload(key, &c.payload)) {
                 Ok(c.payload)
             } else {
                 Err(format!("{key} HTTP {}", resp.status()))
             }
         }
         Err(e) => {
-            if let Some(c) = cached {
+            if let Some(c) = cached.filter(|c| is_valid_101_payload(key, &c.payload)) {
                 Ok(c.payload)
             } else {
                 Err(format!("{key} network error: {e}"))
@@ -850,21 +852,31 @@ fn parse_skill_plans(raw: Option<&Value>) -> Vec<HexSkillPlan> {
             win_rate: parse_basis_ratio(plan.get("qwe_w")),
         });
     }
-    // Sort by win_rate descending among plans with >=5% pick_rate (fallback to pick_rate if below floor)
+    // Sort by win_rate descending among plans with >=5% pick_rate; if both fall below 5%, sort by pick_rate first
     plans.sort_by(|a, b| {
         let a_ok = a.pick_rate.unwrap_or(0.0) >= 0.05;
         let b_ok = b.pick_rate.unwrap_or(0.0) >= 0.05;
-        b_ok.cmp(&a_ok)
-            .then_with(|| {
+        b_ok.cmp(&a_ok).then_with(|| {
+            if a_ok {
                 b.win_rate
                     .unwrap_or(0.0)
                     .total_cmp(&a.win_rate.unwrap_or(0.0))
-            })
-            .then_with(|| {
+                    .then_with(|| {
+                        b.pick_rate
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.pick_rate.unwrap_or(0.0))
+                    })
+            } else {
                 b.pick_rate
                     .unwrap_or(0.0)
                     .total_cmp(&a.pick_rate.unwrap_or(0.0))
-            })
+                    .then_with(|| {
+                        b.win_rate
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.win_rate.unwrap_or(0.0))
+                    })
+            }
+        })
     });
     plans
 }

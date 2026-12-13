@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 const FALLBACK_VERSION: &str = "16.23.1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChampionMeta {
     pub id: i64,
@@ -16,6 +16,10 @@ pub struct ChampionMeta {
     pub title: String,
     pub tags: Vec<String>,
     pub icon_url: String,
+    #[serde(default)]
+    pub attack_rating: u8,
+    #[serde(default)]
+    pub magic_rating: u8,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -155,6 +159,14 @@ struct RawChampionFile {
     data: HashMap<String, RawChampion>,
 }
 
+#[derive(Deserialize, Default)]
+struct RawChampionInfo {
+    #[serde(default)]
+    attack: u8,
+    #[serde(default)]
+    magic: u8,
+}
+
 #[derive(Deserialize)]
 struct RawChampion {
     id: String,
@@ -163,6 +175,8 @@ struct RawChampion {
     title: String,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    info: RawChampionInfo,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +227,8 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
                     title: c.title,
                     tags: c.tags,
                     icon_url,
+                    attack_rating: c.info.attack,
+                    magic_rating: c.info.magic,
                 },
             );
         }
@@ -248,10 +264,11 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
                 || item.description.contains("生命偷取")
                 || item.description.contains("Omnivamp")
                 || item.description.contains("Life Steal");
-            let has_shield_effect = (item.description.contains("护盾")
-                || item.description.contains("Shield"))
+            let has_shield_effect = !matches!(base_id, 6695 | 3065 | 3102 | 3814)
+                && (item.description.contains("护盾") || item.description.contains("Shield"))
                 && item.gold.total >= 2000
-                && !item.description.contains("护盾强度");
+                && !item.description.contains("护盾强度")
+                && !item.description.contains("Shield Power");
             let has_tenacity_or_qss = item.description.contains("韧性")
                 || item.description.contains("Tenacity")
                 || item.description.contains("移除所有")
@@ -388,8 +405,8 @@ pub async fn load_or_fetch_catalog(client: &Client) -> DDragonCatalog {
                         (&version_dir, &champ_path, &item_path)
                     {
                         let _ = std::fs::create_dir_all(dir);
-                        let _ = std::fs::write(cp, &cj);
-                        let _ = std::fs::write(ip, &ij);
+                        let _ = crate::sources::atomic_write_str(cp, &cj);
+                        let _ = crate::sources::atomic_write_str(ip, &ij);
                     }
                     return cat;
                 }
@@ -417,5 +434,26 @@ mod tests {
         assert!(!cat.version.is_empty());
         assert!(cat.champions.is_empty());
         assert!(cat.items.is_empty());
+    }
+
+    #[test]
+    fn parse_catalog_extracts_attack_and_magic_ratings() {
+        let champ_json = r#"{
+            "data": {
+                "Akali": {
+                    "id": "Akali",
+                    "key": "84",
+                    "name": "离群之刺",
+                    "title": "阿卡丽",
+                    "tags": ["Assassin"],
+                    "info": { "attack": 5, "magic": 8 }
+                }
+            }
+        }"#;
+        let item_json = r#"{"data":{}}"#;
+        let cat = parse_catalog("16.24.1", champ_json, item_json).expect("catalog");
+        let akali = cat.champions.get(&84).expect("akali");
+        assert_eq!(akali.attack_rating, 5);
+        assert_eq!(akali.magic_rating, 8);
     }
 }

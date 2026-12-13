@@ -1415,7 +1415,8 @@ pub fn apply_dual_augment_combo_boost(
         return;
     }
 
-    let mut best_combo_slot: Option<(usize, f64)> = None;
+    let total_matched = slots.iter().filter(|s| s.matched).count();
+    let mut best_combo_slot: Option<(usize, f64, u64)> = None;
     for (idx, slot) in slots.iter_mut().enumerate() {
         let Some(cand_id) = slot.augment_id.filter(|_| slot.matched) else {
             continue;
@@ -1432,7 +1433,10 @@ pub fn apply_dual_augment_combo_boost(
                     && combo.sample_count >= 40
                     && combo.win_rate >= 0.56
                     && best_for_slot
-                        .map(|(_, prev_wr, _)| combo.win_rate > prev_wr)
+                        .map(|(_, prev_wr, prev_n)| {
+                            combo.win_rate > prev_wr
+                                || ((combo.win_rate - prev_wr).abs() < 1e-6 && combo.sample_count > prev_n)
+                        })
                         .unwrap_or(true)
                 {
                     best_for_slot = Some((picked_id, combo.win_rate, combo.sample_count));
@@ -1451,17 +1455,38 @@ pub fn apply_dual_augment_combo_boost(
             slot.combo_sample_count = samples;
             if wr >= 0.58 && slot.verdict != "late_trap" {
                 slot.verdict = "strong".to_string();
-                slot.verdict_label = "质变联动 · 首选".to_string();
-                if best_combo_slot.map(|(_, prev)| wr > prev).unwrap_or(true) {
-                    best_combo_slot = Some((idx, wr));
+                slot.verdict_label = "质变联动".to_string();
+                if best_combo_slot
+                    .map(|(_, prev_wr, prev_n)| {
+                        wr > prev_wr || ((wr - prev_wr).abs() < 1e-6 && samples > prev_n)
+                    })
+                    .unwrap_or(true)
+                {
+                    best_combo_slot = Some((idx, wr, samples));
                 }
             }
         }
     }
 
-    if let Some((winner_idx, _)) = best_combo_slot {
-        for (i, s) in slots.iter_mut().enumerate() {
-            s.is_best_pick = i == winner_idx;
+    if total_matched >= 2 {
+        if let Some((winner_idx, winner_wr, _)) = best_combo_slot {
+            // Do not let a borderline combo (e.g. 58.1%) override an overwhelmingly stronger S+ single card (e.g. 66%)
+            let best_other_single_wr = slots
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| *i != winner_idx && s.matched && s.verdict != "late_trap")
+                .filter_map(|(_, s)| {
+                    s.stage_win_rate
+                        .filter(|_| s.stage_sample_count >= 100 || s.global_win_rate.is_none())
+                        .or(s.global_win_rate)
+                })
+                .fold(0.0_f64, f64::max);
+            if winner_wr + 0.01 >= best_other_single_wr {
+                slots[winner_idx].verdict_label = "质变联动 · 首选".to_string();
+                for (i, s) in slots.iter_mut().enumerate() {
+                    s.is_best_pick = i == winner_idx;
+                }
+            }
         }
     }
 }
@@ -1616,6 +1641,14 @@ pub fn heal_augment_event_with_prev(
                 if used_ids.insert(pid) {
                     let mut restored = prev.slots[i].clone();
                     restored.is_best_pick = false;
+                    // Clear stale combo fields so subsequent apply_dual_augment_combo_boost recomputes
+                    // cleanly from fresh picked_augments (e.g. if user manually toggled off a picked card).
+                    restored.combo_partner_name = None;
+                    restored.combo_win_rate = None;
+                    restored.combo_sample_count = 0;
+                    if restored.verdict_label.contains("质变联动") {
+                        restored.verdict_label.clear();
+                    }
                     next.slots[i] = restored;
                     healed = true;
                 }
@@ -1777,7 +1810,6 @@ fn map_nx_to_card_slot(nx: f64, card_count: usize) -> Option<usize> {
 
 /// Read-only check for whether the left mouse button is currently pressed inside one of the
 /// 3 or 4 augment card selection zones (excluding the bottom Reroll button strip at ny > 0.73).
-#[cfg(windows)]
 /// Clear any stale Win32 `VK_LBUTTON` edge-latch bit before starting a new augment watch session.
 #[cfg(windows)]
 pub fn reset_mouse_click_latch() {
@@ -1790,19 +1822,42 @@ pub fn reset_mouse_click_latch() {
 #[cfg(not(windows))]
 pub fn reset_mouse_click_latch() {}
 
-/// Detect left mouse clicks on an augment card body or confirm button (supports both 3-card & 4-card layouts).
-/// Uses `0x8001` (currently pressed OR edge-latched since last poll) so fast clicks during OCR are never missed,
-/// while excluding the bottom reroll button band (`ny > 0.80`).
 #[cfg(windows)]
-pub fn detect_card_body_click_n(game_rect: ScreenRect, card_count: usize) -> Option<usize> {
+fn is_riot_game_foreground() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..len as usize]) == "RiotWindowClass"
+    }
+}
+
+/// Detect left mouse clicks on an augment card body or confirm button (supports both 3-card & 4-card layouts).
+/// Returns `(slot_idx, is_realtime_down)` only when the Riot game window is foreground:
+/// - `is_realtime_down == true` (`0x8000`): cursor position is sampled live during the press, safe to attribute picked slot.
+/// - `is_realtime_down == false` (`0x0001` latch only): click happened during OCR inference; safe to accelerate overlay dismissal,
+///   but caller should avoid blindly attributing moved cursor position to `picked_augments`.
+#[cfg(windows)]
+pub fn detect_card_body_click_detail(game_rect: ScreenRect, card_count: usize) -> Option<(usize, bool)> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    let pressed = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8001) != 0 };
-    if !pressed {
+    let state = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) as u16 };
+    if (state & 0x8001) == 0 {
         return None;
     }
+    if !is_riot_game_foreground() {
+        return None;
+    }
+    let is_realtime_down = (state & 0x8000) != 0;
     let mut pt = POINT { x: 0, y: 0 };
     if unsafe { GetCursorPos(&mut pt) } == 0 {
         return None;
@@ -1816,12 +1871,16 @@ pub fn detect_card_body_click_n(game_rect: ScreenRect, card_count: usize) -> Opt
     if !(0.20..=0.80).contains(&ny) {
         return None;
     }
-    map_nx_to_card_slot(nx, card_count)
+    map_nx_to_card_slot(nx, card_count).map(|slot| (slot, is_realtime_down))
 }
 
 #[cfg(not(windows))]
-pub fn detect_card_body_click_n(_game_rect: ScreenRect, _card_count: usize) -> Option<usize> {
+pub fn detect_card_body_click_detail(_game_rect: ScreenRect, _card_count: usize) -> Option<(usize, bool)> {
     None
+}
+
+pub fn detect_card_body_click_n(game_rect: ScreenRect, card_count: usize) -> Option<usize> {
+    detect_card_body_click_detail(game_rect, card_count).map(|(slot, _)| slot)
 }
 
 pub fn detect_card_body_click(game_rect: ScreenRect) -> Option<usize> {
@@ -2698,6 +2757,7 @@ mod tests {
                 title: "泽拉斯".into(),
                 tags: vec!["Mage".into()],
                 icon_url: String::new(),
+                ..Default::default()
             },
         );
         dd.champions.insert(
@@ -2709,6 +2769,7 @@ mod tests {
                 title: "泰隆".into(),
                 tags: vec!["Assassin".into()],
                 icon_url: String::new(),
+                ..Default::default()
             },
         );
         dd.champions.insert(
@@ -2720,6 +2781,7 @@ mod tests {
                 title: "拉克丝".into(),
                 tags: vec!["Mage".into()],
                 icon_url: String::new(),
+                ..Default::default()
             },
         );
         assert_eq!(match_champion_from_text("远古巫灵", &dd).map(|x| x.0), Some(101));

@@ -129,8 +129,10 @@ pub fn apply_anti_luden_reorder(rows: &mut Vec<HexBuildItemRow>) -> bool {
 
     let best_non_wr = non_luden[0].win_rate.unwrap_or(0.0);
     let best_luden_wr = with_luden[0].win_rate.unwrap_or(0.0);
-    let luden_strongly_better =
-        best_luden_wr > 0.0 && best_non_wr > 0.0 && (best_luden_wr - best_non_wr) > LUDEN_KEEP_WINRATE_MARGIN;
+    let luden_strongly_better = (best_luden_wr > 0.0 && best_non_wr <= 0.0)
+        || (best_luden_wr > 0.0
+            && best_non_wr > 0.0
+            && (best_luden_wr - best_non_wr) > LUDEN_KEEP_WINRATE_MARGIN);
 
     if luden_strongly_better {
         // Genuine single-target burst outlier (e.g. Xerath, Nidalee, LeBlanc, Zoe)
@@ -140,11 +142,18 @@ pub fn apply_anti_luden_reorder(rows: &mut Vec<HexBuildItemRow>) -> bool {
         *rows = combined;
         false
     } else {
-        // Demote Luden's below non-Luden builds
+        // Demote Luden's below non-Luden builds; only flag `luden_filtered = true` if Luden was
+        // actually demoted from above at least one non-Luden build (not already dead last).
+        let worst_non_wr = non_luden
+            .last()
+            .and_then(|r| r.win_rate)
+            .unwrap_or(0.0);
+        let actually_demoted = original_top_had_luden
+            || (best_luden_wr > 0.0 && best_luden_wr > worst_non_wr);
         let mut combined = non_luden;
         combined.extend(with_luden);
         *rows = combined;
-        original_top_had_luden || best_non_wr >= best_luden_wr - LUDEN_KEEP_WINRATE_MARGIN
+        actually_demoted
     }
 }
 
@@ -222,14 +231,23 @@ pub fn enrich_hero_build(
                 }
             }
 
+            let prev_seq_by_qwe: HashMap<Vec<String>, Vec<String>> = detail
+                .skills
+                .iter()
+                .filter(|p| !p.seq.is_empty())
+                .map(|p| (p.qwe.clone(), p.seq.clone()))
+                .collect();
             detail.skills = gated
                 .into_iter()
                 .take(3)
-                .map(|s| HexSkillPlan {
-                    qwe: s.order,
-                    seq: Vec::new(),
-                    pick_rate: Some(s.pick_rate),
-                    win_rate: Some(s.win_rate),
+                .map(|s| {
+                    let seq = prev_seq_by_qwe.get(&s.order).cloned().unwrap_or_default();
+                    HexSkillPlan {
+                        qwe: s.order,
+                        seq,
+                        pick_rate: Some(s.pick_rate),
+                        win_rate: Some(s.win_rate),
+                    }
                 })
                 .collect();
             used_high_elo_skills = true;
@@ -315,9 +333,8 @@ pub fn enrich_hero_build(
     if !used_high_elo_builds && apply_anti_luden_reorder(&mut detail.core) {
         luden_filtered = true;
     }
-    if apply_anti_luden_reorder(&mut detail.first_items) {
-        luden_filtered = true;
-    }
+    // Reorder first_items for consistency, but only let core builds drive the `luden_filtered` banner
+    let _ = apply_anti_luden_reorder(&mut detail.first_items);
 
     // --- 3.5. Populate Dual-Augment Combos, High-Elo Summoners, and Multi-Archetype Core Routes ---
     if let Some(he) = high_elo {
@@ -354,7 +371,6 @@ pub fn enrich_hero_build(
             sums = he
                 .summoners
                 .iter()
-                .take(2)
                 .map(|s| HexSummonerPair {
                     spell_ids: s.spell_ids,
                     sample_count: s.sample_count,
@@ -371,18 +387,64 @@ pub fn enrich_hero_build(
         sums.truncate(3);
         detail.summoners = sums;
 
+        let arch_samples = |a: &crate::sources::aramkit::AramkitHeroArchetype| -> u64 {
+            a.profiles.iter().map(|p| p.sample_count).sum()
+        };
+        let has_viable_arch = he
+            .archetypes
+            .iter()
+            .any(|a| a.pick_rate >= 0.05 && arch_samples(a) >= 100);
         let mut arch_list: Vec<HexBuildArchetype> = Vec::new();
         for arch in &he.archetypes {
-            let mut rows: Vec<HexBuildItemRow> = arch
+            if has_viable_arch && (arch.pick_rate < 0.05 || arch_samples(arch) < 100) {
+                continue;
+            }
+            let mut gated_profiles: Vec<&crate::sources::aramkit::AramkitHeroBuildProfile> = arch
                 .profiles
                 .iter()
-                .filter(|p| p.item_ids.len() >= 2)
-                .map(|p| HexBuildItemRow {
+                .filter(|p| p.item_ids.len() >= 2 && p.sample_count >= MIN_BUILD_SAMPLES)
+                .collect();
+            if gated_profiles.is_empty() {
+                gated_profiles = arch
+                    .profiles
+                    .iter()
+                    .filter(|p| p.item_ids.len() >= 2 && p.sample_count >= 50)
+                    .collect();
+            }
+            if gated_profiles.is_empty() {
+                gated_profiles = arch
+                    .profiles
+                    .iter()
+                    .filter(|p| p.item_ids.len() >= 2)
+                    .collect();
+            }
+            let mut best_by_set: HashMap<Vec<u32>, HexBuildItemRow> = HashMap::new();
+            for p in gated_profiles {
+                let candidate = HexBuildItemRow {
                     item_ids: p.item_ids.clone(),
                     pick_rate: Some(p.pick_rate),
                     win_rate: Some(p.win_rate),
-                })
-                .collect();
+                };
+                match best_by_set.get_mut(&p.item_ids) {
+                    Some(existing)
+                        if existing.win_rate.unwrap_or(0.0) >= candidate.win_rate.unwrap_or(0.0) => {}
+                    Some(existing) => *existing = candidate,
+                    None => {
+                        best_by_set.insert(p.item_ids.clone(), candidate);
+                    }
+                }
+            }
+            let mut rows: Vec<HexBuildItemRow> = best_by_set.into_values().collect();
+            rows.sort_by(|a, b| {
+                b.win_rate
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.win_rate.unwrap_or(0.0))
+                    .then_with(|| {
+                        b.pick_rate
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.pick_rate.unwrap_or(0.0))
+                    })
+            });
             if rows.is_empty() {
                 continue;
             }
@@ -599,5 +661,174 @@ mod tests {
         assert_eq!(tw.skills[0].qwe, vec!["Q", "E", "W"]);
         assert_eq!(tw.guide.as_ref().unwrap().skill_main_label, "主Q副E");
         assert!(tw.guide.as_ref().unwrap().is_curated);
+    }
+
+    #[test]
+    fn regression_anti_luden_no_false_positive_and_archetype_gating() {
+        use crate::sources::aramkit::{
+            AramkitHeroArchetype, AramkitHeroBuildProfile, AramkitHeroHighElo, AramkitHeroSkill,
+            AramkitSummonerPair,
+        };
+        use crate::sources::hex101::HexSkillPlan;
+
+        // 1. Luden already dead last (not demoted from above any non-Luden build) -> luden_filtered = false
+        let mut already_last = vec![
+            HexBuildItemRow {
+                item_ids: vec![2503, 3089],
+                pick_rate: Some(0.30),
+                win_rate: Some(0.54),
+            },
+            HexBuildItemRow {
+                item_ids: vec![6655, 3089],
+                pick_rate: Some(0.10),
+                win_rate: Some(0.49),
+            },
+        ];
+        assert!(!apply_anti_luden_reorder(&mut already_last));
+        assert_eq!(already_last[0].item_ids[0], 2503);
+
+        // 2. Non-Luden missing win_rate while Luden has positive win_rate -> keep Luden on top, don't flag
+        let mut missing_non_wr = vec![
+            HexBuildItemRow {
+                item_ids: vec![6655, 3089],
+                pick_rate: Some(0.25),
+                win_rate: Some(0.51),
+            },
+            HexBuildItemRow {
+                item_ids: vec![2503, 3089],
+                pick_rate: Some(0.20),
+                win_rate: None,
+            },
+        ];
+        assert!(!apply_anti_luden_reorder(&mut missing_non_wr));
+        assert_eq!(missing_non_wr[0].item_ids[0], 6655);
+
+        // 3. enrich_hero_build preserves existing 101 `seq`, filters low-sample archetypes & deduplicates profiles,
+        //    only lets core (not first_items) trigger `luden_filtered`, and scans all summoners in fallback
+        let mut detail = HexHeroBuildDetail {
+            champion_id: 99999,
+            skills: vec![HexSkillPlan {
+                qwe: vec!["W".into(), "Q".into(), "E".into()],
+                seq: vec!["Q".into(), "W".into(), "E".into(), "W".into()],
+                pick_rate: Some(0.2),
+                win_rate: Some(0.52),
+            }],
+            first_items: vec![
+                HexBuildItemRow {
+                    item_ids: vec![6655],
+                    pick_rate: Some(0.40),
+                    win_rate: Some(0.50),
+                },
+                HexBuildItemRow {
+                    item_ids: vec![2503],
+                    pick_rate: Some(0.30),
+                    win_rate: Some(0.52),
+                },
+            ],
+            ..Default::default()
+        };
+        let he = AramkitHeroHighElo {
+            champion_id: 99999,
+            version: "16.24".into(),
+            data_date: "2026-12-13".into(),
+            fetched_at_ms: 0,
+            skills: vec![
+                AramkitHeroSkill {
+                    order: vec!["Q".into(), "W".into(), "E".into()],
+                    sample_count: 5000,
+                    pick_rate: 0.60,
+                    win_rate: 0.50,
+                },
+                AramkitHeroSkill {
+                    order: vec!["W".into(), "Q".into(), "E".into()],
+                    sample_count: 1500,
+                    pick_rate: 0.18,
+                    win_rate: 0.535,
+                },
+            ],
+            builds: vec![AramkitHeroBuildProfile {
+                archetype: "ap".into(),
+                item_ids: vec![2503, 3089],
+                sample_count: 2000,
+                pick_rate: 0.30,
+                win_rate: 0.53,
+            }],
+            summoners: vec![
+                AramkitSummonerPair {
+                    spell_ids: [4, 32],
+                    sample_count: 30,
+                    pick_rate: 0.40,
+                    win_rate: 0.48,
+                },
+                AramkitSummonerPair {
+                    spell_ids: [4, 14],
+                    sample_count: 25,
+                    pick_rate: 0.30,
+                    win_rate: 0.49,
+                },
+                AramkitSummonerPair {
+                    spell_ids: [4, 6],
+                    sample_count: 20,
+                    pick_rate: 0.20,
+                    win_rate: 0.55,
+                },
+            ],
+            archetypes: vec![
+                AramkitHeroArchetype {
+                    key: "ap".into(),
+                    pick_rate: 0.80,
+                    win_rate: 0.52,
+                    profiles: vec![
+                        AramkitHeroBuildProfile {
+                            archetype: "ap".into(),
+                            item_ids: vec![2503, 3089],
+                            sample_count: 400,
+                            pick_rate: 0.30,
+                            win_rate: 0.53,
+                        },
+                        AramkitHeroBuildProfile {
+                            archetype: "ap".into(),
+                            item_ids: vec![2503, 3089],
+                            sample_count: 250,
+                            pick_rate: 0.20,
+                            win_rate: 0.52,
+                        },
+                    ],
+                },
+                AramkitHeroArchetype {
+                    key: "tank".into(),
+                    pick_rate: 0.02,
+                    win_rate: 0.62,
+                    profiles: vec![AramkitHeroBuildProfile {
+                        archetype: "tank".into(),
+                        item_ids: vec![3084, 3075],
+                        sample_count: 15,
+                        pick_rate: 0.02,
+                        win_rate: 0.62,
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        enrich_hero_build(&mut detail, Some(&he));
+        assert_eq!(detail.skills[0].qwe, vec!["W", "Q", "E"]);
+        assert_eq!(
+            detail.skills[0].seq,
+            vec!["Q", "W", "E", "W"],
+            "101 skill seq should be preserved across high-elo skill enrichment"
+        );
+        assert_eq!(detail.first_items[0].item_ids, vec![2503]);
+        assert!(
+            !detail.guide.as_ref().unwrap().luden_filtered,
+            "first_items reorder alone must not raise luden_filtered banner"
+        );
+        assert_eq!(detail.summoners[0].spell_ids, [4, 6]);
+        assert_eq!(detail.build_archetypes.len(), 1);
+        assert_eq!(detail.build_archetypes[0].key, "ap");
+        assert_eq!(
+            detail.build_archetypes[0].core.len(),
+            1,
+            "duplicate item_ids inside an archetype should be deduplicated"
+        );
     }
 }

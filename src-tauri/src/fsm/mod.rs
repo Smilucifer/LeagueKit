@@ -163,7 +163,7 @@ impl AppRuntimeState {
                 || !b.starter.is_empty()
                 || !b.boots.is_empty()
                 || !b.situational.is_empty()
-                || !b.skills.is_empty()
+                || (!b.skills.is_empty() && b.notice.is_none())
         };
         if !force_refresh {
             if let Some(cached) = self.hero_builds.read().await.get(&champion_id).cloned() {
@@ -255,6 +255,7 @@ impl AppRuntimeState {
     }
 
     pub async fn refresh_live_client_advisories(&self, app: &AppHandle) {
+        let my_session_gen = self.session_gen.load(Ordering::SeqCst);
         let mut lc = self.live_client.read().await.clone();
         let hero_id = if lc.active_champion_id > 0 {
             lc.active_champion_id
@@ -268,6 +269,9 @@ impl AppRuntimeState {
         };
         self.enrich_live_client_derived(&mut lc, hero_id, hero_build.as_ref())
             .await;
+        if self.session_gen.load(Ordering::SeqCst) != my_session_gen {
+            return;
+        }
         {
             let mut guard = self.live_client.write().await;
             *guard = lc.clone();
@@ -524,39 +528,30 @@ pub fn spawn_augment_ocr_watcher(
             owned_items,
             tactics,
             special_rules,
-            picked_augments,
+            picked_augments: _,
             current_round,
         } = ctx;
 
-        let run_once = |rect: Option<ScreenRect>| {
+        let run_once = |rect: Option<ScreenRect>, build_for_scan: Option<HexHeroBuildDetail>| {
             let hex_c = Arc::clone(&hex_data);
             let dd_c = Arc::clone(&ddragon);
             let bd_c = Arc::clone(&big_data);
-            let build_c = hero_build.clone();
             let items_c = owned_items.clone();
             let tactics_c = tactics.clone();
             let rules_c = special_rules.clone();
-            let picked_c = picked_augments.clone();
             tokio::task::spawn_blocking(move || {
-                let mut ev = ocr::run_native_augment_ocr(
+                ocr::run_native_augment_ocr(
                     rect,
                     &hex_c,
                     hero_id,
-                    build_c.as_ref(),
+                    build_for_scan.as_ref(),
                     &items_c,
                     tactics_c.as_ref(),
                     &rules_c,
                     current_round,
                     &bd_c,
                     &dd_c,
-                );
-                ocr::apply_dual_augment_combo_boost(
-                    &mut ev.slots,
-                    &picked_c,
-                    build_c.as_ref(),
-                    &hex_c,
-                );
-                ev
+                )
             })
         };
 
@@ -566,21 +561,38 @@ pub fn spawn_augment_ocr_watcher(
         let mut scan_idx: usize = 0;
         let mut current_card_count: usize = 3;
         let mut last_hovered_slot: Option<usize> = None;
-        let mut last_card_click: Option<(Instant, usize)> = None;
+        let mut last_card_click: Option<(Instant, Option<usize>)> = None;
+        let mut dismissed_by_tracker = false;
+
+        fn record_click(
+            last_click: &mut Option<(Instant, Option<usize>)>,
+            detail: Option<(usize, bool)>,
+        ) {
+            if let Some((slot, is_realtime_down)) = detail {
+                // Only attribute concrete slot on realtime press (`0x8000`); latched-only (`0x0001`)
+                // preserves any recent realtime slot (or None) so moved cursors don't poison picked_augments.
+                let slot_opt = if is_realtime_down {
+                    Some(slot)
+                } else {
+                    last_click
+                        .filter(|(t, _)| t.elapsed() <= Duration::from_secs(2))
+                        .and_then(|(_, s)| s)
+                };
+                *last_click = Some((Instant::now(), slot_opt));
+            }
+        }
 
         // Helper: sleep while sampling card-body clicks at 50ms resolution so quick clicks are never missed
         async fn sleep_sampling_clicks(
             total_ms: u64,
             rect: Option<ScreenRect>,
             card_count: usize,
-            last_click: &mut Option<(Instant, usize)>,
+            last_click: &mut Option<(Instant, Option<usize>)>,
         ) {
             let steps = (total_ms / 50).max(1);
             for _ in 0..steps {
                 if let Some(r) = rect {
-                    if let Some(slot) = ocr::detect_card_body_click_n(r, card_count) {
-                        *last_click = Some((Instant::now(), slot));
-                    }
+                    record_click(last_click, ocr::detect_card_body_click_detail(r, card_count));
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -624,15 +636,29 @@ pub fn spawn_augment_ocr_watcher(
                 break;
             }
             if let Some(r) = rect {
-                if let Some(slot) = ocr::detect_card_body_click_n(r, current_card_count) {
-                    last_card_click = Some((Instant::now(), slot));
-                }
+                record_click(
+                    &mut last_card_click,
+                    ocr::detect_card_body_click_detail(r, current_card_count),
+                );
             }
             let cursor_slot_before_scan =
                 rect.and_then(|r| ocr::detect_cursor_card_slot_n(r, current_card_count));
             let tab_held = ocr::is_scoreboard_tab_held();
 
-            let Ok(mut event) = run_once(rect).await else {
+            // Re-read latest hero_build if background fetch completed after watcher started
+            let latest_build = if hero_id > 0 {
+                state
+                    .hero_builds
+                    .read()
+                    .await
+                    .get(&hero_id)
+                    .cloned()
+                    .or_else(|| hero_build.clone())
+            } else {
+                hero_build.clone()
+            };
+
+            let Ok(mut event) = run_once(rect, latest_build.clone()).await else {
                 break;
             };
             if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
@@ -643,9 +669,10 @@ pub fn spawn_augment_ocr_watcher(
             }
             // Capture any click that happened during OCR inference via latched 0x8001 bit
             if let Some(r) = rect {
-                if let Some(slot) = ocr::detect_card_body_click_n(r, current_card_count) {
-                    last_card_click = Some((Instant::now(), slot));
-                }
+                record_click(
+                    &mut last_card_click,
+                    ocr::detect_card_body_click_detail(r, current_card_count),
+                );
             }
 
             // Evaluate watch_tracker on RAW unhealed slots FIRST so a single post-pick background
@@ -666,6 +693,15 @@ pub fn spawn_augment_ocr_watcher(
             if raw_matched_count >= 2 && action != ocr::AugmentWatchAction::DismissOverlay {
                 ocr::heal_augment_event_with_prev(last_emitted_event.as_ref(), &mut event);
             }
+            // Apply dual-augment combo boost AFTER healing with fresh picked_augments so healed combo
+            // cards preserve `is_best_pick` and manual side-panel toggles take effect immediately!
+            let latest_picked = state.picked_augments.read().await.clone();
+            ocr::apply_dual_augment_combo_boost(
+                &mut event.slots,
+                &latest_picked,
+                latest_build.as_ref(),
+                &hex_data,
+            );
 
             if scan_idx == 0 {
                 last_emitted_event = Some(event.clone());
@@ -692,6 +728,7 @@ pub fn spawn_augment_ocr_watcher(
                     }
                     ocr::AugmentWatchAction::KeepWatchingSilent => {}
                     ocr::AugmentWatchAction::DismissOverlay => {
+                        dismissed_by_tracker = true;
                         if !watch_tracker.has_seen_modal {
                             tokio::time::sleep(Duration::from_millis(1400)).await;
                         }
@@ -712,51 +749,57 @@ pub fn spawn_augment_ocr_watcher(
                     let lc = state.live_client.read().await;
                     (lc.is_dead, lc.game_time)
                 };
-                let confirmed_click = last_card_click
-                    .map(|(t, _)| t.elapsed() <= Duration::from_secs(6))
-                    .unwrap_or(false);
-                {
+                if !dismissed_by_tracker {
+                    // Abnormal exit (e.g. game minimized or capture error): never advance rounds or poison picked_augments
                     let mut ad = state.auto_detect.write().await;
-                    if confirmed_click || game_time_now > 90.0 {
-                        ad.on_round_dismissed(Instant::now(), is_dead_now);
-                    } else {
-                        // In opening fountain without a confirmed click (e.g. long Tab hold),
-                        // don't permanently close Round 1 auto-detect.
-                        ad.on_unconfirmed_dismiss(Instant::now(), is_dead_now);
+                    ad.on_unconfirmed_dismiss(Instant::now(), is_dead_now);
+                } else {
+                    let confirmed_click = last_card_click
+                        .map(|(t, _)| t.elapsed() <= Duration::from_secs(6))
+                        .unwrap_or(false);
+                    {
+                        let mut ad = state.auto_detect.write().await;
+                        if confirmed_click || game_time_now > 90.0 {
+                            ad.on_round_dismissed(Instant::now(), is_dead_now);
+                        } else {
+                            // In opening fountain without a confirmed click (e.g. long Tab hold),
+                            // don't permanently close Round 1 auto-detect.
+                            ad.on_unconfirmed_dismiss(Instant::now(), is_dead_now);
+                        }
                     }
-                }
-                // Advance manual_round too if user previously tweaked it so round awareness never freezes
-                let manual_advanced = if confirmed_click || game_time_now > 90.0 {
-                    let mut mr = state.manual_round.write().await;
-                    if let Some(r) = *mr {
-                        *mr = Some((r.saturating_add(1)).clamp(1, 6));
-                        true
+                    // Advance manual_round too if user previously tweaked it so round awareness never freezes
+                    let manual_advanced = if confirmed_click || game_time_now > 90.0 {
+                        let mut mr = state.manual_round.write().await;
+                        if let Some(r) = *mr {
+                            *mr = Some((r.saturating_add(1)).clamp(1, 6));
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
-                    }
-                } else {
-                    false
-                };
-                // Record inferred picked augment ONLY on confirmed click or post-opening rounds (>90s)
-                // so unconfirmed opening-fountain alt-tab/hover never poisons picked_augments.
-                let mut added_pick = false;
-                if confirmed_click || game_time_now > 90.0 {
-                    let chosen_slot = last_card_click
-                        .filter(|(t, _)| t.elapsed() <= Duration::from_secs(6))
-                        .map(|(_, s)| s)
-                        .or(last_hovered_slot);
-                    if let Some(slot_idx) = chosen_slot {
-                        if let Some(aug_id) = watch_tracker.last_ids.get(slot_idx).copied().flatten() {
-                            let mut picked = state.picked_augments.write().await;
-                            if !picked.contains(&aug_id) {
-                                picked.push(aug_id);
-                                added_pick = true;
+                    };
+                    // Record inferred picked augment ONLY on confirmed click or post-opening rounds (>90s)
+                    // so unconfirmed opening-fountain alt-tab/hover never poisons picked_augments.
+                    let mut added_pick = false;
+                    if confirmed_click || game_time_now > 90.0 {
+                        let chosen_slot = last_card_click
+                            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(6))
+                            .and_then(|(_, s)| s)
+                            .or(last_hovered_slot);
+                        if let Some(slot_idx) = chosen_slot {
+                            if let Some(aug_id) = watch_tracker.last_ids.get(slot_idx).copied().flatten() {
+                                let mut picked = state.picked_augments.write().await;
+                                if !picked.contains(&aug_id) {
+                                    picked.push(aug_id);
+                                    added_pick = true;
+                                }
                             }
                         }
                     }
-                }
-                if added_pick || manual_advanced {
-                    state.refresh_live_client_advisories(&app).await;
+                    if added_pick || manual_advanced {
+                        state.refresh_live_client_advisories(&app).await;
+                    }
                 }
             }
             {
@@ -777,7 +820,7 @@ fn spawn_silent_augment_auto_probe(
     game_rect: ScreenRect,
     inflight: Arc<AtomicBool>,
 ) {
-    let start_live_gen = state.live_sync_gen.load(Ordering::SeqCst);
+    let start_session_gen = state.session_gen.load(Ordering::SeqCst);
     let start_watch_gen = state.augments_watch_gen.load(Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
         let ctx = state.capture_ocr_context(&app).await;
@@ -813,7 +856,7 @@ fn spawn_silent_augment_auto_probe(
             let matched_count = event.slots.iter().filter(|s| s.matched).count();
             let still_in_progress =
                 state.connection.read().await.phase == GameflowPhase::InProgress;
-            let same_session = state.live_sync_gen.load(Ordering::SeqCst) == start_live_gen
+            let same_session = state.session_gen.load(Ordering::SeqCst) == start_session_gen
                 && state.augments_watch_gen.load(Ordering::SeqCst) == start_watch_gen;
             if matched_count >= 2
                 && still_in_progress
@@ -1286,7 +1329,7 @@ pub fn spawn_fsm_loop(
                     let flag = Arc::clone(&live_client_inflight);
                     let app_lc = app.clone();
                     let state_lc = Arc::clone(&state);
-                    let my_gen = state.live_sync_gen.load(Ordering::SeqCst);
+                    let my_session_gen = state.session_gen.load(Ordering::SeqCst);
                     tauri::async_runtime::spawn(async move {
                         let ddragon = Arc::clone(&*state_lc.ddragon.read().await);
                         let fallback_champ = state_lc.live_game.read().await.local_champion_id;
@@ -1300,7 +1343,7 @@ pub fn spawn_fsm_loop(
                         .await
                         {
                             // Abort immediately if match ended or phase switched while HTTP poll was in flight
-                            if state_lc.live_sync_gen.load(Ordering::SeqCst) != my_gen {
+                            if state_lc.session_gen.load(Ordering::SeqCst) != my_session_gen {
                                 flag.store(false, Ordering::Release);
                                 return;
                             }
@@ -1326,7 +1369,7 @@ pub fn spawn_fsm_loop(
                                 cached_build
                             };
 
-                            if state_lc.live_sync_gen.load(Ordering::SeqCst) != my_gen {
+                            if state_lc.session_gen.load(Ordering::SeqCst) != my_session_gen {
                                 flag.store(false, Ordering::Release);
                                 return;
                             }
@@ -1370,7 +1413,7 @@ pub fn spawn_fsm_loop(
                                     || prev.current_round != next_lc.current_round
                                     || (next_lc.game_time - prev.game_time).abs() >= 2.0
                             };
-                            if changed && state_lc.live_sync_gen.load(Ordering::SeqCst) == my_gen {
+                            if changed && state_lc.session_gen.load(Ordering::SeqCst) == my_session_gen {
                                 {
                                     let mut guard = state_lc.live_client.write().await;
                                     *guard = next_lc.clone();

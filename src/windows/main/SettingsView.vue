@@ -42,7 +42,7 @@ const activeSurfaceMeta = computed(
   () => surfaceToggles.find((s) => s.key === selectedSurface.value) ?? surfaceToggles[0]
 );
 
-const hasUnsavedChanges = computed(() => JSON.stringify(store.layout) !== store.savedLayoutJson);
+const hasUnsavedChanges = computed(() => store.hasUnsavedLayout);
 
 function centerActiveHorizontally() {
   const box = store.layout[selectedSurface.value];
@@ -880,14 +880,20 @@ function removeSpecialBuildRule(idx: number) {
       </div>
 
       <div class="mt-3.5 flex items-center justify-between border-t border-white/[0.06] pt-3">
-        <div class="flex items-center gap-2 text-[12px]">
+        <div class="flex min-w-0 flex-wrap items-center gap-2 text-[12px]">
+          <span
+            v-if="store.saveNotice && store.saveNoticeKind === 'error'"
+            class="rounded-md border border-[#fb7185]/45 bg-[#f43f5e]/15 px-2 py-0.5 font-medium text-[#fda4af]"
+          >
+            {{ store.saveNotice }}
+          </span>
           <span
             v-if="hasUnsavedChanges"
             class="rounded-md border border-[#f5c97a]/40 bg-[#f5c97a]/12 px-2 py-0.5 font-medium text-[#fcd34d]"
           >
             有未保存修改
           </span>
-          <span v-else class="text-[#5eead4]">
+          <span v-else-if="!store.saveNotice || store.saveNoticeKind !== 'error'" class="text-[#5eead4]">
             {{ store.saveNotice || "微调后点击保存立即同步到悬浮窗" }}
           </span>
         </div>

@@ -204,18 +204,12 @@ fn write_disk_cache(snap: &BigDataStageSnapshot) {
     let Some(p) = cache_path() else {
         return;
     };
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let env = DiskCacheWriteRef {
         fetched_at_ms: now_ms(),
         snapshot: snap,
     };
     if let Ok(body) = serde_json::to_string(&env) {
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let _ = crate::sources::atomic_write_str(&p, &body);
     }
 }
 
@@ -356,18 +350,12 @@ fn write_hero_disk_cache(detail: &AramkitHeroHighElo) {
     let Some(p) = hero_cache_path(detail.champion_id) else {
         return;
     };
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let env = HeroDiskCacheWriteRef {
         fetched_at_ms: now_ms(),
         detail,
     };
     if let Ok(body) = serde_json::to_string(&env) {
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let _ = crate::sources::atomic_write_str(&p, &body);
     }
 }
 
@@ -377,18 +365,25 @@ fn read_manifest_cache() -> Option<ManifestCache> {
     serde_json::from_str(&txt).ok()
 }
 
+fn fresh_manifest_version(now: u64) -> Option<String> {
+    read_manifest_cache()
+        .filter(|m| !m.version.is_empty() && now.saturating_sub(m.fetched_at_ms) < TTL_MS)
+        .map(|m| m.version)
+}
+
+fn cache_version_matches(cached_version: &str, expected_manifest_version: Option<&str>) -> bool {
+    match expected_manifest_version {
+        Some(expected) if !expected.is_empty() => cached_version == expected,
+        _ => true,
+    }
+}
+
 fn write_manifest_cache(m: &ManifestCache) {
     let Some(p) = manifest_cache_path() else {
         return;
     };
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(body) = serde_json::to_string(m) {
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, body).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let _ = crate::sources::atomic_write_str(&p, &body);
     }
 }
 
@@ -402,17 +397,22 @@ async fn resolve_latest_manifest(client: &Client, force_refresh: bool) -> Option
             }
         }
     }
-    let resp = client
+    let resp = match client
         .get(VERSIONS_URL)
         .header("User-Agent", UA_CHROME)
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return cached,
+    };
+    let val = match resp.json::<Value>().await {
+        Ok(v) => v,
+        Err(_) => return cached,
+    };
+    let Some(versions) = val.get("versions").and_then(|v| v.as_array()) else {
         return cached;
-    }
-    let val = resp.json::<Value>().await.ok()?;
-    let versions = val.get("versions").and_then(|v| v.as_array())?;
+    };
     for ver_obj in versions.iter().take(3) {
         let high_matches = ver_obj
             .get("highMatches")
@@ -475,14 +475,8 @@ pub fn parse_hero_high_elo(
                     .get("sampleCount")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0),
-                pick_rate: item
-                    .get("pickRate")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
-                win_rate: item
-                    .get("winRate")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
+                pick_rate: normalize_rate(item.get("pickRate"), true).unwrap_or(0.0),
+                win_rate: normalize_rate(item.get("winRate"), true).unwrap_or(0.0),
             });
         }
     }
@@ -501,8 +495,8 @@ pub fn parse_hero_high_elo(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let arch_pick = arch.get("pickRate").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let arch_win = arch.get("winRate").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let arch_pick = normalize_rate(arch.get("pickRate"), true).unwrap_or(0.0);
+            let arch_win = normalize_rate(arch.get("winRate"), true).unwrap_or(0.0);
             let Some(profiles) = arch.get("profiles").and_then(|v| v.as_array()) else {
                 continue;
             };
@@ -529,14 +523,8 @@ pub fn parse_hero_high_elo(
                         .get("sampleCount")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0),
-                    pick_rate: prof
-                        .get("pickRate")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                    win_rate: prof
-                        .get("winRate")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
+                    pick_rate: normalize_rate(prof.get("pickRate"), true).unwrap_or(0.0),
+                    win_rate: normalize_rate(prof.get("winRate"), true).unwrap_or(0.0),
                 };
                 builds.push(p.clone());
                 arch_profiles.push(p);
@@ -566,21 +554,15 @@ pub fn parse_hero_high_elo(
                         .collect()
                 })
                 .unwrap_or_default();
-            if ids.len() >= 2 {
+            if ids.len() == 2 && ids[0] != ids[1] {
                 augment_combinations.push(AramkitAugmentCombo {
                     augment_ids: [ids[0], ids[1]],
                     sample_count: item
                         .get("sampleCount")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0),
-                    pick_rate: item
-                        .get("pickRate")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                    win_rate: item
-                        .get("winRate")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
+                    pick_rate: normalize_rate(item.get("pickRate"), true).unwrap_or(0.0),
+                    win_rate: normalize_rate(item.get("winRate"), true).unwrap_or(0.0),
                 });
             }
         }
@@ -600,21 +582,15 @@ pub fn parse_hero_high_elo(
                         .collect()
                 })
                 .unwrap_or_default();
-            if ids.len() >= 2 {
+            if ids.len() == 2 && ids[0] != ids[1] {
                 summoners.push(AramkitSummonerPair {
                     spell_ids: [ids[0], ids[1]],
                     sample_count: item
                         .get("sampleCount")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0),
-                    pick_rate: item
-                        .get("pickRate")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                    win_rate: item
-                        .get("winRate")
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
+                    pick_rate: normalize_rate(item.get("pickRate"), true).unwrap_or(0.0),
+                    win_rate: normalize_rate(item.get("winRate"), true).unwrap_or(0.0),
                 });
             }
         }
@@ -728,8 +704,12 @@ pub async fn load_or_fetch_high_elo_champion_rankings(
         .and_then(|txt| serde_json::from_str(&txt).ok());
     let now = now_ms();
     if !force_refresh {
+        let expected_ver = fresh_manifest_version(now);
         if let Some(ref c) = cached {
-            if c.heroes.len() >= 50 && now.saturating_sub(c.fetched_at_ms) < TTL_MS {
+            if c.heroes.len() >= 50
+                && now.saturating_sub(c.fetched_at_ms) < TTL_MS
+                && cache_version_matches(&c.version, expected_ver.as_deref())
+            {
                 return c.clone();
             }
         }
@@ -752,14 +732,8 @@ pub async fn load_or_fetch_high_elo_champion_rankings(
                 );
                 if parsed.heroes.len() >= 50 {
                     if let Some(p) = champ_rankings_cache_path() {
-                        if let Some(parent) = p.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
                         if let Ok(body) = serde_json::to_string(&parsed) {
-                            let tmp = p.with_extension("json.tmp");
-                            if std::fs::write(&tmp, body).is_ok() {
-                                let _ = std::fs::rename(&tmp, &p);
-                            }
+                            let _ = crate::sources::atomic_write_str(&p, &body);
                         }
                     }
                     return parsed;
@@ -786,16 +760,20 @@ pub async fn load_or_fetch_hero_high_elo(
     let cached = read_hero_disk_cache(champion_id);
     let now = now_ms();
     if !force_refresh {
+        let expected_ver = fresh_manifest_version(now);
         if let Some(ref c) = cached {
             if (!c.detail.skills.is_empty() || !c.detail.builds.is_empty())
                 && now.saturating_sub(c.fetched_at_ms) < TTL_MS
+                && cache_version_matches(&c.detail.version, expected_ver.as_deref())
             {
                 return Some(c.detail.clone());
             }
         }
     }
 
-    let manifest = resolve_latest_manifest(client, force_refresh).await?;
+    let Some(manifest) = resolve_latest_manifest(client, force_refresh).await else {
+        return cached.map(|c| c.detail);
+    };
     let url = format!(
         "{CDN_BASE}/{}/stats/high/champion-details/{champion_id}.json",
         manifest.data_path
@@ -828,8 +806,12 @@ pub async fn load_or_fetch_bigdata_stages(
     let cached = read_disk_cache();
     let now = now_ms();
     if !force_refresh {
+        let expected_ver = fresh_manifest_version(now);
         if let Some(ref c) = cached {
-            if !c.snapshot.by_augment.is_empty() && now.saturating_sub(c.fetched_at_ms) < TTL_MS {
+            if !c.snapshot.by_augment.is_empty()
+                && now.saturating_sub(c.fetched_at_ms) < TTL_MS
+                && cache_version_matches(&c.snapshot.version, expected_ver.as_deref())
+            {
                 return c.snapshot.clone();
             }
         }
@@ -891,6 +873,14 @@ pub async fn load_or_fetch_bigdata_stages(
                     let snap = parse_stage_rankings(&version, &data_date, high_matches, &val);
                     if snap.by_augment.len() >= 20 {
                         write_disk_cache(&snap);
+                        if !version.is_empty() {
+                            write_manifest_cache(&ManifestCache {
+                                fetched_at_ms: now_ms(),
+                                version: version.clone(),
+                                data_path: data_path.to_string(),
+                                data_date: data_date.clone(),
+                            });
+                        }
                         return snap;
                     }
                 }
@@ -937,5 +927,13 @@ mod tests {
         let sh = snap.by_augment.get(&1152).expect("steel your heart");
         assert!((sh.early_pick_share - 1.0).abs() < 1e-4);
         assert!(sh.metric_for_round(3).is_none());
+    }
+
+    #[test]
+    fn cache_version_mismatch_triggers_refresh() {
+        assert!(cache_version_matches("16.24", Some("16.24")));
+        assert!(!cache_version_matches("16.23", Some("16.24")));
+        assert!(cache_version_matches("16.23", None));
+        assert!(cache_version_matches("16.23", Some("")));
     }
 }

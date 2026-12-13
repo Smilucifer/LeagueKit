@@ -85,17 +85,8 @@ fn read_disk_cache() -> Option<PatchNotesSnapshot> {
 
 fn write_disk_cache(snap: &PatchNotesSnapshot) {
     let path = cache_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(json) = serde_json::to_string(snap) {
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            if path.exists() {
-                let _ = std::fs::remove_file(&path);
-            }
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = crate::sources::atomic_write_str(&path, &json);
     }
 }
 
@@ -917,6 +908,7 @@ mod tests {
                     title: title.into(),
                     tags: vec![],
                     icon_url: String::new(),
+                    ..Default::default()
                 },
             );
         }

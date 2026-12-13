@@ -707,12 +707,32 @@ pub fn destiny_weapon_plan(
             "黎明核心",
             "治疗护盾强度与法强双吃升级，中后期奶盾拉满",
         ),
-        KiwiArchetype::PokeMage => (
-            "法师",
-            vec![4646],
-            "风暴狂涌",
-            "高法强+百分比移速吃满升级倍率，比卢登滚雪球快得多",
-        ),
+        KiwiArchetype::PokeMage => {
+            if self_profile == DamageProfile::Ad {
+                if enemy_shield_count >= 2 {
+                    (
+                        "物理消耗",
+                        vec![6695, 2517],
+                        "巨蛇之牙 / 无穷饥渴",
+                        "敌方多护盾速锁巨蛇之牙破盾，或锁无穷饥渴吃满攻击与全能吸血",
+                    )
+                } else {
+                    (
+                        "物理消耗",
+                        vec![2517, 6695],
+                        "无穷饥渴 / 巨蛇之牙",
+                        "物理消耗英雄锁无穷饥渴吃满攻击力与技能全能吸血（敌方多护盾换巨蛇之牙）",
+                    )
+                }
+            } else {
+                (
+                    "法师",
+                    vec![4646],
+                    "风暴狂涌",
+                    "高法强+百分比移速吃满升级倍率，比卢登滚雪球快得多",
+                )
+            }
+        }
         KiwiArchetype::Bruiser | KiwiArchetype::Assassin => {
             if self_profile == DamageProfile::Ap {
                 (
@@ -1223,22 +1243,13 @@ pub fn compute_build_advisories_with_audit(
     let mut emitted_families: HashSet<&'static str> = HashSet::new();
     let enemy_shields = tactics.map(|t| t.enemy_shield_count).unwrap_or(0);
     let has_legendary_item = owned_item_ids.iter().any(|&id| {
-        let base = id % 10000;
-        let is_boot = matches!(
-            base,
-            1001 | 2422 | 3005 | 3006 | 3009 | 3010 | 3013 | 3020 | 3047 | 3111 | 3117 | 3158
-        );
-        !is_boot
-            && ddragon
-                .get_item(id)
-                .map(|it| it.gold_total >= 2200)
-                .unwrap_or(false)
+        ddragon
+            .get_item(id)
+            .map(|it| !it.tags.iter().any(|t| t == "Boots") && it.gold_total >= 2200)
+            .unwrap_or(false)
     });
 
     for &aid in picked_augments {
-        if covered_aug_ids.contains(&aid) {
-            continue;
-        }
         let meta_opt = hex_data.catalog.get(&aid);
         let aug_name = meta_opt
             .map(|m| m.name.as_str())
@@ -1274,7 +1285,7 @@ pub fn compute_build_advisories_with_audit(
                 urgency: if locked { "info" } else { "high" }.to_string(),
                 trigger_source: "augment".to_string(),
             };
-            advisories.insert(0, adv);
+            advisories.push(adv);
             continue;
         }
 
@@ -1379,7 +1390,7 @@ pub fn compute_build_advisories_with_audit(
                 "机制提醒 · 尊我为王",
                 vec![],
                 "买出第一件核心传说装后，立刻乘坐敌方传送门即可加冕升级该装并白嫖1枚棱彩符文！".to_string(),
-                true,
+                false,
             )),
             // --- 7 Verified Stat-Conversion Augments ---
             1205 => Some((
@@ -1446,8 +1457,25 @@ pub fn compute_build_advisories_with_audit(
                 let satisfied = if items.is_empty() {
                     false
                 } else if aid == 1156 {
-                    // Wooglet's quest requires BOTH Deathcap (3089) AND Zhonya's (3157)
-                    owned_base.contains(&3089) && owned_base.contains(&3157)
+                    // Wooglet's quest requires BOTH Deathcap (3089) AND Zhonya's (3157),
+                    // or already combined into Wooglet's Witchcap (3090 / name match).
+                    owned_base.contains(&3090)
+                        || (owned_base.contains(&3089) && owned_base.contains(&3157))
+                        || owned_item_ids.iter().any(|&id| {
+                            ddragon
+                                .get_item(id)
+                                .map(|m| m.name.contains("沃格勒特"))
+                                .unwrap_or(false)
+                        })
+                } else if aid == 2141 {
+                    // Ultimate Hydra quest requires all 3 Hydras or already transformed reward
+                    items.iter().all(|&rid| owned_base.contains(&(rid % 10000)))
+                        || owned_item_ids.iter().any(|&id| {
+                            ddragon
+                                .get_item(id)
+                                .map(|m| m.name.contains("终极九头蛇"))
+                                .unwrap_or(false)
+                        })
                 } else {
                     items.iter().any(|&rid| owned_base.contains(&(rid % 10000)))
                 };
@@ -1464,6 +1492,11 @@ pub fn compute_build_advisories_with_audit(
                 });
                 continue;
             }
+        }
+
+        // Only skip Step 2c generic keyword families when already handled by Step 1 special_rules
+        if covered_aug_ids.contains(&aid) {
+            continue;
         }
 
         let Some(meta) = meta_opt else {
@@ -1912,14 +1945,15 @@ pub fn compute_build_advisories_with_audit(
             _ => 2,
         };
         let kind_rank = match a.kind.as_str() {
-            "special" => 0u8,
-            "augment_synergy" => 1,
-            "penetration" => 2,
-            "grievous" => 3,
-            "defense" => 4,
-            "hp_shred" => 5,
-            "anti_shield" => 6,
-            _ => 7,
+            "destiny_weapon" => 0u8,
+            "special" => 1,
+            "augment_synergy" => 2,
+            "penetration" => 3,
+            "grievous" => 4,
+            "defense" => 5,
+            "hp_shred" => 6,
+            "anti_shield" => 7,
+            _ => 8,
         };
         (a.satisfied, !a.priority_before_core, urg, kind_rank)
     });
@@ -1941,6 +1975,7 @@ mod tests {
             title: name.into(),
             tags: tags.iter().map(|s| s.to_string()).collect(),
             icon_url: String::new(),
+            ..Default::default()
         }
     }
 
@@ -2422,5 +2457,104 @@ mod tests {
         assert!(advs.iter().any(|a| a.id == "aug:quest_wooglet" && a.item_ids == vec![3089, 3157] && !a.satisfied));
         assert!(advs.iter().any(|a| a.id == "aug:conv_ad_to_ap" && a.item_ids == vec![3004, 3161]));
         assert!(advs.iter().any(|a| a.id == "aug:conv_as_to_critdmg" && a.item_ids.contains(&3031)));
+    }
+
+    #[test]
+    fn p0_regressions_destiny_sort_ad_poke_3058_and_multi_item_quests() {
+        let dd = sample_ddragon();
+        let mut hex = HexDataSnapshot::default();
+        hex.catalog.insert(
+            3058,
+            crate::sources::hex101::AugmentCatalogItem {
+                id: 3058,
+                name: "嗡嗡怪兽".into(),
+                name_en: "Bzz".into(),
+                level: "kPrismatic".into(),
+                level_zh: "棱彩".into(),
+                tooltip: "攻击附带魔法伤害".into(),
+                icon_url: String::new(),
+                small_icon_url: String::new(),
+            },
+        );
+        let ad_poke = LiveTeamTactics {
+            ally_summary: String::new(),
+            enemy_summary: String::new(),
+            enemy_damage_hint: String::new(),
+            self_archetype: KiwiArchetype::PokeMage,
+            self_damage_profile: DamageProfile::Ad,
+            self_archetype_label: String::new(),
+            enemy_tanks: 0,
+            enemy_bruisers: 0,
+            enemy_squishies: 0,
+            enemy_poke: 0,
+            enemy_enchanters: 0,
+            enemy_ap_count: 0,
+            enemy_ad_count: 0,
+            enemy_stacked_armor: 0,
+            enemy_stacked_mr: 0,
+            ally_frontline_count: 0,
+            enemy_sustain_count: 0,
+            enemy_hp_stackers: 0,
+            enemy_shield_count: 0,
+            enemy_crit_count: 0,
+            enemy_cc_count: 0,
+            enemy_armor_names: Vec::new(),
+            enemy_mr_names: Vec::new(),
+            enemy_sustain_names: Vec::new(),
+            enemy_shield_names: Vec::new(),
+            enemy_crit_names: Vec::new(),
+            threat_tags: Vec::new(),
+        };
+
+        let advs = compute_build_advisories_with_audit(
+            Some(&ad_poke),
+            &[],
+            &[3150, 3081, 3058],
+            &default_special_build_rules(),
+            &hex,
+            &dd,
+            120.0,
+            false,
+        );
+        assert_eq!(advs[0].kind, "destiny_weapon", "destiny_weapon must remain rank 0");
+        assert!(!advs[0].item_ids.contains(&4646), "AD PokeMage must not recommend AP Stormsurge");
+        assert!(advs[0].item_ids.contains(&2517), "AD PokeMage should recommend AD Destiny Weapon");
+        assert!(advs.iter().any(|a| a.id == "aug:conv_ad_to_as"), "3058 must not be swallowed by special_rules");
+
+        let one_hydra = compute_build_advisories_with_audit(
+            Some(&ad_poke),
+            &[3074],
+            &[2141],
+            &[],
+            &hex,
+            &dd,
+            200.0,
+            false,
+        );
+        assert!(!one_hydra[0].satisfied, "1 hydra must not satisfy Ultimate Hydra quest");
+
+        let all_hydras = compute_build_advisories_with_audit(
+            Some(&ad_poke),
+            &[3748, 3074, 6698],
+            &[2141],
+            &[],
+            &hex,
+            &dd,
+            400.0,
+            false,
+        );
+        assert!(all_hydras[0].satisfied, "all 3 hydras should satisfy Ultimate Hydra quest");
+
+        let wooglet_done = compute_build_advisories_with_audit(
+            Some(&ad_poke),
+            &[3090],
+            &[1156],
+            &[],
+            &hex,
+            &dd,
+            400.0,
+            false,
+        );
+        assert!(wooglet_done[0].satisfied, "finished Wooglet 3090 must remain satisfied");
     }
 }

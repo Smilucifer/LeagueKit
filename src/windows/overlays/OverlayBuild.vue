@@ -293,6 +293,35 @@ const skillMainLabel = computed(() => {
 const hasGuideInsights = computed(() =>
   Boolean(heroGuide.value && (heroGuide.value.skillReason || heroGuide.value.playTip || heroGuide.value.avoidTip))
 );
+const collapseGuideInsights = computed(
+  () => isDense.value || totalAdvisoryCount.value >= 2
+);
+const compactGuideLine = computed<{ tag: string; text: string; tagCls: string } | null>(() => {
+  const g = heroGuide.value;
+  if (!g) return null;
+  if (g.avoidTip) {
+    return {
+      tag: "避坑",
+      text: g.avoidTip,
+      tagCls: "border-[#fb7185]/45 bg-[#f43f5e]/18 text-[#fda4af]",
+    };
+  }
+  if (g.skillReason) {
+    return {
+      tag: "加点",
+      text: g.skillReason,
+      tagCls: "border-[#38bdf8]/40 bg-[#38bdf8]/18 text-[#7dd3fc]",
+    };
+  }
+  if (g.playTip) {
+    return {
+      tag: "打法",
+      text: g.playTip,
+      tagCls: "border-[#f5c97a]/40 bg-[#f5c97a]/16 text-[#fde68a]",
+    };
+  }
+  return null;
+});
 
 const starterItems = computed<Array<{ id: number; count: number }>>(() => {
   const rawIds = build.value?.starter?.[0]?.itemIds ?? [];
@@ -342,11 +371,12 @@ const autoArchetypeKey = computed<string | null>(() => {
     list.find((a) => preds.some((p) => a.key.toLowerCase().includes(p)))?.key ?? null;
 
   // Stat-conversion & build-defining augments steer archetype automatically
-  if (picked.has(1205) || picked.has(1156) || picked.has(3059) || picked.has(3150)) {
+  // Aligned with backend tactics.rs: 1205 converts AD->AP (buy AD items), 1206 converts AP->AD (buy AP items)
+  if (picked.has(1206) || picked.has(1156) || picked.has(3059) || picked.has(3150)) {
     const k = findKey(["ap", "mage"]);
     if (k) return k;
   }
-  if (picked.has(1206) || picked.has(3018) || picked.has(1336)) {
+  if (picked.has(1205) || picked.has(3018) || picked.has(1336)) {
     const k = findKey(["crit", "ad", "lethality"]);
     if (k) return k;
   }
@@ -939,7 +969,7 @@ const formattedCurrentGold = computed(() =>
           <div
             v-if="hasGuideInsights && heroGuide"
             class="flex shrink-0 flex-col gap-1 rounded-lg border border-[#38d9e8]/35 bg-gradient-to-br from-[#0d2032]/[0.92] to-[#0c1220]/[0.95] px-2"
-            :class="isDense ? 'py-1' : 'py-1.5'"
+            :class="collapseGuideInsights ? 'py-1' : 'py-1.5'"
           >
             <div class="flex items-center justify-between gap-1.5 text-[10px] leading-none">
               <span class="font-extrabold text-[#7dd3fc]">海斗高分要点</span>
@@ -962,14 +992,27 @@ const formattedCurrentGold = computed(() =>
                 </span>
               </div>
             </div>
-            <div class="flex flex-col gap-0.5 text-[10.5px] leading-[1.35] text-[#dbeafe]">
+            <!-- Compact 1-line mode in dense click-through overlays so core/situational items stay inside vertical budget -->
+            <div
+              v-if="collapseGuideInsights && compactGuideLine"
+              class="flex items-center gap-1 text-[10.5px] leading-tight text-[#dbeafe]"
+            >
+              <span
+                class="shrink-0 rounded border px-1 py-[0.5px] text-[9px] font-extrabold leading-none"
+                :class="compactGuideLine.tagCls"
+              >
+                {{ compactGuideLine.tag }}
+              </span>
+              <span class="min-w-0 flex-1 truncate">{{ compactGuideLine.text }}</span>
+            </div>
+            <div v-else class="flex flex-col gap-0.5 text-[10.5px] leading-[1.35] text-[#dbeafe]">
               <div v-if="heroGuide.skillReason" class="flex items-start gap-1">
                 <span
                   class="mt-[1px] shrink-0 rounded border border-[#38bdf8]/40 bg-[#38bdf8]/18 px-1 py-[0.5px] text-[9px] font-extrabold leading-none text-[#7dd3fc]"
                 >
                   加点
                 </span>
-                <span class="min-w-0 flex-1">{{ heroGuide.skillReason }}</span>
+                <span class="min-w-0 flex-1 line-clamp-2">{{ heroGuide.skillReason }}</span>
               </div>
               <div v-if="heroGuide.playTip" class="flex items-start gap-1">
                 <span
@@ -977,7 +1020,7 @@ const formattedCurrentGold = computed(() =>
                 >
                   打法
                 </span>
-                <span class="min-w-0 flex-1">{{ heroGuide.playTip }}</span>
+                <span class="min-w-0 flex-1 line-clamp-2">{{ heroGuide.playTip }}</span>
               </div>
               <div v-if="heroGuide.avoidTip" class="flex items-start gap-1">
                 <span
@@ -985,7 +1028,7 @@ const formattedCurrentGold = computed(() =>
                 >
                   避坑
                 </span>
-                <span class="min-w-0 flex-1">{{ heroGuide.avoidTip }}</span>
+                <span class="min-w-0 flex-1 line-clamp-2">{{ heroGuide.avoidTip }}</span>
               </div>
             </div>
           </div>

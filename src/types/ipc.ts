@@ -204,6 +204,8 @@ export interface ChampionMeta {
   title: string;
   tags: string[];
   iconUrl: string;
+  attackRating?: number;
+  magicRating?: number;
 }
 
 export interface ItemMeta {

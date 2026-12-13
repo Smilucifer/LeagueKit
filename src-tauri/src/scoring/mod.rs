@@ -614,6 +614,7 @@ mod tests {
             title: String::new(),
             tags: tags.iter().map(|s| s.to_string()).collect(),
             icon_url: String::new(),
+            ..Default::default()
         }
     }
 
