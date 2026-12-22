@@ -215,6 +215,20 @@ const topHeroAugments = computed(() => {
   });
 });
 
+function personalChampMem(championId: number) {
+  const map = liveStore.game.personalChampionStats;
+  if (!map || championId <= 0) return null;
+  const mem = map[String(championId)];
+  return mem && mem.games >= 3 ? mem : null;
+}
+
+const familiarHighlights = computed(() => {
+  const all = [...liveStore.myTeam, ...liveStore.enemyTeam];
+  return all
+    .filter((c) => !c.isSelf && c.familiar && c.familiar.allyGames + c.familiar.enemyGames >= 2)
+    .slice(0, 2);
+});
+
 const topSummonerSpells = computed(() => {
   const pair = localBuild.value?.summoners?.[0];
   if (!pair || pair.spellIds.length < 2) return [];
@@ -497,6 +511,28 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
                   {{ isKiwi ? "海斗胜率" : "乱斗胜率" }}
                   <template v-if="card.rank">· #{{ card.rank }}</template>
                 </div>
+                <div
+                  v-if="personalChampMem(card.championId)"
+                  class="num mt-0.5 inline-flex items-center gap-1 rounded border px-1 py-[1px] text-[9.5px] font-bold leading-none"
+                  :class="
+                    personalChampMem(card.championId)!.status === 'ace'
+                      ? 'border-[#34d399]/55 bg-[#0b3d2e]/85 text-[#6ee7b7]'
+                      : personalChampMem(card.championId)!.status === 'trap'
+                        ? 'border-[#fb7185]/55 bg-[#4c1020]/85 text-[#fda4af]'
+                        : 'border-white/15 bg-white/[0.06] text-[#cbd5e1]'
+                  "
+                >
+                  <span>
+                    {{
+                      personalChampMem(card.championId)!.status === "ace"
+                        ? "本人绝活"
+                        : personalChampMem(card.championId)!.status === "trap"
+                          ? "慎选"
+                          : "本人"
+                    }}
+                  </span>
+                  <span>{{ personalChampMem(card.championId)!.games }}场{{ Math.round(personalChampMem(card.championId)!.winRate * 100) }}%</span>
+                </div>
               </div>
             </div>
 
@@ -561,6 +597,19 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               :class="gradeWinColor(h.grade, h.winRate)"
             >
               {{ h.winRate !== null ? (h.winRate * 100).toFixed(1) + "%" : "—" }}
+            </span>
+            <span
+              v-if="personalChampMem(h.championId)"
+              class="num mt-0.5 rounded px-1 py-[0.5px] text-[8.5px] font-bold leading-none"
+              :class="
+                personalChampMem(h.championId)!.status === 'ace'
+                  ? 'bg-[#0b3d2e]/90 text-[#6ee7b7]'
+                  : personalChampMem(h.championId)!.status === 'trap'
+                    ? 'bg-[#4c1020]/90 text-[#fda4af]'
+                    : 'bg-white/[0.08] text-[#cbd5e1]'
+              "
+            >
+              我{{ personalChampMem(h.championId)!.games }}场{{ Math.round(personalChampMem(h.championId)!.winRate * 100) }}%
             </span>
           </div>
         </template>
@@ -674,6 +723,37 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               <img v-if="aug.iconUrl" :src="aug.iconUrl" alt="" class="h-4 w-4 rounded object-cover" />
               {{ aug.name }}
             </span>
+          </div>
+          <div
+            v-if="familiarHighlights.length"
+            class="mt-1 flex flex-col gap-1 border-t border-white/8 pt-1.5 text-[10.5px]"
+          >
+            <div
+              v-for="fc in familiarHighlights"
+              :key="fc.puuid"
+              class="flex items-center justify-between gap-1.5 rounded border px-1.5 py-1"
+              :class="
+                fc.familiar!.allyGames >= fc.familiar!.enemyGames
+                  ? 'border-[#5eead4]/30 bg-[#5eead4]/[0.07]'
+                  : 'border-[#fb7185]/35 bg-[#fb7185]/[0.08]'
+              "
+            >
+              <span class="truncate font-semibold text-[#e2e8f0]">
+                熟人 {{ fc.gameName }}
+                <template v-if="fc.playerNote"> · {{ fc.playerNote }}</template>
+              </span>
+              <span
+                class="num shrink-0 font-bold"
+                :class="fc.familiar!.allyGames >= fc.familiar!.enemyGames ? 'text-[#5eead4]' : 'text-[#fda4af]'"
+              >
+                <template v-if="fc.familiar!.allyGames >= fc.familiar!.enemyGames">
+                  同队{{ fc.familiar!.allyGames }}场{{ fc.familiar!.allyWins }}胜
+                </template>
+                <template v-else>
+                  对手{{ fc.familiar!.enemyGames }}场{{ fc.familiar!.enemyWins }}胜
+                </template>
+              </span>
+            </div>
           </div>
         </div>
       </div>

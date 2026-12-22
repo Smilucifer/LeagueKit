@@ -2,6 +2,10 @@
 //! with SQLite incremental caching, Scoring Engine v3 integration, per-tag SGP pagination cursors,
 //! and rate-limited Haidou MMR anchor estimation.
 
+use crate::lcu::analytics::{
+    compute_personal_augment_map, compute_single_match_insights, compute_weakness_profile,
+    MatchInsightItem, WeaknessProfile,
+};
 use crate::lcu::{auth_header, now_ms, LcuCredentials, SummonerBrief};
 use crate::scoring::{
     aggregate_player_score, compute_player_fun_tags, score_match_participants,
@@ -68,6 +72,8 @@ pub struct ScoredMatchItem {
     pub data_source: DataSourceKind,
     pub me: ScoredParticipant,
     pub participants: Vec<ScoredParticipant>,
+    #[serde(default)]
+    pub insights: Vec<MatchInsightItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +144,8 @@ pub struct RecentProfileStats {
     pub top_champions: Vec<ChampionUsageStat>,
     pub recent_teammates: Vec<RecentTeammateStat>,
     pub fun_tags: Vec<PlayerFunTag>,
+    #[serde(default)]
+    pub weakness_profile: Option<WeaknessProfile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -801,13 +809,8 @@ async fn fetch_via_lcu_fallback(
     Ok(fetched)
 }
 
-fn score_match(
-    m: &NormalizedMatch,
-    target_puuid: &str,
-    catalog: &DDragonCatalog,
-) -> Option<ScoredMatchItem> {
-    let stats_list: Vec<ParticipantMatchStats> = m
-        .participants
+pub fn build_participant_scoring_inputs(m: &NormalizedMatch) -> Vec<ParticipantMatchStats> {
+    m.participants
         .iter()
         .map(|p| ParticipantMatchStats {
             puuid: p.puuid.clone(),
@@ -839,7 +842,15 @@ fn score_match(
             damage_to_objectives: p.damage_to_objectives,
             team_position: p.team_position.clone(),
         })
-        .collect();
+        .collect()
+}
+
+fn score_match(
+    m: &NormalizedMatch,
+    target_puuid: &str,
+    catalog: &DDragonCatalog,
+) -> Option<ScoredMatchItem> {
+    let stats_list = build_participant_scoring_inputs(m);
 
     let scores = score_match_participants(m.queue_id, &stats_list, catalog);
     let mut scored_participants = Vec::with_capacity(m.participants.len());
@@ -868,6 +879,7 @@ fn score_match(
         data_source: m.data_source,
         me,
         participants: scored_participants,
+        insights: Vec::new(),
     })
 }
 
@@ -1825,6 +1837,7 @@ fn compute_recent_profile_stats(
         ),
         top_champions,
         recent_teammates,
+        weakness_profile: None,
     }
 }
 
@@ -2080,7 +2093,17 @@ pub async fn sync_and_score_player(
         }
     }
 
-    let profile_stats = compute_recent_profile_stats(queue_filter, &scored_matches, puuid, catalog, hex_data);
+    let mut profile_stats = compute_recent_profile_stats(queue_filter, &scored_matches, puuid, catalog, hex_data);
+    profile_stats.weakness_profile = compute_weakness_profile(&scored_matches, catalog);
+    let personal_aug_map = if queue_filter == "kiwi" {
+        compute_personal_augment_map(storage, puuid)
+    } else {
+        HashMap::new()
+    };
+    scored_matches.truncate(want_limit);
+    for item in &mut scored_matches {
+        item.insights = compute_single_match_insights(item, catalog, hex_data, &personal_aug_map);
+    }
     let max_mate_games = profile_stats
         .recent_teammates
         .first()
@@ -2092,7 +2115,6 @@ pub async fn sync_and_score_player(
         &flash_spells,
         max_mate_games,
     );
-    scored_matches.truncate(want_limit);
 
     let ranked_summary = match creds {
         Some(c) => fetch_player_ranked_summary(lcu_http, c, puuid).await,

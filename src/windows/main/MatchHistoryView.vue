@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
 import MatchRowCard from "@/components/MatchRowCard.vue";
+import DuoChemistryPanel from "@/components/DuoChemistryPanel.vue";
 import {
   aggregateScoreColor,
   formatAggregateScore,
@@ -32,6 +33,7 @@ const matchesStore = useMatchesStore();
 
 const noteDraft = ref("");
 const noteSavedFlash = ref(false);
+const rightSubView = ref<"matches" | "chemistry">("matches");
 
 const overview = computed(() => matchesStore.currentOverview);
 const player = computed(() => matchesStore.activeTab);
@@ -447,6 +449,62 @@ async function commitNote() {
           </button>
         </div>
       </section>
+
+      <!-- Structural Weakness Profile (last 50 valid games in queue) -->
+      <section v-if="stats?.weaknessProfile" class="mac-card p-3.5">
+        <div class="mb-2.5 flex items-center justify-between">
+          <span class="text-[12.5px] font-semibold text-white">近 {{ stats.weaknessProfile.sampleGames }} 场结构弱点</span>
+          <span class="text-[10.5px] text-white/45">本地自动归因</span>
+        </div>
+
+        <div v-if="stats.weaknessProfile.durationBuckets.length" class="mb-3 flex flex-col gap-1.5">
+          <div class="text-[11px] font-medium text-white/55">按对局时长分段</div>
+          <div v-for="b in stats.weaknessProfile.durationBuckets" :key="b.label" class="flex flex-col gap-1">
+            <div class="num flex items-center justify-between text-[11px]">
+              <span class="truncate text-white/80">{{ b.label }} · {{ b.games }}场</span>
+              <span
+                class="font-bold"
+                :class="b.isStrong ? 'text-[#6ee7b7]' : b.isWeak ? 'text-[#fda4af]' : 'text-[#7dd3fc]'"
+              >
+                {{ Math.round(b.winRate * 100) }}%{{ b.isWeak ? " ⚠" : "" }}
+              </span>
+            </div>
+            <div class="h-1.5 overflow-hidden rounded-full bg-white/[0.07]">
+              <div
+                class="h-full rounded-full"
+                :style="{
+                  width: Math.round(b.winRate * 100) + '%',
+                  backgroundColor: b.isStrong ? '#34d399' : b.isWeak ? '#fb7185' : '#38bdf8',
+                }"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div v-if="stats.weaknessProfile.enemyCompBuckets.length" class="flex flex-col gap-1.5">
+          <div class="text-[11px] font-medium text-white/55">按敌方阵容画像</div>
+          <div v-for="b in stats.weaknessProfile.enemyCompBuckets" :key="b.label" class="flex flex-col gap-1">
+            <div class="num flex items-center justify-between text-[11px]">
+              <span class="truncate text-white/80">{{ b.label }} · {{ b.games }}场</span>
+              <span
+                class="font-bold"
+                :class="b.isStrong ? 'text-[#6ee7b7]' : b.isWeak ? 'text-[#fda4af]' : 'text-[#fde68a]'"
+              >
+                {{ Math.round(b.winRate * 100) }}%{{ b.isWeak ? " ⚠" : "" }}
+              </span>
+            </div>
+            <div class="h-1.5 overflow-hidden rounded-full bg-white/[0.07]">
+              <div
+                class="h-full rounded-full"
+                :style="{
+                  width: Math.round(b.winRate * 100) + '%',
+                  backgroundColor: b.isStrong ? '#34d399' : b.isWeak ? '#fb7185' : '#fbbf24',
+                }"
+              />
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <!-- Right Column: Top Rank & Haidou MMR Banner + Queue Filter + Paginated Match Cards -->
@@ -568,22 +626,41 @@ async function commitNote() {
         </div>
       </div>
 
-      <!-- Queue Switcher + Collection Controls -->
+      <!-- Queue Switcher + SubView Toggle + Collection Controls -->
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="mac-segmented">
-          <button
-            v-for="q in [
-              { id: 'kiwi' as QueueFilter, label: '海克斯大乱斗 · KIWI' },
-              { id: 'ranked' as QueueFilter, label: '峡谷排位' },
-              { id: 'aram' as QueueFilter, label: '极地大乱斗' },
-            ]"
-            :key="q.id"
-            type="button"
-            :class="matchesStore.queueFilter === q.id ? 'is-active' : ''"
-            @click="switchQueue(q.id)"
-          >
-            {{ q.label }}
-          </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="mac-segmented">
+            <button
+              v-for="q in [
+                { id: 'kiwi' as QueueFilter, label: '海克斯大乱斗 · KIWI' },
+                { id: 'ranked' as QueueFilter, label: '峡谷排位' },
+                { id: 'aram' as QueueFilter, label: '极地大乱斗' },
+              ]"
+              :key="q.id"
+              type="button"
+              :class="matchesStore.queueFilter === q.id ? 'is-active' : ''"
+              @click="switchQueue(q.id)"
+            >
+              {{ q.label }}
+            </button>
+          </div>
+
+          <div class="mac-segmented">
+            <button
+              type="button"
+              :class="rightSubView === 'matches' ? 'is-active' : ''"
+              @click="rightSubView = 'matches'"
+            >
+              对局列表
+            </button>
+            <button
+              type="button"
+              :class="rightSubView === 'chemistry' ? 'is-active' : ''"
+              @click="rightSubView = 'chemistry'"
+            >
+              车队化学反应
+            </button>
+          </div>
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5 text-[11.5px]">
@@ -645,8 +722,14 @@ async function commitNote() {
         同步战绩失败：{{ matchesStore.currentError }}
       </div>
 
+      <DuoChemistryPanel
+        v-if="rightSubView === 'chemistry' && player"
+        :puuid="player.puuid"
+        :queue-filter="matchesStore.queueFilter"
+      />
+
       <div
-        v-if="matchesStore.isCurrentLoading && (!overview || overview.matches.length === 0)"
+        v-else-if="matchesStore.isCurrentLoading && (!overview || overview.matches.length === 0)"
         class="mac-well flex flex-col items-center justify-center py-16 text-center"
       >
         <RefreshCw class="mb-3 h-6 w-6 animate-spin text-[#5eead4]" />

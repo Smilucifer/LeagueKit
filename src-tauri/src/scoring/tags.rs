@@ -898,6 +898,7 @@ mod tests {
             data_source: src,
             me: me.clone(),
             participants: vec![me, ally],
+            insights: Vec::new(),
         }
     }
 

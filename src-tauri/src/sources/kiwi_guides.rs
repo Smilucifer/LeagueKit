@@ -8,11 +8,11 @@
 
 use crate::sources::aramkit::AramkitHeroHighElo;
 use crate::sources::hex101::{
-    HeroKiwiGuideSummary, HexAugmentCombo, HexBuildArchetype, HexBuildItemRow, HexHeroBuildDetail,
-    HexSkillPlan, HexSummonerPair,
+    HeroKiwiGuideSummary, HexAugmentCombo, HexBuildArchetype, HexBuildItemRow, HexHeroAugmentPick,
+    HexHeroBuildDetail, HexSkillPlan, HexSummonerPair,
 };
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 const RAW_GUIDES_JSON: &str = include_str!("../../data/kiwi-guides.json");
@@ -27,6 +27,18 @@ const MIN_SKILL_SAMPLES: u64 = 300;
 const MIN_SKILL_PICK_RATE: f64 = 0.05;
 /// Minimum sample count for high-Elo build profiles.
 const MIN_BUILD_SAMPLES: u64 = 300;
+/// Single source of truth for dual-augment synergy combo gating & Empirical-Bayes shrinkage.
+pub const MIN_COMBO_SAMPLES: u64 = 100;
+pub const MIN_COMBO_SHRUNK_WR: f64 = 0.555;
+pub const STRONG_COMBO_SHRUNK_WR: f64 = 0.58;
+const COMBO_SHRINK_PRIOR_N: f64 = 120.0;
+
+/// Empirical-Bayes shrunk win rate toward 50% baseline so 55-game 74% outliers never outrank
+/// 3,000-game 60% proven synergies.
+pub fn shrunk_combo_win_rate(win_rate: f64, sample_count: u64) -> f64 {
+    let n = sample_count as f64;
+    (win_rate * n + 0.50 * COMBO_SHRINK_PRIOR_N) / (n + COMBO_SHRINK_PRIOR_N)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -336,12 +348,15 @@ pub fn enrich_hero_build(
     // Reorder first_items for consistency, but only let core builds drive the `luden_filtered` banner
     let _ = apply_anti_luden_reorder(&mut detail.first_items);
 
-    // --- 3.5. Populate Dual-Augment Combos, High-Elo Summoners, and Multi-Archetype Core Routes ---
+    // --- 3.5. Populate Dual-Augment Combos, Hero High-Elo Augments, High-Elo Items, Summoners & Archetypes ---
     if let Some(he) = high_elo {
         let mut combos: Vec<HexAugmentCombo> = he
             .augment_combinations
             .iter()
-            .filter(|c| c.sample_count >= 40 && c.win_rate >= 0.56)
+            .filter(|c| {
+                c.sample_count >= MIN_COMBO_SAMPLES
+                    && shrunk_combo_win_rate(c.win_rate, c.sample_count) >= MIN_COMBO_SHRUNK_WR
+            })
             .map(|c| HexAugmentCombo {
                 augment_ids: c.augment_ids,
                 sample_count: c.sample_count,
@@ -350,13 +365,111 @@ pub fn enrich_hero_build(
             })
             .collect();
         combos.sort_by(|a, b| {
-            b.win_rate
-                .total_cmp(&a.win_rate)
+            shrunk_combo_win_rate(b.win_rate, b.sample_count)
+                .total_cmp(&shrunk_combo_win_rate(a.win_rate, a.sample_count))
                 .then_with(|| b.sample_count.cmp(&a.sample_count))
         });
         detail.augment_combos = combos;
         if !he.augment_stats.is_empty() {
             detail.hero_augment_stages = he.augment_stats.clone();
+
+            // Upgrade `detail.augments` (used by Draft overlay Top-3 & hero_map) to high-Elo win-rate order
+            // so popularity-sorted 101 picks (e.g. 47.7% Super Evil rated S) never outrank true S-tier augments.
+            let prev_meta: HashMap<u32, (String, String)> = detail
+                .augments
+                .iter()
+                .map(|a| (a.augment_id, (a.level.clone(), a.tier.clone())))
+                .collect();
+            let mut gated_augs: Vec<&crate::sources::aramkit::AramkitHeroAugmentStat> = he
+                .augment_stats
+                .values()
+                .filter_map(|p| p.all.as_ref())
+                .filter(|a| a.sample_count >= 300)
+                .collect();
+            if gated_augs.len() < 3 {
+                gated_augs = he
+                    .augment_stats
+                    .values()
+                    .filter_map(|p| p.all.as_ref())
+                    .filter(|a| a.sample_count >= 150)
+                    .collect();
+            }
+            if !gated_augs.is_empty() {
+                gated_augs.sort_by(|a, b| {
+                    b.win_rate
+                        .total_cmp(&a.win_rate)
+                        .then_with(|| b.sample_count.cmp(&a.sample_count))
+                });
+                let mut seen_ids = HashSet::with_capacity(gated_augs.len());
+                let mut upgraded: Vec<HexHeroAugmentPick> = gated_augs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        seen_ids.insert(a.augment_id);
+                        let (level, tier) = prev_meta
+                            .get(&a.augment_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        HexHeroAugmentPick {
+                            augment_id: a.augment_id,
+                            rank: if a.rank > 0 { a.rank } else { (i + 1) as u32 },
+                            level,
+                            tier,
+                            pick_rate: a.pick_rate,
+                            grade: a.tier.clone(),
+                        }
+                    })
+                    .collect();
+                // Preserve any long-tail 101 entries absent from aramkit at the tail
+                for old in &detail.augments {
+                    if !seen_ids.contains(&old.augment_id) {
+                        upgraded.push(old.clone());
+                    }
+                }
+                detail.augments = upgraded;
+            }
+        }
+
+        // Prepend high-Elo sample-gated single items into situational pool so OverlayBuild Pass 1
+        // prioritizes proven high-Elo options before falling back to 101 6-item rows.
+        if !he.high_elo_items.is_empty() {
+            let mut gated_items: Vec<&crate::sources::aramkit::AramkitHeroItemStat> = he
+                .high_elo_items
+                .iter()
+                .filter(|it| it.sample_count >= 500 && it.pick_rate >= 0.02)
+                .collect();
+            if gated_items.len() < 4 {
+                gated_items = he
+                    .high_elo_items
+                    .iter()
+                    .filter(|it| it.sample_count >= 200 && it.pick_rate >= 0.01)
+                    .collect();
+            }
+            if !gated_items.is_empty() {
+                gated_items.sort_by(|a, b| {
+                    b.win_rate
+                        .total_cmp(&a.win_rate)
+                        .then_with(|| b.sample_count.cmp(&a.sample_count))
+                });
+                let mut seen_item = HashSet::new();
+                let top_item_ids: Vec<u32> = gated_items
+                    .into_iter()
+                    .filter(|it| !(luden_filtered && it.item_id == ITEM_LUDEN_COMPANION))
+                    .filter(|it| seen_item.insert(it.item_id))
+                    .take(12)
+                    .map(|it| it.item_id)
+                    .collect();
+                if !top_item_ids.is_empty() {
+                    detail.situational.insert(
+                        0,
+                        HexBuildItemRow {
+                            item_ids: top_item_ids,
+                            pick_rate: None,
+                            win_rate: None,
+                        },
+                    );
+                }
+            }
         }
 
         let mut sums: Vec<HexSummonerPair> = he
@@ -833,5 +946,160 @@ mod tests {
             1,
             "duplicate item_ids inside an archetype should be deduplicated"
         );
+    }
+
+    #[test]
+    fn enrich_upgrades_hero_augments_shrinks_combos_and_prepends_high_elo_items() {
+        use crate::sources::aramkit::{
+            AramkitAugmentCombo, AramkitHeroAugmentProfile, AramkitHeroAugmentStat,
+            AramkitHeroItemStat,
+        };
+
+        let mut detail = HexHeroBuildDetail {
+            champion_id: 45,
+            augments: vec![
+                // Legacy 101 popularity order: Super Evil (1390) rated S at #1
+                HexHeroAugmentPick {
+                    augment_id: 1390,
+                    rank: 1,
+                    level: "kGold".into(),
+                    tier: "S".into(),
+                    pick_rate: 0.113,
+                    grade: "S".into(),
+                },
+                HexHeroAugmentPick {
+                    augment_id: 1030,
+                    rank: 2,
+                    level: "kPrismatic".into(),
+                    tier: "S".into(),
+                    pick_rate: 0.172,
+                    grade: "S".into(),
+                },
+            ],
+            situational: vec![HexBuildItemRow {
+                item_ids: vec![3157, 3135],
+                pick_rate: Some(0.02),
+                win_rate: Some(0.51),
+            }],
+            ..Default::default()
+        };
+
+        let mut augment_stats = HashMap::new();
+        for (id, rank, tier, n, pr, wr) in [
+            (1180u32, 1u32, "S", 31_988u64, 0.0728, 0.5384),
+            (1004, 2, "S", 16_258, 0.037, 0.5376),
+            (1030, 3, "S", 81_320, 0.185, 0.5341),
+            (1390, 48, "B", 47_749, 0.113, 0.4770),
+        ] {
+            augment_stats.insert(
+                id,
+                AramkitHeroAugmentProfile {
+                    augment_id: id,
+                    all: Some(AramkitHeroAugmentStat {
+                        augment_id: id,
+                        rank,
+                        tier: tier.into(),
+                        sample_count: n,
+                        pick_rate: pr,
+                        win_rate: wr,
+                    }),
+                    stages: [None, None, None, None],
+                },
+            );
+        }
+
+        let he = AramkitHeroHighElo {
+            champion_id: 45,
+            version: "16.24".into(),
+            data_date: "2026-12-20".into(),
+            builds: vec![
+                AramkitHeroBuildProfile {
+                    archetype: "ap".into(),
+                    item_ids: vec![6655, 3089, 3135],
+                    sample_count: 2000,
+                    pick_rate: 0.20,
+                    win_rate: 0.48,
+                },
+                AramkitHeroBuildProfile {
+                    archetype: "ap".into(),
+                    item_ids: vec![6657, 3089, 3135],
+                    sample_count: 5000,
+                    pick_rate: 0.40,
+                    win_rate: 0.52,
+                },
+            ],
+            augment_combinations: vec![
+                // 55-game outlier must be filtered out
+                AramkitAugmentCombo {
+                    augment_ids: [1062, 2100],
+                    sample_count: 55,
+                    pick_rate: 0.0001,
+                    win_rate: 0.7455,
+                },
+                AramkitAugmentCombo {
+                    augment_ids: [1030, 1098],
+                    sample_count: 6419,
+                    pick_rate: 0.0146,
+                    win_rate: 0.5976,
+                },
+                AramkitAugmentCombo {
+                    augment_ids: [1030, 3051],
+                    sample_count: 2944,
+                    pick_rate: 0.0067,
+                    win_rate: 0.5988,
+                },
+            ],
+            augment_stats,
+            high_elo_items: vec![
+                AramkitHeroItemStat {
+                    item_id: 6655,
+                    sample_count: 10_000,
+                    pick_rate: 0.05,
+                    win_rate: 0.53,
+                },
+                AramkitHeroItemStat {
+                    item_id: 3008,
+                    sample_count: 107_855,
+                    pick_rate: 0.1889,
+                    win_rate: 0.5244,
+                },
+                AramkitHeroItemStat {
+                    item_id: 3089,
+                    sample_count: 408_706,
+                    pick_rate: 0.7158,
+                    win_rate: 0.5067,
+                },
+                AramkitHeroItemStat {
+                    item_id: 9999,
+                    sample_count: 30,
+                    pick_rate: 0.0001,
+                    win_rate: 0.70,
+                },
+            ],
+            ..Default::default()
+        };
+
+        enrich_hero_build(&mut detail, Some(&he));
+
+        // #2: Top 3 augments now follow high-Elo win rate, not 101 popularity
+        assert_eq!(detail.augments[0].augment_id, 1180);
+        assert_eq!(detail.augments[1].augment_id, 1004);
+        assert_eq!(detail.augments[2].augment_id, 1030);
+        let super_evil = detail
+            .augments
+            .iter()
+            .find(|a| a.augment_id == 1390)
+            .expect("super evil");
+        assert_eq!(super_evil.grade, "B");
+        assert_eq!(super_evil.level, "kGold");
+
+        // #3: 55-game combo filtered; 6419-game combo ranks above 2944-game combo after EB shrinkage
+        assert_eq!(detail.augment_combos.len(), 2);
+        assert_eq!(detail.augment_combos[0].augment_ids, [1030, 1098]);
+        assert_eq!(detail.augment_combos[1].augment_ids, [1030, 3051]);
+
+        // #5: High-Elo single items prepended, Luden's (6655) excluded when luden_filtered, tiny-sample 9999 excluded
+        assert_eq!(detail.situational[0].item_ids, vec![3008, 3089]);
+        assert_eq!(detail.situational[1].item_ids, vec![3157, 3135]);
     }
 }

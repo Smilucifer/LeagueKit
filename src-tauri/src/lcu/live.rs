@@ -5,9 +5,13 @@
 //! - InProgress:  GET /lol-gameflow/v1/session
 //! - Live Client: GET https://127.0.0.1:2999/liveclientdata/allgamedata
 
+use crate::lcu::analytics::{
+    compute_familiar_encounters, compute_personal_champion_stats, FamiliarEncounter,
+    PersonalChampionMemory,
+};
 use crate::lcu::matches::{
-    evaluate_live_player_from_storage, queue_filter_for_queue_id, sync_and_score_live_player,
-    LivePlayerScoredBundle, LiveRecentMatch, SgpTagCursor,
+    evaluate_live_player_from_storage, queue_filter_for_queue_id, queue_ids_for_filter,
+    sync_and_score_live_player, LivePlayerScoredBundle, LiveRecentMatch, SgpTagCursor,
 };
 use crate::lcu::{auth_header, now_ms, GameflowPhase, LcuCredentials};
 use crate::ocr::tactics::{BuildAdvisory, LiveTeamTactics};
@@ -48,6 +52,8 @@ pub struct LivePlayerCard {
     pub evaluation: Option<AggregatedPlayerEval>,
     pub fun_tags: Vec<PlayerFunTag>,
     pub recent_matches: Vec<LiveRecentMatch>,
+    #[serde(default)]
+    pub familiar: Option<FamiliarEncounter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +76,8 @@ pub struct LiveGameSnapshot {
     pub their_bans: Vec<i64>,
     pub blue_team: Vec<LivePlayerCard>,
     pub red_team: Vec<LivePlayerCard>,
+    #[serde(default)]
+    pub personal_champion_stats: HashMap<i64, PersonalChampionMemory>,
     pub loading_players: bool,
     pub updated_at_ms: u64,
 }
@@ -90,6 +98,7 @@ impl Default for LiveGameSnapshot {
             their_bans: Vec::new(),
             blue_team: Vec::new(),
             red_team: Vec::new(),
+            personal_champion_stats: HashMap::new(),
             loading_players: false,
             updated_at_ms: now_ms(),
         }
@@ -126,6 +135,40 @@ pub struct NextItemGoal {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LiveChampionStats {
+    pub current_health: f64,
+    pub max_health: f64,
+    pub crit_chance: f64,
+    pub ability_haste: f64,
+    pub armor_pen_percent: f64,
+    pub bonus_armor_pen_percent: f64,
+    pub physical_lethality: f64,
+    pub magic_pen_flat: f64,
+    pub magic_pen_percent: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEconomyHint {
+    /// "reset_buy" | "bounty_hold"
+    pub kind: String,
+    pub hp_pct: u8,
+    pub kill_streak: u32,
+    pub headline: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStatWarning {
+    /// "danger" | "warn" | "info"
+    pub severity: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LiveClientSnapshot {
     pub connected: bool,
     pub game_time: f64,
@@ -147,6 +190,14 @@ pub struct LiveClientSnapshot {
     pub death_audit_count: u32,
     #[serde(default)]
     pub last_death_audit_time: f64,
+    #[serde(default)]
+    pub live_stats: LiveChampionStats,
+    #[serde(default)]
+    pub kill_streak: u32,
+    #[serde(default)]
+    pub economy_hint: Option<LiveEconomyHint>,
+    #[serde(default)]
+    pub stat_warnings: Vec<LiveStatWarning>,
     pub players: Vec<LiveClientPlayerState>,
     pub updated_at_ms: u64,
 }
@@ -195,6 +246,7 @@ fn empty_player_card(team_id: i32) -> LivePlayerCard {
         evaluation: None,
         fun_tags: Vec::new(),
         recent_matches: Vec::new(),
+        familiar: None,
     }
 }
 
@@ -421,6 +473,7 @@ pub fn parse_champ_select_session(
         their_bans,
         blue_team,
         red_team,
+        personal_champion_stats: HashMap::new(),
         loading_players: false,
         updated_at_ms: now_ms(),
     }
@@ -540,6 +593,7 @@ pub fn parse_gameflow_session(root: &Value, local_puuid: Option<&str>) -> LiveGa
         their_bans: Vec::new(),
         blue_team,
         red_team,
+        personal_champion_stats: HashMap::new(),
         loading_players: false,
         updated_at_ms: now_ms(),
     }
@@ -689,6 +743,69 @@ pub fn parse_live_client_allgamedata(
     let next_item_goal =
         compute_next_item_goal(current_gold, &owned_item_ids, hero_build, &[], ddragon);
 
+    let stats_obj = active.and_then(|a| a.get("championStats"));
+    let stat_f64 = |key: &str| -> f64 {
+        stats_obj
+            .and_then(|s| s.get(key))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    };
+    let raw_crit = stat_f64("critChance");
+    let crit_chance = if raw_crit > 1.5 {
+        (raw_crit / 100.0).clamp(0.0, 2.0)
+    } else {
+        raw_crit.clamp(0.0, 2.0)
+    };
+    let live_stats = LiveChampionStats {
+        current_health: stat_f64("currentHealth"),
+        max_health: stat_f64("maxHealth"),
+        crit_chance,
+        ability_haste: stat_f64("abilityHaste"),
+        armor_pen_percent: stat_f64("armorPenetrationPercent"),
+        bonus_armor_pen_percent: stat_f64("bonusArmorPenetrationPercent"),
+        physical_lethality: stat_f64("physicalLethality"),
+        magic_pen_flat: stat_f64("magicPenetrationFlat"),
+        magic_pen_percent: stat_f64("magicPenetrationPercent"),
+    };
+
+    // Derive active player's current unbroken kill streak from official Live Client events
+    let active_summoner_name = active
+        .and_then(|a| a.get("summonerName").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let matches_me_name = |name: &str| -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        (!active_game_name.is_empty() && trimmed.eq_ignore_ascii_case(&active_game_name))
+            || (!active_riot_id.is_empty() && trimmed.eq_ignore_ascii_case(&active_riot_id))
+            || (!active_summoner_name.is_empty()
+                && trimmed.eq_ignore_ascii_case(active_summoner_name))
+    };
+    let mut kill_streak = 0u32;
+    if let Some(events) = root
+        .get("events")
+        .and_then(|e| e.get("Events"))
+        .and_then(|v| v.as_array())
+    {
+        for ev in events {
+            let ev_name = ev.get("EventName").and_then(|v| v.as_str()).unwrap_or("");
+            if ev_name == "ChampionKill" {
+                let killer = ev.get("KillerName").and_then(|v| v.as_str()).unwrap_or("");
+                let victim = ev.get("VictimName").and_then(|v| v.as_str()).unwrap_or("");
+                if matches_me_name(victim) {
+                    kill_streak = 0;
+                } else if matches_me_name(killer) {
+                    kill_streak = kill_streak.saturating_add(1);
+                }
+            }
+        }
+    }
+    if is_dead {
+        kill_streak = 0;
+    }
+
     LiveClientSnapshot {
         connected: true,
         game_time: game_data
@@ -713,9 +830,171 @@ pub fn parse_live_client_allgamedata(
         current_round: 1,
         death_audit_count: 0,
         last_death_audit_time: 0.0,
+        live_stats,
+        kill_streak,
+        economy_hint: None,
+        stat_warnings: Vec::new(),
         players,
         updated_at_ms: now_ms(),
     }
+}
+
+/// ARAM / KIWI-specific reset-to-buy window detector (only active while alive after 3:00).
+pub fn compute_live_economy_hint(lc: &LiveClientSnapshot) -> Option<LiveEconomyHint> {
+    if !lc.connected || lc.is_dead || lc.game_time < 180.0 {
+        return None;
+    }
+    // Restrict reset-to-buy prompts to no-recall bridge modes (ARAM / KIWI)
+    let mode_upper = lc.game_mode.to_ascii_uppercase();
+    let is_no_recall_mode = mode_upper.is_empty()
+        || mode_upper.contains("ARAM")
+        || mode_upper.contains("KIWI")
+        || mode_upper.contains("MAYHEM");
+    if !is_no_recall_mode {
+        return None;
+    }
+    if lc.live_stats.max_health <= 1.0 {
+        return None;
+    }
+    let hp_ratio = (lc.live_stats.current_health / lc.live_stats.max_health).clamp(0.0, 1.0);
+    let hp_pct = (hp_ratio * 100.0).round() as u8;
+
+    let can_buy_goal = lc
+        .next_item_goal
+        .as_ref()
+        .map(|g| g.gold_deficit == 0 && lc.current_gold >= 2200.0)
+        .unwrap_or(false);
+    let sitting_on_pile = lc.current_gold >= 3200.0 && lc.owned_item_ids.len() < 6;
+    if !can_buy_goal && !sitting_on_pile {
+        return None;
+    }
+    // Trigger on low HP (<=35%) when able to complete an item, OR massive gold hoard (>=4200G) at <=55% HP
+    let should_trigger = hp_pct <= 35 || (lc.current_gold >= 4200.0 && hp_pct <= 55);
+    if !should_trigger {
+        return None;
+    }
+
+    let goal_label = lc
+        .next_item_goal
+        .as_ref()
+        .map(|g| format!("「{}」", g.item_name))
+        .unwrap_or_else(|| "关键成装".to_string());
+
+    if lc.kill_streak >= 4 {
+        return Some(LiveEconomyHint {
+            kind: "bounty_hold".to_string(),
+            hp_pct,
+            kill_streak: lc.kill_streak,
+            headline: format!("{}连杀大赏金 · 慎送", lc.kill_streak),
+            detail: format!("够买{goal_label}但赏金高 · 优先断线送塔，避免白给对面赏金"),
+        });
+    }
+
+    Some(LiveEconomyHint {
+        kind: "reset_buy".to_string(),
+        hp_pct,
+        kill_streak: lc.kill_streak,
+        headline: "买装窗口".to_string(),
+        detail: format!("✓ 够买{goal_label} · 残血可寻机换人/送塔更新装备"),
+    })
+}
+
+/// Riot Live Client Data API reports percentage penetration in live matches as a remaining-resist
+/// multiplier (`1.0` = 0% pen, `0.65` = 35% pen), whereas legacy/offline fixtures may use `0.0`.
+/// Values strictly within `(0.04, 0.96)` indicate real percentage penetration.
+fn has_effective_pct_pen(raw: f64) -> bool {
+    raw.is_finite() && raw > 0.04 && raw < 0.96
+}
+
+/// Real-time `championStats` overflow & zero-penetration gap warnings (capped at 2 concise items).
+pub fn compute_live_stat_warnings(
+    lc: &LiveClientSnapshot,
+    tactics: Option<&LiveTeamTactics>,
+    ddragon: &DDragonCatalog,
+) -> Vec<LiveStatWarning> {
+    if !lc.connected {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    let st = &lc.live_stats;
+
+    // 1. Crit overflow warning (skip Yasuo 157 / Yone 777 who convert excess crit into AD)
+    let converts_excess_crit = matches!(lc.active_champion_id, 157 | 777);
+    if !converts_excess_crit && st.crit_chance >= 0.75 {
+        let crit_pct = (st.crit_chance * 100.0).round() as u32;
+        if st.crit_chance >= 0.99 {
+            warnings.push(LiveStatWarning {
+                severity: "warn".to_string(),
+                title: "暴击率已 100%（溢出预警）".to_string(),
+                detail: "再拿暴击符文或补暴击装将直接溢出，优先转穿甲 / 吸血 / 保命".to_string(),
+            });
+        } else {
+            warnings.push(LiveStatWarning {
+                severity: "warn".to_string(),
+                title: format!("暴击率已 {crit_pct}%（临近溢出）"),
+                detail: "只需 1 件暴击装即满爆，注意避免重复叠加暴击符文与装备".to_string(),
+            });
+        }
+    }
+
+    // 2. Zero-penetration gap against enemy stacked resists
+    if let Some(t) = tactics {
+        let is_ad_carry = matches!(
+            t.self_damage_profile,
+            crate::ocr::tactics::DamageProfile::Ad
+        ) && t.self_archetype.is_carry();
+        let is_ap_carry = matches!(
+            t.self_damage_profile,
+            crate::ocr::tactics::DamageProfile::Ap
+        ) && t.self_archetype.is_carry();
+
+        let owned_has_pct_armor_pen = lc.owned_item_ids.iter().copied().any(|iid| {
+            ddragon
+                .get_item(iid)
+                .map(|it| it.has_pct_armor_pen)
+                .unwrap_or(false)
+        });
+        let owned_has_pct_magic_pen = lc.owned_item_ids.iter().copied().any(|iid| {
+            ddragon
+                .get_item(iid)
+                .map(|it| it.has_pct_magic_pen)
+                .unwrap_or(false)
+        });
+
+        let has_pct_armor_pen = has_effective_pct_pen(st.armor_pen_percent)
+            || has_effective_pct_pen(st.bonus_armor_pen_percent)
+            || owned_has_pct_armor_pen;
+        let has_pct_magic_pen =
+            has_effective_pct_pen(st.magic_pen_percent) || owned_has_pct_magic_pen;
+
+        if is_ad_carry && t.enemy_stacked_armor >= 2 && !has_pct_armor_pen && lc.game_time >= 360.0 {
+            warnings.push(LiveStatWarning {
+                severity: "danger".to_string(),
+                title: format!("敌方 {} 人高护甲 · 当前百分比护穿 0%", t.enemy_stacked_armor),
+                detail: "下件优先补「多米尼克领主的致意 / 凡性的提醒 / 赛瑞尔达」".to_string(),
+            });
+        } else if is_ap_carry && t.enemy_stacked_mr >= 2 && !has_pct_magic_pen && lc.game_time >= 360.0 {
+            warnings.push(LiveStatWarning {
+                severity: "danger".to_string(),
+                title: format!("敌方 {} 人高魔抗 · 当前百分比法穿 0%", t.enemy_stacked_mr),
+                detail: "下件优先补「虚空之杖 / 焚天之花」打穿魔抗".to_string(),
+            });
+        }
+    }
+
+    // 3. Diminishing returns on ultra-high Ability Haste (low priority, only if < 2 warnings)
+    if warnings.len() < 2 && st.ability_haste >= 135.0 {
+        let ah = st.ability_haste.round() as u32;
+        let cdr_pct = ((st.ability_haste / (100.0 + st.ability_haste)) * 100.0).round() as u32;
+        warnings.push(LiveStatWarning {
+            severity: "info".to_string(),
+            title: format!("技能急速已 {ah}（CD 减免 {cdr_pct}%）"),
+            detail: "技能急速进入边际递减区间，后续优先补穿透 / 法强 / 生存装".to_string(),
+        });
+    }
+
+    warnings.truncate(2);
+    warnings
 }
 
 /// Recursively compute remaining gold cost of `target_id` after deducting already-owned
@@ -1080,12 +1359,54 @@ pub fn hydrate_snapshot_from_cache(
 
     let next_gid = assign_premade_groups(&mut snap.blue_team, &mate_maps, 1);
     assign_premade_groups(&mut snap.red_team, &mate_maps, next_gid);
+
+    refresh_personal_memory_for_snapshot(snap, storage, catalog);
+
     snap.loading_players = snap
         .blue_team
         .iter()
         .chain(snap.red_team.iter())
         .any(|c| c.is_loading);
     snap.updated_at_ms = now_ms();
+}
+
+/// Populate personal champion mastery (offered + bench + local champion) & familiar player radar
+/// strictly from local SQLite (<5ms, zero network).
+pub fn refresh_personal_memory_for_snapshot(
+    snap: &mut LiveGameSnapshot,
+    storage: &MatchStorage,
+    catalog: &DDragonCatalog,
+) {
+    let Some(ref local_puuid) = snap.local_puuid else {
+        return;
+    };
+    if local_puuid.trim().is_empty() {
+        return;
+    }
+
+    let mut champ_ids: Vec<i64> = Vec::new();
+    if snap.local_champion_id > 0 {
+        champ_ids.push(snap.local_champion_id);
+    }
+    champ_ids.extend(snap.offered_champion_ids.iter().copied());
+    champ_ids.extend(snap.bench_champion_ids.iter().copied());
+    let q_ids = queue_ids_for_filter(&snap.queue_filter);
+    snap.personal_champion_stats =
+        compute_personal_champion_stats(storage, local_puuid, &q_ids, &champ_ids, catalog);
+
+    let other_puuids: Vec<String> = snap
+        .blue_team
+        .iter()
+        .chain(snap.red_team.iter())
+        .filter(|c| !c.puuid.is_empty() && c.puuid != *local_puuid)
+        .map(|c| c.puuid.clone())
+        .collect();
+    let familiar_map = compute_familiar_encounters(storage, local_puuid, &other_puuids);
+    for card in snap.blue_team.iter_mut().chain(snap.red_team.iter_mut()) {
+        if !card.puuid.is_empty() && card.puuid != *local_puuid {
+            card.familiar = familiar_map.get(&card.puuid).cloned();
+        }
+    }
 }
 
 /// Phase 2 (throttled background): Sync up to 1 page per player from SGP/LCU (concurrency 3) & recompute premades.
@@ -1339,5 +1660,92 @@ mod tests {
         assert_eq!(team[0].premade_group, Some(1));
         assert_eq!(team[1].premade_group, Some(1));
         assert_eq!(team[2].premade_group, None);
+    }
+
+    #[test]
+    fn computes_economy_reset_and_bounty_hold_and_stat_overflow_warnings() {
+        let mut lc = LiveClientSnapshot {
+            connected: true,
+            game_time: 420.0,
+            game_mode: "KIWI".into(),
+            active_champion_id: 222,
+            current_gold: 3450.0,
+            is_dead: false,
+            owned_item_ids: vec![3006, 3031],
+            next_item_goal: Some(NextItemGoal {
+                item_id: 3085,
+                item_name: "卢安娜的飓风".into(),
+                icon_url: String::new(),
+                total_cost: 2650,
+                gold_deficit: 0,
+            }),
+            live_stats: LiveChampionStats {
+                current_health: 400.0,
+                max_health: 1800.0,
+                crit_chance: 1.0,
+                ability_haste: 40.0,
+                ..Default::default()
+            },
+            kill_streak: 2,
+            ..Default::default()
+        };
+
+        let hint = compute_live_economy_hint(&lc).expect("reset buy window");
+        assert_eq!(hint.kind, "reset_buy");
+        assert_eq!(hint.hp_pct, 22);
+
+        lc.kill_streak = 5;
+        let bounty = compute_live_economy_hint(&lc).expect("bounty hold");
+        assert_eq!(bounty.kind, "bounty_hold");
+        assert_eq!(bounty.kill_streak, 5);
+
+        let tactics = LiveTeamTactics {
+            ally_summary: String::new(),
+            enemy_summary: String::new(),
+            enemy_damage_hint: String::new(),
+            self_archetype: crate::ocr::tactics::KiwiArchetype::Marksman,
+            self_damage_profile: crate::ocr::tactics::DamageProfile::Ad,
+            self_archetype_label: "持续射手".into(),
+            enemy_tanks: 2,
+            enemy_bruisers: 1,
+            enemy_squishies: 2,
+            enemy_poke: 1,
+            enemy_enchanters: 0,
+            enemy_ap_count: 2,
+            enemy_ad_count: 3,
+            enemy_stacked_armor: 3,
+            enemy_stacked_mr: 0,
+            ally_frontline_count: 1,
+            enemy_sustain_count: 0,
+            enemy_hp_stackers: 1,
+            enemy_shield_count: 0,
+            enemy_crit_count: 1,
+            enemy_cc_count: 2,
+            enemy_armor_names: vec![],
+            enemy_mr_names: vec![],
+            enemy_sustain_names: vec![],
+            enemy_shield_names: vec![],
+            enemy_crit_names: vec![],
+            threat_tags: vec![],
+        };
+        let dd = DDragonCatalog::default();
+        // Live Riot client sends 1.0 multiplier when player has 0% penetration!
+        lc.live_stats.armor_pen_percent = 1.0;
+        lc.live_stats.bonus_armor_pen_percent = 1.0;
+        let warns = compute_live_stat_warnings(&lc, Some(&tactics), &dd);
+        assert_eq!(warns.len(), 2);
+        assert!(warns[0].title.contains("100%"));
+        assert!(warns[1].title.contains("高护甲"));
+
+        // With real 35% armor pen (multiplier 0.65), penetration warning clears
+        lc.live_stats.armor_pen_percent = 0.65;
+        let warns_with_pen = compute_live_stat_warnings(&lc, Some(&tactics), &dd);
+        assert!(!warns_with_pen.iter().any(|w| w.title.contains("高护甲")));
+        lc.live_stats.armor_pen_percent = 1.0;
+
+        // Yasuo (157) converts excess crit -> must not warn on crit overflow
+        lc.active_champion_id = 157;
+        let yasuo_warns = compute_live_stat_warnings(&lc, Some(&tactics), &dd);
+        assert!(!yasuo_warns.iter().any(|w| w.title.contains("暴击")));
     }
 }

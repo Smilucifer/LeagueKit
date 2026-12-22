@@ -80,6 +80,19 @@ function augTitle(augId: number): string {
   return augmentTooltip(augId, matchesStore.augmentMeta(augId));
 }
 
+function insightChipCls(tone: string): string {
+  switch (tone) {
+    case "danger":
+      return "border-[#fb7185]/50 bg-[#4c1020]/80 text-[#fda4af]";
+    case "warn":
+      return "border-[#f5c97a]/45 bg-[#453112]/80 text-[#fde68a]";
+    case "positive":
+      return "border-[#34d399]/45 bg-[#0b3d2e]/80 text-[#6ee7b7]";
+    default:
+      return "border-[#c084fc]/45 bg-[#3b1a5c]/75 text-[#e9d5ff]";
+  }
+}
+
 function openPlayer(p: ScoredParticipant) {
   if (!p.puuid) return;
   matchesStore.openPlayerTab(p);
@@ -298,6 +311,22 @@ function openPlayer(p: ScoredParticipant) {
         class="h-4 w-4 shrink-0 text-white/50 transition-transform duration-150"
         :class="expanded ? 'rotate-180 text-white' : ''"
       />
+    </div>
+
+    <!-- Compact Deterministic 10-Second Post-Game Insight Strip (up to 2 hard facts, zero extra latency) -->
+    <div
+      v-if="match.insights && match.insights.length > 0"
+      class="flex flex-wrap items-center gap-1.5 border-t border-white/[0.06] bg-black/25 px-3 py-1.5 text-[11px]"
+    >
+      <span class="shrink-0 font-bold text-white/50">10秒复盘</span>
+      <span
+        v-for="(ins, idx) in match.insights.slice(0, expanded ? 3 : 2)"
+        :key="idx"
+        class="num rounded border px-1.5 py-[1.5px] font-semibold leading-tight"
+        :class="insightChipCls(ins.tone)"
+      >
+        {{ ins.text }}
+      </span>
     </div>
 
     <!-- Expanded Akari 5-Tab Detail Panel -->

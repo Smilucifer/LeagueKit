@@ -651,6 +651,32 @@ const formattedCurrentGold = computed(() =>
         </div>
       </div>
 
+      <!-- 2.5 Live Stat Overflow / Penetration Gap Warnings (max 2 compact lines) -->
+      <div
+        v-if="liveStore.client.statWarnings && liveStore.client.statWarnings.length > 0"
+        class="flex shrink-0 flex-col gap-1"
+      >
+        <div
+          v-for="(w, wi) in liveStore.client.statWarnings.slice(0, 2)"
+          :key="wi"
+          class="rounded-lg border px-2 py-1 leading-tight"
+          :class="
+            w.severity === 'danger'
+              ? 'border-[#fb7185]/50 bg-[#fb7185]/[0.12] text-[#ffe4e6]'
+              : w.severity === 'warn'
+                ? 'border-[#f59e0b]/45 bg-[#f59e0b]/[0.12] text-[#fef3c7]'
+                : 'border-[#38bdf8]/40 bg-[#38bdf8]/[0.10] text-[#e0f2fe]'
+          "
+        >
+          <div class="truncate text-[10.5px] font-extrabold">
+            {{ w.severity === "danger" ? "!" : w.severity === "warn" ? "⚠" : "•" }} {{ w.title }}
+          </div>
+          <div v-if="!isDense" class="mt-0.5 truncate text-[10px] opacity-85" :title="w.detail">
+            {{ w.detail }}
+          </div>
+        </div>
+      </div>
+
       <!-- 3. Scroll-Safe Zero-Void Content Stack -->
       <div
         class="hex-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden"

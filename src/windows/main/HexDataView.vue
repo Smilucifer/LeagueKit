@@ -11,12 +11,16 @@ const appStore = useAppStore();
 const matchesStore = useMatchesStore();
 
 type SubMode = "augments" | "heroes" | "personal";
+type HeroDataSource = "highElo" | "hex101";
 type RarityFilter = "all" | "kPrismatic" | "kGold" | "kSilver";
 type TierFilter = "all" | "夯" | "顶级" | "人上人" | "NPC" | "拉完了";
 type AugSortKey = "winRate" | "avgValueDelta" | "pickRate" | "coveredHeroCount";
 type HeroSortKey = "rank" | "winRate" | "pickRate";
 
 const subMode = ref<SubMode>("augments");
+const heroSource = ref<HeroDataSource>(
+  appStore.layout.draftRatingSource === "hex101" ? "hex101" : "highElo"
+);
 const query = ref("");
 const rarityFilter = ref<RarityFilter>("all");
 const tierFilter = ref<TierFilter>("all");
@@ -84,9 +88,41 @@ const filteredAugments = computed<HexAugmentRankRow[]>(() => {
   return list;
 });
 
+const hasHighEloHeroes = computed(() => (snap.value.highEloHeroes?.length ?? 0) > 0);
+const usingHighEloHeroes = computed(
+  () => heroSource.value === "highElo" && hasHighEloHeroes.value
+);
+
+watch(
+  () => appStore.layout.draftRatingSource,
+  (src) => {
+    heroSource.value = src === "hex101" ? "hex101" : "highElo";
+  }
+);
+
+const partnerMap101 = computed(() => {
+  const m = new Map<number, HexHeroRankRow["partners"]>();
+  for (const h of snap.value.heroes) {
+    if (h.partners.length > 0) m.set(h.championId, h.partners);
+  }
+  return m;
+});
+
+const activeHeroPool = computed<HexHeroRankRow[]>(() => {
+  if (usingHighEloHeroes.value && snap.value.highEloHeroes) {
+    const pMap = partnerMap101.value;
+    return snap.value.highEloHeroes.map((row) =>
+      row.partners.length > 0
+        ? row
+        : { ...row, partners: pMap.get(row.championId) ?? [] }
+    );
+  }
+  return snap.value.heroes;
+});
+
 const filteredHeroes = computed<HexHeroRankRow[]>(() => {
   const q = query.value.trim().toLowerCase();
-  let list = snap.value.heroes.filter((row) => {
+  let list = activeHeroPool.value.filter((row) => {
     if (!q) return true;
     const meta = matchesStore.championMeta(row.championId);
     if (!meta) return String(row.championId).includes(q);
@@ -117,7 +153,7 @@ watch(subMode, (mode) => {
   }
 });
 
-watch([query, rarityFilter, tierFilter, augSortKey, augSortDesc, heroSortKey, heroSortDesc], () => {
+watch([query, rarityFilter, tierFilter, augSortKey, augSortDesc, heroSortKey, heroSortDesc, heroSource], () => {
   page.value = 1;
 });
 
@@ -268,11 +304,35 @@ function formatDate(d: string): string {
             {{ opt.label }}
           </button>
         </div>
+        <div v-if="subMode === 'heroes'" class="flex items-center gap-1">
+          <button
+            v-for="opt in [
+              { id: 'highElo' as HeroDataSource, label: '全球高分' },
+              { id: 'hex101' as HeroDataSource, label: '101 国服' },
+            ]"
+            :key="opt.id"
+            type="button"
+            class="cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-45"
+            :disabled="opt.id === 'highElo' && !hasHighEloHeroes"
+            :class="
+              heroSource === opt.id
+                ? 'border-[#5eead4]/40 bg-[#5eead4]/14 text-[#5eead4]'
+                : 'border-white/[0.06] bg-white/[0.03] text-[#8d98ab] hover:text-white'
+            "
+            @click="heroSource = opt.id"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
       </div>
 
       <div class="flex items-center gap-2 text-[11px]">
         <span class="num rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[#9aa5b8]">
-          101 全局口径 · {{ formatDate(snap.dtstatdate) }}
+          {{
+            subMode === "heroes" && usingHighEloHeroes
+              ? `全球高分口径${snap.highEloVersion ? " · v" + snap.highEloVersion : ""}`
+              : `101 全局口径 · ${formatDate(snap.dtstatdate)}`
+          }}
         </span>
         <button
           type="button"

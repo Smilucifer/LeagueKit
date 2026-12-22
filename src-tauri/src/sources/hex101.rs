@@ -936,11 +936,21 @@ fn parse_itemover_rows(raw: &str) -> Vec<HexBuildItemRow> {
             });
         }
         if !rows.is_empty() {
-            // Sort by win_rate descending (tie-break pick_rate descending) so top late-game builds surface first
+            // Gate out ultra-low-sample (<0.5% pick rate) full-build noise whenever viable routes exist,
+            // then sort by win_rate descending (tie-break pick_rate descending).
+            const MIN_FULL_BUILD_PICK_RATE: f64 = 0.005;
+            let has_viable = rows
+                .iter()
+                .any(|r| r.pick_rate.unwrap_or(0.0) >= MIN_FULL_BUILD_PICK_RATE);
             rows.sort_by(|a, b| {
-                b.win_rate
-                    .unwrap_or(0.0)
-                    .total_cmp(&a.win_rate.unwrap_or(0.0))
+                let a_ok = !has_viable || a.pick_rate.unwrap_or(0.0) >= MIN_FULL_BUILD_PICK_RATE;
+                let b_ok = !has_viable || b.pick_rate.unwrap_or(0.0) >= MIN_FULL_BUILD_PICK_RATE;
+                b_ok.cmp(&a_ok)
+                    .then_with(|| {
+                        b.win_rate
+                            .unwrap_or(0.0)
+                            .total_cmp(&a.win_rate.unwrap_or(0.0))
+                    })
                     .then_with(|| {
                         b.pick_rate
                             .unwrap_or(0.0)
@@ -1153,5 +1163,11 @@ mod tests {
         assert_eq!(detail.skills[0].qwe, vec!["Q", "E", "W"]);
         assert_eq!(detail.skills[0].seq, vec!["Q", "W", "E", "Q", "Q", "R"]);
         assert_eq!(detail.partners.len(), 2);
+
+        // Ultra-low-sample (<0.5% pick rate) 6-item build must not outrank viable routes
+        let noisy_rows = parse_itemover_rows(
+            "1_3009,3116,3742,4401,6653,6657_0.0012_0.6800;2_3009,3116,4401,4633,6653,6657_0.0072_0.5421",
+        );
+        assert_eq!(noisy_rows[0].item_ids, vec![3009, 3116, 4401, 4633, 6653, 6657]);
     }
 }

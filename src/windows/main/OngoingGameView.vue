@@ -537,6 +537,23 @@ function paddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
                 闪现异位
               </span>
               <span
+                v-if="slot.card.familiar && slot.card.familiar.allyGames + slot.card.familiar.enemyGames >= 2"
+                class="num rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                :class="
+                  slot.card.familiar.allyGames >= slot.card.familiar.enemyGames
+                    ? 'border-[#34d399]/50 bg-[#0b3d2e]/85 text-[#6ee7b7]'
+                    : 'border-[#fb7185]/55 bg-[#4c1020]/85 text-[#fda4af]'
+                "
+                :title="`历史同队 ${slot.card.familiar.allyGames} 场（${slot.card.familiar.allyWins} 胜）· 历史对手 ${slot.card.familiar.enemyGames} 场（我方 ${slot.card.familiar.enemyWins} 胜）`"
+              >
+                <template v-if="slot.card.familiar.allyGames >= slot.card.familiar.enemyGames">
+                  熟人·同队 {{ slot.card.familiar.allyGames }}场{{ slot.card.familiar.allyWins }}胜
+                </template>
+                <template v-else>
+                  熟人·对手 {{ slot.card.familiar.enemyGames }}场{{ slot.card.familiar.enemyWins }}胜
+                </template>
+              </span>
+              <span
                 v-if="slot.card.playerNote"
                 class="inline-flex max-w-full items-center gap-0.5 truncate rounded border border-[#5eead4]/40 bg-[#5eead4]/12 px-1.5 py-0.5 text-[11px] text-[#99f6e4]"
                 :title="slot.card.playerNote"

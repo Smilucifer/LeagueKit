@@ -22,7 +22,7 @@ const TTL_MS: u64 = 6 * 3600 * 1000;
 const MIN_STAGE_SAMPLES: u64 = 500;
 pub const MIN_HERO_STAGE_SAMPLES: u64 = 150;
 pub const MIN_HERO_ALL_SAMPLES: u64 = 250;
-const HERO_CACHE_SCHEMA_VERSION: u32 = 2;
+const HERO_CACHE_SCHEMA_VERSION: u32 = 3;
 const MIN_VERSION_HIGH_MATCHES: u64 = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +196,15 @@ impl AramkitHeroAugmentProfile {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitHeroItemStat {
+    pub item_id: u32,
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AramkitHeroHighElo {
@@ -211,6 +220,8 @@ pub struct AramkitHeroHighElo {
     pub augment_combinations: Vec<AramkitAugmentCombo>,
     #[serde(default)]
     pub augment_stats: HashMap<u32, AramkitHeroAugmentProfile>,
+    #[serde(default)]
+    pub high_elo_items: Vec<AramkitHeroItemStat>,
     #[serde(default)]
     pub summoners: Vec<AramkitSummonerPair>,
     #[serde(default)]
@@ -748,6 +759,33 @@ pub fn parse_hero_high_elo(
         }
     }
 
+    let mut high_elo_items = Vec::new();
+    if let Some(arr) = raw
+        .get("items")
+        .and_then(|v| v.get("filtered"))
+        .and_then(|v| v.get("all"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            let item_id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let Some(win_rate) = normalize_rate(item.get("winRate"), false) else {
+                continue;
+            };
+            if item_id == 0 {
+                continue;
+            }
+            high_elo_items.push(AramkitHeroItemStat {
+                item_id,
+                sample_count: item
+                    .get("sampleCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                pick_rate: normalize_rate(item.get("pickRate"), true).unwrap_or(0.0),
+                win_rate,
+            });
+        }
+    }
+
     AramkitHeroHighElo {
         champion_id,
         version: version.to_string(),
@@ -758,6 +796,7 @@ pub fn parse_hero_high_elo(
         builds,
         augment_combinations,
         augment_stats,
+        high_elo_items,
         summoners,
         archetypes: parsed_archetypes,
     }
@@ -1109,10 +1148,21 @@ mod tests {
                         { "id": 1030, "rank": 1, "tier": "S", "sampleCount": 18691, "pickRate": 0.044, "winRate": 0.5459 }
                     ]
                 }
+            },
+            "items": {
+                "filtered": {
+                    "all": [
+                        { "id": 3008, "sampleCount": 107855, "pickRate": 0.1889, "winRate": 0.5244 },
+                        { "id": 3089, "sampleCount": 408706, "pickRate": 0.7158, "winRate": 0.5067 }
+                    ]
+                }
             }
         });
         let detail = parse_hero_high_elo(45, "16.24", "2026-12-20", &raw);
         assert_eq!(detail.schema_version, HERO_CACHE_SCHEMA_VERSION);
+        assert_eq!(detail.high_elo_items.len(), 2);
+        assert_eq!(detail.high_elo_items[0].item_id, 3008);
+        assert!((detail.high_elo_items[0].win_rate - 0.5244).abs() < 1e-4);
         let eureka = detail.augment_stats.get(&1030).expect("eureka");
         assert_eq!(eureka.all.as_ref().unwrap().tier, "S");
         assert!((eureka.qualified_metric_for_round(1).unwrap().win_rate - 0.5418).abs() < 1e-4);

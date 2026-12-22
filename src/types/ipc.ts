@@ -316,6 +316,77 @@ export interface PlayerRankedSummary {
   flex: QueueRankBrief | null;
 }
 
+export interface MatchInsightItem {
+  tone: "danger" | "warn" | "info" | "positive" | string;
+  text: string;
+}
+
+export interface WeaknessBucket {
+  label: string;
+  games: number;
+  wins: number;
+  winRate: number;
+  isWeak: boolean;
+  isStrong: boolean;
+}
+
+export interface WeaknessProfile {
+  sampleGames: number;
+  durationBuckets: WeaknessBucket[];
+  enemyCompBuckets: WeaknessBucket[];
+}
+
+export interface SoloVsPartyBucket {
+  label: string;
+  games: number;
+  wins: number;
+  winRate: number;
+  avgScore: number | null;
+}
+
+export interface RolePairChemistry {
+  myRole: string;
+  mateRole: string;
+  games: number;
+  wins: number;
+  winRate: number;
+  tag: string;
+  tone: "positive" | "teal" | "danger" | "muted" | string;
+}
+
+export interface ChampPairStat {
+  myChampionId: number;
+  mateChampionId: number;
+  games: number;
+  wins: number;
+}
+
+export interface DuoPartnerChemistry {
+  puuid: string;
+  gameName: string;
+  tagLine: string;
+  games: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  myAvgScore: number | null;
+  mateAvgScore: number | null;
+  verdict: string;
+  rolePairs: RolePairChemistry[];
+  champPairs: ChampPairStat[];
+}
+
+export interface DuoChemistryReport {
+  puuid: string;
+  queueFilter: string;
+  scannedGames: number;
+  solo: SoloVsPartyBucket;
+  duo: SoloVsPartyBucket;
+  trioPlus: SoloVsPartyBucket;
+  bestFormula: string | null;
+  partners: DuoPartnerChemistry[];
+}
+
 export interface ScoredMatchItem {
   gameId: number;
   platformMatchId: string;
@@ -327,6 +398,7 @@ export interface ScoredMatchItem {
   dataSource: DataSourceKind;
   me: ScoredParticipant;
   participants: ScoredParticipant[];
+  insights?: MatchInsightItem[];
 }
 
 export interface HaidouMmrEstimate {
@@ -389,6 +461,7 @@ export interface RecentProfileStats {
   topChampions: ChampionUsageStat[];
   recentTeammates: RecentTeammateStat[];
   funTags: PlayerFunTag[];
+  weaknessProfile?: WeaknessProfile | null;
 }
 
 export type FunTagTone = "highlight" | "style" | "meme";
@@ -646,6 +719,24 @@ export interface LiveRecentMatch {
   isSvp: boolean;
 }
 
+export interface PersonalChampionMemory {
+  championId: number;
+  games: number;
+  wins: number;
+  winRate: number;
+  avgScore: number | null;
+  status: "ace" | "trap" | "normal" | string;
+}
+
+export interface FamiliarEncounter {
+  puuid: string;
+  allyGames: number;
+  allyWins: number;
+  enemyGames: number;
+  enemyWins: number;
+  lastSeenMs: number;
+}
+
 export interface LivePlayerCard {
   teamId: number;
   cellId: number;
@@ -667,6 +758,7 @@ export interface LivePlayerCard {
   evaluation: AggregatedPlayerEval | null;
   funTags: PlayerFunTag[];
   recentMatches: LiveRecentMatch[];
+  familiar?: FamiliarEncounter | null;
 }
 
 export interface LiveGameSnapshot {
@@ -683,6 +775,7 @@ export interface LiveGameSnapshot {
   theirBans?: number[];
   blueTeam: LivePlayerCard[];
   redTeam: LivePlayerCard[];
+  personalChampionStats?: Record<string, PersonalChampionMemory>;
   loadingPlayers: boolean;
   updatedAtMs: number;
 }
@@ -765,6 +858,32 @@ export interface BuildAdvisory {
   triggerSource?: "augment" | "death_audit" | "enemy_items" | string;
 }
 
+export interface LiveChampionStats {
+  currentHealth: number;
+  maxHealth: number;
+  critChance: number;
+  abilityHaste: number;
+  armorPenPercent: number;
+  bonusArmorPenPercent: number;
+  physicalLethality: number;
+  magicPenFlat: number;
+  magicPenPercent: number;
+}
+
+export interface LiveEconomyHint {
+  kind: "reset_buy" | "bounty_hold" | string;
+  hpPct: number;
+  killStreak: number;
+  headline: string;
+  detail: string;
+}
+
+export interface LiveStatWarning {
+  severity: "danger" | "warn" | "info" | string;
+  title: string;
+  detail: string;
+}
+
 export interface LiveClientSnapshot {
   connected: boolean;
   gameTime: number;
@@ -784,6 +903,10 @@ export interface LiveClientSnapshot {
   currentRound: number;
   deathAuditCount?: number;
   lastDeathAuditTime?: number;
+  liveStats?: LiveChampionStats;
+  killStreak?: number;
+  economyHint?: LiveEconomyHint | null;
+  statWarnings?: LiveStatWarning[];
   players: LiveClientPlayerState[];
   updatedAtMs: number;
 }
@@ -822,6 +945,8 @@ export interface OcrAugmentSlot {
   comboPartnerName?: string | null;
   comboWinRate?: number | null;
   comboSampleCount?: number;
+  personalGames?: number;
+  personalWinRate?: number | null;
 }
 
 export interface OcrAugmentResultEvent {

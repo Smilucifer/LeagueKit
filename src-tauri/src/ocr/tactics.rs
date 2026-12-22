@@ -867,7 +867,18 @@ pub fn evaluate_augment_with_tactics_with_hero(
     let mut has_conflict = false;
     let mut is_late_trap = false;
 
-    if let Some(hp) = hero_pick {
+    let hero_metric_for_reason = hero_stage_stats.and_then(|s| {
+        s.qualified_metric_for_round(current_round)
+            .cloned()
+            .or_else(|| s.qualified_all_as_metric(current_round))
+    });
+    if let Some(ref hm) = hero_metric_for_reason {
+        if !hm.tier.is_empty() && hm.rank > 0 {
+            reasons.push(format!("本命 {} (#{})", hm.tier, hm.rank));
+        } else if hm.rank > 0 {
+            reasons.push(format!("本命 #{}", hm.rank));
+        }
+    } else if let Some(hp) = hero_pick {
         if !hp.grade.is_empty() && hp.rank > 0 {
             reasons.push(format!("本命 {} (#{})", hp.grade, hp.rank));
         } else if hp.rank > 0 {

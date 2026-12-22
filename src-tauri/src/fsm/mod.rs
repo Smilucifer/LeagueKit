@@ -264,6 +264,8 @@ impl AppRuntimeState {
             lc.game_time,
             manual,
         );
+        lc.economy_hint = live::compute_live_economy_hint(lc);
+        lc.stat_warnings = live::compute_live_stat_warnings(lc, lc.tactics.as_ref(), &ddragon);
     }
 
     pub async fn refresh_live_client_advisories(&self, app: &AppHandle) {
@@ -323,6 +325,25 @@ impl AppRuntimeState {
                 &ddragon,
             )
         });
+        let local_puuid = self
+            .connection
+            .read()
+            .await
+            .summoner
+            .as_ref()
+            .map(|s| s.puuid.clone())
+            .unwrap_or_default();
+        let personal_aug_map = if !local_puuid.is_empty() {
+            let st_ref = Arc::clone(&self.storage);
+            let p_ref = local_puuid.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::lcu::analytics::compute_personal_augment_map(&st_ref, &p_ref)
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         let _ = app;
         OcrContext {
             hex_data,
@@ -335,6 +356,7 @@ impl AppRuntimeState {
             special_rules,
             picked_augments,
             current_round,
+            personal_aug_map,
         }
     }
 }
@@ -350,6 +372,7 @@ pub struct OcrContext {
     pub special_rules: Vec<overlay::SpecialBuildRule>,
     pub picked_augments: Vec<u32>,
     pub current_round: u8,
+    pub personal_aug_map: HashMap<u32, (u32, u32)>,
 }
 
 pub async fn clear_live_state(app: &AppHandle, state: &AppRuntimeState) {
@@ -542,6 +565,7 @@ pub fn spawn_augment_ocr_watcher(
             special_rules,
             picked_augments: _,
             current_round,
+            personal_aug_map,
         } = ctx;
 
         let run_once = |rect: Option<ScreenRect>, build_for_scan: Option<HexHeroBuildDetail>| {
@@ -714,6 +738,7 @@ pub fn spawn_augment_ocr_watcher(
                 latest_build.as_ref(),
                 &hex_data,
             );
+            ocr::apply_personal_augment_memory(&mut event.slots, &personal_aug_map);
 
             if scan_idx == 0 {
                 last_emitted_event = Some(event.clone());
@@ -860,6 +885,7 @@ fn spawn_silent_augment_auto_probe(
                 ctx.hero_build.as_ref(),
                 &ctx.hex_data,
             );
+            ocr::apply_personal_augment_memory(&mut ev.slots, &ctx.personal_aug_map);
             ev
         })
         .await;
@@ -1640,6 +1666,8 @@ pub fn spawn_fsm_loop(
                                     || prev.picked_augments != next_lc.picked_augments
                                     || prev.death_audit_count != next_lc.death_audit_count
                                     || prev.current_round != next_lc.current_round
+                                    || prev.economy_hint != next_lc.economy_hint
+                                    || prev.stat_warnings != next_lc.stat_warnings
                                     || (next_lc.game_time - prev.game_time).abs() >= 2.0
                             };
                             if changed && state_lc.session_gen.load(Ordering::SeqCst) == my_session_gen {
@@ -1712,7 +1740,9 @@ pub fn spawn_fsm_loop(
 
                             let death_active = {
                                 let lc = state.live_client.read().await;
-                                lc.connected && lc.is_dead && lc.respawn_timer > 0.5
+                                lc.connected
+                                    && ((lc.is_dead && lc.respawn_timer > 0.5)
+                                        || lc.economy_hint.is_some())
                             };
                             // Hide death bar while augment picker is active so the raised augment overlay
                             // sits cleanly above native cards with zero overlap during death-round picks.
@@ -1902,10 +1932,11 @@ pub fn spawn_fsm_loop(
                                                 .await
                                                 .offered_champion_ids
                                                 .clone();
+                                            let dd_ocr = Arc::clone(&dd);
                                             let res = tokio::task::spawn_blocking(move || {
                                                 ocr::run_champ_select_cards_ocr_with_hint(
                                                     anchor,
-                                                    &dd,
+                                                    &dd_ocr,
                                                     &existing_cards,
                                                 )
                                             })
@@ -1938,8 +1969,27 @@ pub fn spawn_fsm_loop(
                                                             None
                                                         }
                                                     };
-                                                    if let Some(snap) = updated {
-                                                        let _ = app_c.emit("live:snapshot", &snap);
+                                                    if let Some(mut snap) = updated {
+                                                        let st_mem = Arc::clone(&st_c.storage);
+                                                        let dd_mem = Arc::clone(&dd);
+                                                        if let Ok(enriched) =
+                                                            tokio::task::spawn_blocking(move || {
+                                                                live::refresh_personal_memory_for_snapshot(
+                                                                    &mut snap,
+                                                                    &st_mem,
+                                                                    &dd_mem,
+                                                                );
+                                                                snap
+                                                            })
+                                                            .await
+                                                        {
+                                                            {
+                                                                let mut lg = st_c.live_game.write().await;
+                                                                lg.personal_champion_stats =
+                                                                    enriched.personal_champion_stats.clone();
+                                                            }
+                                                            let _ = app_c.emit("live:snapshot", &enriched);
+                                                        }
                                                     }
                                                 }
                                             }

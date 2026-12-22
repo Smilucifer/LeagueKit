@@ -150,6 +150,11 @@ pub struct OcrAugmentSlot {
     pub combo_win_rate: Option<f64>,
     #[serde(default)]
     pub combo_sample_count: u64,
+    /// Personal SQLite hands-on augment history (shown when personal_games >= 5 and WR deviates significantly)
+    #[serde(default)]
+    pub personal_games: u32,
+    #[serde(default)]
+    pub personal_win_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1045,6 +1050,8 @@ fn empty_ocr_slots(raw_texts: &[String]) -> Vec<OcrAugmentSlot> {
             combo_partner_name: None,
             combo_win_rate: None,
             combo_sample_count: 0,
+            personal_games: 0,
+            personal_win_rate: None,
         })
         .collect()
 }
@@ -1318,9 +1325,33 @@ pub fn resolve_ocr_slots_with_overrides(
                     global_value_tier: g.map(|r| r.value_tier.clone()),
                     global_win_rate: g.map(|r| r.win_rate),
                     global_pick_rate: g.map(|r| r.pick_rate),
-                    hero_rank: h.map(|r| r.rank),
-                    hero_grade: h.map(|r| r.grade.clone()).filter(|s| !s.is_empty()),
-                    hero_pick_rate: h.map(|r| r.pick_rate),
+                    hero_rank: if is_hero_scoped {
+                        cur_stage
+                            .as_ref()
+                            .map(|m| m.rank)
+                            .filter(|&r| r > 0)
+                            .or_else(|| h.map(|r| r.rank))
+                    } else {
+                        h.map(|r| r.rank)
+                    },
+                    hero_grade: if is_hero_scoped {
+                        cur_stage
+                            .as_ref()
+                            .map(|m| m.tier.clone())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| h.map(|r| r.grade.clone()).filter(|s| !s.is_empty()))
+                    } else {
+                        h.map(|r| r.grade.clone()).filter(|s| !s.is_empty())
+                    },
+                    hero_pick_rate: if is_hero_scoped {
+                        cur_stage
+                            .as_ref()
+                            .map(|m| m.pick_rate)
+                            .filter(|&p| p > 0.0)
+                            .or_else(|| h.map(|r| r.pick_rate))
+                    } else {
+                        h.map(|r| r.pick_rate)
+                    },
                     verdict: eval.verdict.to_string(),
                     verdict_label: eval.verdict_label.to_string(),
                     is_best_pick: false,
@@ -1341,6 +1372,8 @@ pub fn resolve_ocr_slots_with_overrides(
                     combo_partner_name: None,
                     combo_win_rate: None,
                     combo_sample_count: 0,
+                    personal_games: 0,
+                    personal_win_rate: None,
                 }
             } else {
                 OcrAugmentSlot {
@@ -1381,6 +1414,8 @@ pub fn resolve_ocr_slots_with_overrides(
                     combo_partner_name: None,
                     combo_win_rate: None,
                     combo_sample_count: 0,
+                    personal_games: 0,
+                    personal_win_rate: None,
                 }
             }
         })
@@ -1447,6 +1482,27 @@ pub enum AugmentWatchAction {
     DismissOverlay,
 }
 
+/// Attach personal SQLite augment `(games, wins)` onto matched OCR slots (zero network).
+pub fn apply_personal_augment_memory(
+    slots: &mut [OcrAugmentSlot],
+    personal_map: &HashMap<u32, (u32, u32)>,
+) {
+    if personal_map.is_empty() {
+        return;
+    }
+    for slot in slots.iter_mut() {
+        let Some(aid) = slot.augment_id.filter(|_| slot.matched) else {
+            continue;
+        };
+        if let Some(&(games, wins)) = personal_map.get(&aid) {
+            if games >= 5 {
+                slot.personal_games = games;
+                slot.personal_win_rate = Some((wins as f64) / (games as f64));
+            }
+        }
+    }
+}
+
 /// Annotate candidate OCR slots with high-Elo dual-augment synergy combinations against already-picked
 /// augments (`picked_augments` x `hero_build.augment_combos`), upgrading `is_best_pick` when a strong combo hits.
 pub fn apply_dual_augment_combo_boost(
@@ -1471,7 +1527,7 @@ pub fn apply_dual_augment_combo_boost(
         let Some(cand_id) = slot.augment_id.filter(|_| slot.matched) else {
             continue;
         };
-        let mut best_for_slot: Option<(u32, f64, u64)> = None;
+        let mut best_for_slot: Option<(u32, f64, f64, u64)> = None;
         for &picked_id in picked_augments {
             if picked_id == cand_id {
                 continue;
@@ -1479,21 +1535,25 @@ pub fn apply_dual_augment_combo_boost(
             for combo in &build.augment_combos {
                 let matched_pair = (combo.augment_ids[0] == cand_id && combo.augment_ids[1] == picked_id)
                     || (combo.augment_ids[1] == cand_id && combo.augment_ids[0] == picked_id);
-                if matched_pair
-                    && combo.sample_count >= 40
-                    && combo.win_rate >= 0.56
+                if !matched_pair || combo.sample_count < crate::sources::kiwi_guides::MIN_COMBO_SAMPLES {
+                    continue;
+                }
+                let shrunk_wr =
+                    crate::sources::kiwi_guides::shrunk_combo_win_rate(combo.win_rate, combo.sample_count);
+                if shrunk_wr >= crate::sources::kiwi_guides::MIN_COMBO_SHRUNK_WR
                     && best_for_slot
-                        .map(|(_, prev_wr, prev_n)| {
-                            combo.win_rate > prev_wr
-                                || ((combo.win_rate - prev_wr).abs() < 1e-6 && combo.sample_count > prev_n)
+                        .map(|(_, _, prev_shrunk, prev_n)| {
+                            shrunk_wr > prev_shrunk
+                                || ((shrunk_wr - prev_shrunk).abs() < 1e-6
+                                    && combo.sample_count > prev_n)
                         })
                         .unwrap_or(true)
                 {
-                    best_for_slot = Some((picked_id, combo.win_rate, combo.sample_count));
+                    best_for_slot = Some((picked_id, combo.win_rate, shrunk_wr, combo.sample_count));
                 }
             }
         }
-        if let Some((partner_id, wr, samples)) = best_for_slot {
+        if let Some((partner_id, wr, shrunk_wr, samples)) = best_for_slot {
             let partner_name = hex_data
                 .catalog
                 .get(&partner_id)
@@ -1503,24 +1563,32 @@ pub fn apply_dual_augment_combo_boost(
             slot.combo_partner_name = Some(partner_name);
             slot.combo_win_rate = Some(wr);
             slot.combo_sample_count = samples;
-            if wr >= 0.58 && slot.verdict != "late_trap" {
+            // Require both strong Empirical-Bayes shrunk win rate (>= 58%) AND genuine synergy lift
+            // over this card's standalone win rate (+2.5%) so high-baseline champs don't false-trigger.
+            let single_wr = slot.stage_win_rate.or(slot.global_win_rate);
+            let has_synergy_lift = single_wr.map(|sw| wr >= sw + 0.025).unwrap_or(true);
+            if shrunk_wr >= crate::sources::kiwi_guides::STRONG_COMBO_SHRUNK_WR
+                && has_synergy_lift
+                && slot.verdict != "late_trap"
+            {
                 slot.verdict = "strong".to_string();
                 slot.verdict_label = "质变联动".to_string();
                 if best_combo_slot
-                    .map(|(_, prev_wr, prev_n)| {
-                        wr > prev_wr || ((wr - prev_wr).abs() < 1e-6 && samples > prev_n)
+                    .map(|(_, prev_shrunk, prev_n)| {
+                        shrunk_wr > prev_shrunk
+                            || ((shrunk_wr - prev_shrunk).abs() < 1e-6 && samples > prev_n)
                     })
                     .unwrap_or(true)
                 {
-                    best_combo_slot = Some((idx, wr, samples));
+                    best_combo_slot = Some((idx, shrunk_wr, samples));
                 }
             }
         }
     }
 
     if total_matched >= 2 {
-        if let Some((winner_idx, winner_wr, _)) = best_combo_slot {
-            // Do not let a borderline combo (e.g. 58.1%) override an overwhelmingly stronger S+ single card (e.g. 66%)
+        if let Some((winner_idx, winner_shrunk_wr, _)) = best_combo_slot {
+            // Do not let a borderline combo override an overwhelmingly stronger S+ single card
             let best_other_single_wr = slots
                 .iter()
                 .enumerate()
@@ -1531,7 +1599,7 @@ pub fn apply_dual_augment_combo_boost(
                         .or(s.global_win_rate)
                 })
                 .fold(0.0_f64, f64::max);
-            if winner_wr + 0.01 >= best_other_single_wr {
+            if winner_shrunk_wr + 0.01 >= best_other_single_wr {
                 slots[winner_idx].verdict_label = "质变联动 · 首选".to_string();
                 for (i, s) in slots.iter_mut().enumerate() {
                     s.is_best_pick = i == winner_idx;
@@ -2661,6 +2729,8 @@ mod tests {
             combo_partner_name: None,
             combo_win_rate: None,
             combo_sample_count: 0,
+            personal_games: 0,
+            personal_win_rate: None,
         };
 
         let mut tracker = AugmentWatchTracker::default();
@@ -3279,5 +3349,141 @@ mod tests {
         let (m2, sc2) = resolve_effective_stage_metric(Some(&tiny_profile), Some(&global), 1);
         assert_eq!(sc2, Some("global_stage"));
         assert!((m2.unwrap().win_rate - 0.5024).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hero_grade_syncs_with_high_elo_and_combo_rejects_low_sample_noise() {
+        use crate::sources::aramkit::{AramkitHeroAugmentProfile, AramkitHeroAugmentStat};
+        use crate::sources::hex101::HexAugmentCombo;
+
+        let mut catalog = HashMap::new();
+        for (id, name) in [
+            (1390u32, "超凡邪恶"),
+            (1030, "尤里卡"),
+            (3051, "蓝色屏障"),
+            (2100, "急速之追求"),
+        ] {
+            catalog.insert(
+                id,
+                AugmentCatalogItem {
+                    id,
+                    name: name.into(),
+                    name_en: String::new(),
+                    level: "kGold".into(),
+                    level_zh: "黄金".into(),
+                    tooltip: String::new(),
+                    icon_url: String::new(),
+                    small_icon_url: String::new(),
+                },
+            );
+        }
+        let hex = HexDataSnapshot {
+            catalog,
+            ..Default::default()
+        };
+        let dd = DDragonCatalog::default();
+        let bd = BigDataStageSnapshot::default();
+
+        // 101 says Super Evil (1390) is S #5, but hero high-Elo says B #48 (47.70%)
+        let mut hero_augment_stages = HashMap::new();
+        hero_augment_stages.insert(
+            1390,
+            AramkitHeroAugmentProfile {
+                augment_id: 1390,
+                all: Some(AramkitHeroAugmentStat {
+                    augment_id: 1390,
+                    rank: 48,
+                    tier: "B".into(),
+                    sample_count: 47_749,
+                    pick_rate: 0.113,
+                    win_rate: 0.4770,
+                }),
+                stages: [
+                    Some(StageAugmentMetric {
+                        stage: 1,
+                        rank: 48,
+                        tier: "B".into(),
+                        sample_count: 15_000,
+                        win_rate: 0.4770,
+                        pick_rate: 0.05,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+            },
+        );
+        hero_augment_stages.insert(
+            3051,
+            AramkitHeroAugmentProfile {
+                augment_id: 3051,
+                all: Some(AramkitHeroAugmentStat {
+                    augment_id: 3051,
+                    rank: 9,
+                    tier: "S".into(),
+                    sample_count: 15_304,
+                    pick_rate: 0.0348,
+                    win_rate: 0.5275,
+                }),
+                stages: [None, None, None, None],
+            },
+        );
+
+        let build = HexHeroBuildDetail {
+            champion_id: 45,
+            augments: vec![HexHeroAugmentPick {
+                augment_id: 1390,
+                rank: 5,
+                level: "kGold".into(),
+                tier: "S".into(),
+                pick_rate: 0.113,
+                grade: "S".into(),
+            }],
+            hero_augment_stages,
+            augment_combos: vec![
+                // 55-game noise combo on 2100 must be ignored
+                HexAugmentCombo {
+                    augment_ids: [1030, 2100],
+                    sample_count: 55,
+                    pick_rate: 0.0001,
+                    win_rate: 0.7455,
+                },
+                // Real 2944-game combo on 3051 (+7.1% lift over 52.75% single WR) must win
+                HexAugmentCombo {
+                    augment_ids: [1030, 3051],
+                    sample_count: 2944,
+                    pick_rate: 0.0067,
+                    win_rate: 0.5988,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut slots = resolve_ocr_slots(
+            ["超凡邪恶".into(), "蓝色屏障".into(), "急速之追求".into()],
+            &hex,
+            Some(&build),
+            &[],
+            None,
+            &[],
+            1,
+            &bd,
+            &dd,
+        );
+        // #1: No left-S / right-B conflict on Super Evil
+        assert_eq!(slots[0].hero_grade.as_deref(), Some("B"));
+        assert_eq!(slots[0].stage_tier.as_deref(), Some("B"));
+        assert_eq!(slots[0].hero_rank, Some(48));
+        assert!(!slots[0].synergy_reason.contains("本命 S"));
+
+        // #3: Apply combo boost with Eureka (1030) already picked
+        apply_dual_augment_combo_boost(&mut slots, &[1030], Some(&build), &hex);
+        assert!(
+            slots[2].combo_partner_name.is_none(),
+            "55-game noise combo must not annotate or promote"
+        );
+        assert_eq!(slots[1].combo_partner_name.as_deref(), Some("尤里卡"));
+        assert!(slots[1].is_best_pick);
+        assert_eq!(slots[1].verdict_label, "质变联动 · 首选");
     }
 }

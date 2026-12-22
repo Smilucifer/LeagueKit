@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod live;
 pub mod matches;
 pub mod timeline;

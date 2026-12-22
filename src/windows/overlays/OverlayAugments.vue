@@ -413,6 +413,21 @@ function goldTooltip(slot: OcrAugmentSlot): string {
                     >
                       {{ slot.globalValueTier }}
                     </span>
+                    <span
+                      v-if="
+                        (slot.personalGames ?? 0) >= 5 &&
+                        slot.personalWinRate != null &&
+                        (slot.personalWinRate >= 0.6 || slot.personalWinRate <= 0.4)
+                      "
+                      class="num shrink-0 whitespace-nowrap rounded border px-1.5 py-[2px] text-[10px] font-bold leading-none"
+                      :class="
+                        slot.personalWinRate >= 0.6
+                          ? 'border-[#34d399]/60 bg-[#0b3d2e]/90 text-[#6ee7b7]'
+                          : 'border-[#fb7185]/60 bg-[#4c1020]/90 text-[#fda4af]'
+                      "
+                    >
+                      我{{ slot.personalGames }}场{{ Math.round(slot.personalWinRate * 100) }}%
+                    </span>
                   </div>
                 </div>
               </div>

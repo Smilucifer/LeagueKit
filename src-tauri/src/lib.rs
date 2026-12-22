@@ -408,6 +408,44 @@ async fn get_personal_augment_audit(
 }
 
 #[tauri::command]
+async fn get_duo_chemistry_report(
+    state: State<'_, ManagedState>,
+    puuid: Option<String>,
+    queue_filter: Option<String>,
+) -> Result<lcu::analytics::DuoChemistryReport, String> {
+    let target_puuid = match puuid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => state
+            .0
+            .connection
+            .read()
+            .await
+            .summoner
+            .as_ref()
+            .map(|s| s.puuid.clone())
+            .unwrap_or_default(),
+    };
+    let qf = queue_filter
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "kiwi".to_string());
+    if target_puuid.is_empty() {
+        return Ok(lcu::analytics::DuoChemistryReport {
+            puuid: String::new(),
+            queue_filter: qf,
+            ..Default::default()
+        });
+    }
+    let storage = Arc::clone(&state.0.storage);
+    let catalog = Arc::clone(&*state.0.ddragon.read().await);
+    tokio::task::spawn_blocking(move || {
+        lcu::analytics::build_duo_chemistry_report(&storage, &catalog, &target_puuid, &qf)
+    })
+    .await
+    .map_err(|e| format!("车队化学反应计算任务异常: {e}"))
+}
+
+#[tauri::command]
 async fn get_patch_notes(
     state: State<'_, ManagedState>,
     force_refresh: Option<bool>,
@@ -964,6 +1002,7 @@ pub fn run() {
             get_ddragon_meta,
             get_hex_data,
             get_personal_augment_audit,
+            get_duo_chemistry_report,
             get_patch_notes,
             sync_player_matches,
             get_match_timeline,
