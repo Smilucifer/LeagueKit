@@ -7,6 +7,7 @@ import type {
   DDragonCatalog,
   HexDataSnapshot,
   ItemMeta,
+  MatchesAutoSyncedEvent,
   MatchTimelinePayload,
   PlayerMatchOverview,
   PlayerTab,
@@ -85,6 +86,9 @@ export const useMatchesStore = defineStore("matches", () => {
 
   let ddragonListenerBound = false;
   let hexListenerBound = false;
+  let autoSyncListenerBound = false;
+
+  const ALL_QUEUE_FILTERS: QueueFilter[] = ["kiwi", "ranked", "aram"];
 
   const activeTab = computed<PlayerTab | null>(() => {
     if (!activePuuid.value) return null;
@@ -531,6 +535,83 @@ export const useMatchesStore = defineStore("matches", () => {
     await syncPlayer(activePuuid.value, queueFilter.value, forceRefresh);
   }
 
+  async function reloadCachedOverview(
+    puuid: string,
+    queue: QueueFilter,
+    channelHint?: string
+  ) {
+    const key = puuid + ":" + queue;
+    if (loadingKeys.value[key] || loadingMoreKeys.value[key]) return;
+    const seq = (reqSeq[key] = (reqSeq[key] ?? 0) + 1);
+    try {
+      await Promise.all([ensureDDragon(), ensureHexData(false)]);
+      const limit = displayLimits.value[key] ?? 200;
+      const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
+        puuid,
+        queueFilter: queue,
+        forceRefresh: false,
+        cacheOnly: true,
+        channelHint: channelHint || null,
+        displayLimit: limit,
+      });
+      if (seq !== reqSeq[key]) return;
+      if (!tabs.value.some((t) => t.puuid === puuid)) return;
+      if (res) {
+        overviews.value[key] = markRaw(res);
+        triggerRef(overviews);
+        const firstMe = res.matches[0]?.me;
+        const tab = tabs.value.find((t) => t.puuid === puuid);
+        if (tab && firstMe) {
+          if (!tab.gameName && firstMe.gameName) tab.gameName = firstMe.gameName;
+          if (!tab.tagLine && firstMe.tagLine) tab.tagLine = firstMe.tagLine;
+        }
+      }
+    } catch {
+      // Pure silent auto-refresh: preserve existing overview without surfacing transient errors
+    }
+  }
+
+  function handleAutoSynced(ev: MatchesAutoSyncedEvent) {
+    if (!ev || !ev.puuid || ev.syncedNewMatches <= 0) return;
+    const hasTab = tabs.value.some((t) => t.puuid === ev.puuid);
+    if (!hasTab && activePuuid.value !== ev.puuid) return;
+
+    const queuesToReload = new Set<QueueFilter>();
+    if (ev.queueFilter === "all") {
+      for (const q of ALL_QUEUE_FILTERS) {
+        if (overviews.value[ev.puuid + ":" + q]) {
+          queuesToReload.add(q);
+        }
+      }
+      if (activePuuid.value === ev.puuid) {
+        queuesToReload.add(queueFilter.value);
+      }
+    } else if (
+      ev.queueFilter === "kiwi" ||
+      ev.queueFilter === "ranked" ||
+      ev.queueFilter === "aram"
+    ) {
+      if (
+        overviews.value[ev.puuid + ":" + ev.queueFilter] ||
+        (activePuuid.value === ev.puuid && queueFilter.value === ev.queueFilter)
+      ) {
+        queuesToReload.add(ev.queueFilter);
+      }
+    }
+
+    for (const q of queuesToReload) {
+      void reloadCachedOverview(ev.puuid, q, ev.channelUsed);
+    }
+  }
+
+  async function ensureAutoSyncListener() {
+    if (autoSyncListenerBound) return;
+    autoSyncListenerBound = true;
+    await safeListen<MatchesAutoSyncedEvent>("matches:auto-synced", (ev) => {
+      handleAutoSynced(ev);
+    });
+  }
+
   async function searchAndOpen(query: string): Promise<boolean> {
     const trimmed = query.trim();
     if (!trimmed) return false;
@@ -589,6 +670,7 @@ export const useMatchesStore = defineStore("matches", () => {
     searchError,
     ensureDDragon,
     ensureHexData,
+    ensureAutoSyncListener,
     loadMatchTimeline,
     championMeta,
     itemMeta,

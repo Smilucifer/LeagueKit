@@ -436,11 +436,14 @@ async fn get_patch_notes(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn sync_player_matches(
     state: State<'_, ManagedState>,
     puuid: String,
     queue_filter: String,
     force_refresh: Option<bool>,
+    cache_only: Option<bool>,
+    channel_hint: Option<String>,
     start_index: Option<usize>,
     pages: Option<usize>,
     display_limit: Option<usize>,
@@ -484,6 +487,8 @@ async fn sync_player_matches(
         is_self,
         &queue_filter,
         force_refresh.unwrap_or(false),
+        cache_only.unwrap_or(false),
+        channel_hint.as_deref(),
         start_index.unwrap_or(0),
         pages.unwrap_or(3),
         display_limit.unwrap_or(60),

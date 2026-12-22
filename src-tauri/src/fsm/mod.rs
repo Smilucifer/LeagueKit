@@ -40,6 +40,16 @@ pub struct OcrTriggerEvent {
     pub preview: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchesAutoSyncedEvent {
+    pub puuid: String,
+    pub queue_filter: String,
+    pub synced_new_matches: usize,
+    pub channel_used: String,
+    pub timestamp_ms: u64,
+}
+
 pub struct AppRuntimeState {
     pub connection: RwLock<ConnectionSnapshot>,
     pub lcu_creds: RwLock<Option<LcuCredentials>>,
@@ -68,6 +78,7 @@ pub struct AppRuntimeState {
     pub last_death_audit_bits: AtomicU64,
     pub live_sync_gen: AtomicU64,
     pub session_gen: AtomicU64,
+    pub post_game_sync_gen: AtomicU64,
     pub lcu_http: Client,
     pub sgp_http: Client,
     pub live_http: Client,
@@ -126,6 +137,7 @@ impl AppRuntimeState {
             last_death_audit_bits: AtomicU64::new(0),
             live_sync_gen: AtomicU64::new(0),
             session_gen: AtomicU64::new(0),
+            post_game_sync_gen: AtomicU64::new(0),
             lcu_http,
             sgp_http,
             live_http,
@@ -973,6 +985,208 @@ fn update_tray_window_mode_advisory(app: &AppHandle, install_dir: Option<&std::p
     }
 }
 
+const POST_GAME_CONTEXT_MAX_AGE_MS: u64 = 3 * 60 * 60 * 1000;
+const POST_GAME_SYNC_DELAYS_SECS: [u64; 4] = [4, 6, 10, 15];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveMatchContext {
+    puuid: Option<String>,
+    queue_id: Option<i64>,
+    last_seen_in_progress_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostGameSyncAction {
+    None,
+    CancelPending,
+    TriggerSync(ActiveMatchContext),
+}
+
+/// Pure phase tracker ensuring each completed `InProgress` match triggers at most one
+/// post-game match-history sync even across `WaitingForStats -> EndOfGame -> Lobby` cascades.
+#[derive(Debug, Default)]
+struct PostGameSyncTracker {
+    active_match: Option<ActiveMatchContext>,
+}
+
+impl PostGameSyncTracker {
+    fn observe(
+        &mut self,
+        phase: &GameflowPhase,
+        puuid: Option<&str>,
+        queue_id: Option<i64>,
+        now_ms: u64,
+    ) -> PostGameSyncAction {
+        let clean_puuid = puuid.map(str::trim).filter(|s| !s.is_empty());
+
+        match phase {
+            GameflowPhase::InProgress => {
+                let was_active = self.active_match.is_some();
+                match self.active_match.as_mut() {
+                    Some(ctx) => {
+                        if let Some(p) = clean_puuid {
+                            if ctx.puuid.as_deref() != Some(p) {
+                                ctx.puuid = Some(p.to_owned());
+                            }
+                        }
+                        if queue_id.is_some() {
+                            ctx.queue_id = queue_id;
+                        }
+                        ctx.last_seen_in_progress_ms = now_ms;
+                    }
+                    None => {
+                        self.active_match = Some(ActiveMatchContext {
+                            puuid: clean_puuid.map(ToOwned::to_owned),
+                            queue_id,
+                            last_seen_in_progress_ms: now_ms,
+                        });
+                    }
+                }
+                if was_active {
+                    PostGameSyncAction::None
+                } else {
+                    PostGameSyncAction::CancelPending
+                }
+            }
+            GameflowPhase::WaitingForStats
+            | GameflowPhase::EndOfGame
+            | GameflowPhase::Lobby
+            | GameflowPhase::None
+            | GameflowPhase::Matchmaking
+            | GameflowPhase::ReadyCheck => {
+                let Some(mut ctx) = self.active_match.take() else {
+                    return PostGameSyncAction::None;
+                };
+                if now_ms.saturating_sub(ctx.last_seen_in_progress_ms) > POST_GAME_CONTEXT_MAX_AGE_MS
+                {
+                    return PostGameSyncAction::None;
+                }
+                if ctx.puuid.is_none() {
+                    if let Some(p) = clean_puuid {
+                        ctx.puuid = Some(p.to_owned());
+                    }
+                }
+                if ctx.queue_id.is_none() && queue_id.is_some() {
+                    ctx.queue_id = queue_id;
+                }
+                PostGameSyncAction::TriggerSync(ctx)
+            }
+            GameflowPhase::ChampSelect => {
+                // Entering a brand-new champ select clears any stale unconsumed match context
+                // without aborting an already-running background post-game sync from the prior game.
+                self.active_match = None;
+                PostGameSyncAction::None
+            }
+            GameflowPhase::Disconnected | GameflowPhase::Unknown => {
+                // Preserve context across brief client hiccups / reconnects.
+                PostGameSyncAction::None
+            }
+        }
+    }
+}
+
+fn spawn_post_game_match_sync(
+    app: AppHandle,
+    state: Arc<AppRuntimeState>,
+    ctx: ActiveMatchContext,
+) {
+    let my_gen = state
+        .post_game_sync_gen
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    let primary_filter = lcu::matches::queue_filter_for_queue_id(ctx.queue_id);
+
+    tauri::async_runtime::spawn(async move {
+        let mut target_puuid = ctx.puuid;
+        let total_attempts = POST_GAME_SYNC_DELAYS_SECS.len();
+
+        for (idx, delay_secs) in POST_GAME_SYNC_DELAYS_SECS.iter().enumerate() {
+            tokio::time::sleep(Duration::from_secs(*delay_secs)).await;
+            if state.post_game_sync_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+
+            if target_puuid.is_none() {
+                let conn = state.connection.read().await;
+                if let Some(ref s) = conn.summoner {
+                    if !s.puuid.trim().is_empty() {
+                        target_puuid = Some(s.puuid.clone());
+                    }
+                }
+            }
+            let Some(ref puuid) = target_puuid else {
+                continue;
+            };
+            let Some(creds) = state.resolve_lcu_creds().await else {
+                continue;
+            };
+
+            // On the final fallback attempt, broaden to "all" if the primary queue tag found nothing
+            // so newly introduced or misreported queue IDs are still captured.
+            let attempt_filter = if idx + 1 == total_attempts && primary_filter != "all" {
+                "all"
+            } else {
+                primary_filter
+            };
+
+            match lcu::matches::sync_latest_matches_to_storage(
+                &state.lcu_http,
+                &state.sgp_http,
+                &state.sgp_cursors,
+                &creds,
+                &state.storage,
+                puuid,
+                attempt_filter,
+            )
+            .await
+            {
+                Ok((synced_new_matches, channel_used)) => {
+                    if state.post_game_sync_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    if synced_new_matches > 0 {
+                        tracing::info!(
+                            "Post-game auto-sync stored {} new match(es) for {} (filter={}, channel={}, attempt={}/{})",
+                            synced_new_matches,
+                            puuid,
+                            attempt_filter,
+                            channel_used,
+                            idx + 1,
+                            total_attempts
+                        );
+                        let _ = app.emit(
+                            "matches:auto-synced",
+                            MatchesAutoSyncedEvent {
+                                puuid: puuid.clone(),
+                                queue_filter: attempt_filter.to_string(),
+                                synced_new_matches,
+                                channel_used,
+                                timestamp_ms: lcu::now_ms(),
+                            },
+                        );
+                        return;
+                    }
+                    tracing::debug!(
+                        "Post-game auto-sync attempt {}/{} found 0 new matches (filter={}), will retry if remaining",
+                        idx + 1,
+                        total_attempts,
+                        attempt_filter
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "Post-game auto-sync attempt {}/{} failed (filter={}): {}",
+                        idx + 1,
+                        total_attempts,
+                        attempt_filter,
+                        e
+                    );
+                }
+            }
+        }
+    });
+}
+
 /// Background LCU WebSocket + 6-window FSM + global hotkey coordinator:
 /// - LCU WAMP WebSocket drives instant phase/session transitions, with automatic HTTP fallback.
 /// - Main window uses 3-second disconnect debounce to avoid UI flicker on WeGame restarts.
@@ -1002,6 +1216,7 @@ pub fn spawn_fsm_loop(
         let mut force_http_refresh = true;
         let mut last_ok_snap: Option<ConnectionSnapshot> = None;
         let mut tracker = OverlaySyncTracker::default();
+        let mut post_game_tracker = PostGameSyncTracker::default();
         let mut was_preview = false;
         let mut last_live_phase = GameflowPhase::Disconnected;
         let mut last_champ_select_refresh_at: Option<Instant> = None;
@@ -1297,6 +1512,20 @@ pub fn spawn_fsm_loop(
             } else {
                 effective_snap.phase.clone()
             };
+            match post_game_tracker.observe(
+                &current_live_phase,
+                effective_snap.summoner.as_ref().map(|s| s.puuid.as_str()),
+                effective_snap.queue_id,
+                lcu::now_ms(),
+            ) {
+                PostGameSyncAction::CancelPending => {
+                    state.post_game_sync_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                PostGameSyncAction::TriggerSync(ctx) => {
+                    spawn_post_game_match_sync(app.clone(), Arc::clone(&state), ctx);
+                }
+                PostGameSyncAction::None => {}
+            }
             if current_live_phase != last_live_phase {
                 last_live_phase = current_live_phase.clone();
                 match current_live_phase {
@@ -1783,4 +2012,105 @@ pub fn spawn_fsm_loop(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_game_tracker_triggers_once_per_completed_match() {
+        let mut tracker = PostGameSyncTracker::default();
+
+        // Lobby / ChampSelect without entering InProgress never triggers
+        assert_eq!(
+            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), 1000),
+            PostGameSyncAction::None
+        );
+        assert_eq!(
+            tracker.observe(&GameflowPhase::ChampSelect, Some("me"), Some(2400), 2000),
+            PostGameSyncAction::None
+        );
+        assert_eq!(
+            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), 3000),
+            PostGameSyncAction::None
+        );
+
+        // Entering InProgress cancels any stale pending sync; subsequent InProgress ticks enrich context
+        assert_eq!(
+            tracker.observe(&GameflowPhase::InProgress, None, None, 10_000),
+            PostGameSyncAction::CancelPending
+        );
+        assert_eq!(
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(2400), 15_000),
+            PostGameSyncAction::None
+        );
+        // Transient None queue_id during InProgress must not wipe known queue_id
+        assert_eq!(
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), None, 20_000),
+            PostGameSyncAction::None
+        );
+
+        // Leaving InProgress into WaitingForStats triggers exactly once
+        assert_eq!(
+            tracker.observe(&GameflowPhase::WaitingForStats, Some("me"), None, 25_000),
+            PostGameSyncAction::TriggerSync(ActiveMatchContext {
+                puuid: Some("me".to_string()),
+                queue_id: Some(2400),
+                last_seen_in_progress_ms: 20_000,
+            })
+        );
+        // Subsequent EndOfGame -> Lobby -> Matchmaking must NOT re-trigger
+        assert_eq!(
+            tracker.observe(&GameflowPhase::EndOfGame, Some("me"), Some(2400), 28_000),
+            PostGameSyncAction::None
+        );
+        assert_eq!(
+            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), 32_000),
+            PostGameSyncAction::None
+        );
+        assert_eq!(
+            tracker.observe(&GameflowPhase::Matchmaking, Some("me"), Some(2400), 35_000),
+            PostGameSyncAction::None
+        );
+    }
+
+    #[test]
+    fn post_game_tracker_survives_disconnect_and_respects_expiry() {
+        let mut tracker = PostGameSyncTracker::default();
+        assert_eq!(
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(450), 1000),
+            PostGameSyncAction::CancelPending
+        );
+
+        // Disconnecting mid-game must NOT trigger sync and preserves context
+        assert_eq!(
+            tracker.observe(&GameflowPhase::Disconnected, None, None, 5000),
+            PostGameSyncAction::None
+        );
+        // Reconnecting directly into EndOfGame still triggers once
+        assert_eq!(
+            tracker.observe(&GameflowPhase::EndOfGame, Some("me"), None, 12_000),
+            PostGameSyncAction::TriggerSync(ActiveMatchContext {
+                puuid: Some("me".to_string()),
+                queue_id: Some(450),
+                last_seen_in_progress_ms: 1000,
+            })
+        );
+
+        // Expired context (> 3h) is silently dropped
+        assert_eq!(
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(420), 1000),
+            PostGameSyncAction::CancelPending
+        );
+        assert_eq!(
+            tracker.observe(
+                &GameflowPhase::Lobby,
+                Some("me"),
+                Some(420),
+                1000 + POST_GAME_CONTEXT_MAX_AGE_MS + 1,
+            ),
+            PostGameSyncAction::None
+        );
+    }
 }

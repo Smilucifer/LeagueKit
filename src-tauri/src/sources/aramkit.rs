@@ -20,6 +20,9 @@ const UA_CHROME: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const TTL_MS: u64 = 6 * 3600 * 1000;
 const MIN_STAGE_SAMPLES: u64 = 500;
+pub const MIN_HERO_STAGE_SAMPLES: u64 = 150;
+pub const MIN_HERO_ALL_SAMPLES: u64 = 250;
+const HERO_CACHE_SCHEMA_VERSION: u32 = 2;
 const MIN_VERSION_HIGH_MATCHES: u64 = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +130,72 @@ pub struct AramkitHeroArchetype {
     pub profiles: Vec<AramkitHeroBuildProfile>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitHeroAugmentStat {
+    pub augment_id: u32,
+    pub rank: u32,
+    pub tier: String,
+    pub sample_count: u64,
+    pub pick_rate: f64,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AramkitHeroAugmentProfile {
+    pub augment_id: u32,
+    pub all: Option<AramkitHeroAugmentStat>,
+    /// Index 0 = Stage 1, 1 = Stage 2, 2 = Stage 3, 3 = Stage 4
+    pub stages: [Option<StageAugmentMetric>; 4],
+}
+
+impl AramkitHeroAugmentProfile {
+    pub fn metric_for_round(&self, round: u8) -> Option<&StageAugmentMetric> {
+        let idx = (round.saturating_sub(1) as usize).min(3);
+        self.stages[idx].as_ref()
+    }
+
+    pub fn qualified_metric_for_round(&self, round: u8) -> Option<&StageAugmentMetric> {
+        self.metric_for_round(round)
+            .filter(|m| m.sample_count >= MIN_HERO_STAGE_SAMPLES)
+    }
+
+    pub fn stage1_win_rate(&self) -> Option<f64> {
+        self.stages[0]
+            .as_ref()
+            .filter(|m| m.sample_count >= MIN_HERO_STAGE_SAMPLES)
+            .map(|m| m.win_rate)
+    }
+
+    pub fn best_stage(&self) -> u8 {
+        let mut best_stage = 0u8;
+        let mut best_wr = -1.0f64;
+        for m in self.stages.iter().flatten() {
+            if m.sample_count >= MIN_HERO_STAGE_SAMPLES && m.win_rate > best_wr {
+                best_wr = m.win_rate;
+                best_stage = m.stage;
+            }
+        }
+        best_stage
+    }
+
+    pub fn qualified_all_as_metric(&self, round: u8) -> Option<StageAugmentMetric> {
+        let all = self.all.as_ref()?;
+        if all.sample_count < MIN_HERO_ALL_SAMPLES {
+            return None;
+        }
+        Some(StageAugmentMetric {
+            stage: round.clamp(1, 4),
+            rank: all.rank,
+            tier: all.tier.clone(),
+            sample_count: all.sample_count,
+            win_rate: all.win_rate,
+            pick_rate: all.pick_rate,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AramkitHeroHighElo {
@@ -134,10 +203,14 @@ pub struct AramkitHeroHighElo {
     pub version: String,
     pub data_date: String,
     pub fetched_at_ms: u64,
+    #[serde(default)]
+    pub schema_version: u32,
     pub skills: Vec<AramkitHeroSkill>,
     pub builds: Vec<AramkitHeroBuildProfile>,
     #[serde(default)]
     pub augment_combinations: Vec<AramkitAugmentCombo>,
+    #[serde(default)]
+    pub augment_stats: HashMap<u32, AramkitHeroAugmentProfile>,
     #[serde(default)]
     pub summoners: Vec<AramkitSummonerPair>,
     #[serde(default)]
@@ -596,14 +669,95 @@ pub fn parse_hero_high_elo(
         }
     }
 
+    let mut augment_stats: HashMap<u32, AramkitHeroAugmentProfile> = HashMap::new();
+    if let Some(aug_root) = raw.get("augments") {
+        if let Some(all_arr) = aug_root.get("all").and_then(|v| v.as_array()) {
+            for item in all_arr {
+                let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let Some(win_rate) = normalize_rate(item.get("winRate"), false) else {
+                    continue;
+                };
+                if id == 0 {
+                    continue;
+                }
+                let stat = AramkitHeroAugmentStat {
+                    augment_id: id,
+                    rank: item.get("rank").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    tier: item
+                        .get("tier")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    sample_count: item
+                        .get("sampleCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    pick_rate: normalize_rate(item.get("pickRate"), true).unwrap_or(0.0),
+                    win_rate,
+                };
+                let entry = augment_stats
+                    .entry(id)
+                    .or_insert_with(|| AramkitHeroAugmentProfile {
+                        augment_id: id,
+                        all: None,
+                        stages: [None, None, None, None],
+                    });
+                entry.all = Some(stat);
+            }
+        }
+        if let Some(stages_obj) = aug_root.get("stages").and_then(|v| v.as_object()) {
+            for stage_idx in 0..4usize {
+                let stage_num = (stage_idx + 1) as u8;
+                let key = stage_num.to_string();
+                let Some(rows) = stages_obj.get(&key).and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for item in rows {
+                    let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let Some(win_rate) = normalize_rate(item.get("winRate"), false) else {
+                        continue;
+                    };
+                    if id == 0 {
+                        continue;
+                    }
+                    let metric = StageAugmentMetric {
+                        stage: stage_num,
+                        rank: item.get("rank").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                        tier: item
+                            .get("tier")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        sample_count: item
+                            .get("sampleCount")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        win_rate,
+                        pick_rate: normalize_rate(item.get("pickRate"), true).unwrap_or(0.0),
+                    };
+                    let entry = augment_stats
+                        .entry(id)
+                        .or_insert_with(|| AramkitHeroAugmentProfile {
+                            augment_id: id,
+                            all: None,
+                            stages: [None, None, None, None],
+                        });
+                    entry.stages[stage_idx] = Some(metric);
+                }
+            }
+        }
+    }
+
     AramkitHeroHighElo {
         champion_id,
         version: version.to_string(),
         data_date: data_date.to_string(),
         fetched_at_ms: now_ms(),
+        schema_version: HERO_CACHE_SCHEMA_VERSION,
         skills,
         builds,
         augment_combinations,
+        augment_stats,
         summoners,
         archetypes: parsed_archetypes,
     }
@@ -763,6 +917,7 @@ pub async fn load_or_fetch_hero_high_elo(
         let expected_ver = fresh_manifest_version(now);
         if let Some(ref c) = cached {
             if (!c.detail.skills.is_empty() || !c.detail.builds.is_empty())
+                && c.detail.schema_version >= HERO_CACHE_SCHEMA_VERSION
                 && now.saturating_sub(c.fetched_at_ms) < TTL_MS
                 && cache_version_matches(&c.detail.version, expected_ver.as_deref())
             {
@@ -935,5 +1090,37 @@ mod tests {
         assert!(!cache_version_matches("16.23", Some("16.24")));
         assert!(cache_version_matches("16.23", None));
         assert!(cache_version_matches("16.23", Some("")));
+    }
+
+    #[test]
+    fn parses_hero_augment_all_and_stages_with_schema_version() {
+        let raw = serde_json::json!({
+            "augments": {
+                "all": [
+                    { "id": 1030, "rank": 3, "tier": "S", "sampleCount": 81320, "pickRate": 0.185, "winRate": 0.5341 },
+                    { "id": 1154, "rank": 77, "tier": "B", "sampleCount": 3973, "pickRate": 0.009, "winRate": 0.4709 }
+                ],
+                "stages": {
+                    "1": [
+                        { "id": 1030, "rank": 4, "tier": "S", "sampleCount": 21059, "pickRate": 0.0486, "winRate": 0.5418 },
+                        { "id": 1154, "rank": 53, "tier": "B", "sampleCount": 2147, "pickRate": 0.005, "winRate": 0.4774 }
+                    ],
+                    "2": [
+                        { "id": 1030, "rank": 1, "tier": "S", "sampleCount": 18691, "pickRate": 0.044, "winRate": 0.5459 }
+                    ]
+                }
+            }
+        });
+        let detail = parse_hero_high_elo(45, "16.24", "2026-12-20", &raw);
+        assert_eq!(detail.schema_version, HERO_CACHE_SCHEMA_VERSION);
+        let eureka = detail.augment_stats.get(&1030).expect("eureka");
+        assert_eq!(eureka.all.as_ref().unwrap().tier, "S");
+        assert!((eureka.qualified_metric_for_round(1).unwrap().win_rate - 0.5418).abs() < 1e-4);
+        assert_eq!(eureka.best_stage(), 2);
+
+        let spatula = detail.augment_stats.get(&1154).expect("spatula");
+        assert!((spatula.qualified_metric_for_round(1).unwrap().win_rate - 0.4774).abs() < 1e-4);
+        assert!(spatula.qualified_metric_for_round(3).is_none());
+        assert!((spatula.qualified_all_as_metric(3).unwrap().win_rate - 0.4709).abs() < 1e-4);
     }
 }

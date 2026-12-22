@@ -13,7 +13,9 @@ pub mod tactics;
 use crate::lcu::now_ms;
 use crate::ocr::tactics::LiveTeamTactics;
 use crate::overlay::{ScreenRect, SpecialBuildRule};
-use crate::sources::aramkit::BigDataStageSnapshot;
+use crate::sources::aramkit::{
+    AramkitHeroAugmentProfile, AugmentBigDataStages, BigDataStageSnapshot, StageAugmentMetric,
+};
 use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::{
     AugmentCatalogItem, HexAugmentRankRow, HexDataSnapshot, HexHeroAugmentPick, HexHeroBuildDetail,
@@ -120,11 +122,14 @@ pub struct OcrAugmentSlot {
     pub verdict_label: String,
     /// Highlighted as "★ 本局首选" when composite 101 + match-context score clearly wins
     pub is_best_pick: bool,
-    /// High-Elo big-data per-round stats (from 11M+ ARAM Mayhem matches, current stage)
+    /// High-Elo big-data per-round stats (prefers hero-specific stage -> hero all -> global stage)
     pub stage_win_rate: Option<f64>,
     pub stage_pick_rate: Option<f64>,
     pub stage_tier: Option<String>,
     pub stage_sample_count: u64,
+    /// Provenance of `stage_*`: "hero_stage" | "hero_all" | "global_stage"
+    #[serde(default)]
+    pub stage_scope: Option<String>,
     /// Deterministic local synergy explanation (never fabricated)
     pub synergy_reason: String,
     /// Special build-flow reminder if this augment matches a SpecialBuildRule (e.g. 装甲冲击 -> 多锁子甲)
@@ -1026,6 +1031,7 @@ fn empty_ocr_slots(raw_texts: &[String]) -> Vec<OcrAugmentSlot> {
             stage_pick_rate: None,
             stage_tier: None,
             stage_sample_count: 0,
+            stage_scope: None,
             synergy_reason: if raw.trim().is_empty() {
                 "未检测到强化名称".to_string()
             } else {
@@ -1146,6 +1152,29 @@ pub fn resolve_ocr_slots_n(
     )
 }
 
+/// Resolve the display & scoring stage metric for an augment with strict hero-first fallback:
+/// 1) Current hero × current round (`sample_count >= MIN_HERO_STAGE_SAMPLES`) -> `"hero_stage"`
+/// 2) Current hero × all rounds (`sample_count >= MIN_HERO_ALL_SAMPLES`) -> `"hero_all"`
+/// 3) Global all-champions × current round -> `"global_stage"`
+fn resolve_effective_stage_metric(
+    hero_stage_profile: Option<&AramkitHeroAugmentProfile>,
+    global_stage: Option<&AugmentBigDataStages>,
+    current_round: u8,
+) -> (Option<StageAugmentMetric>, Option<&'static str>) {
+    if let Some(hp) = hero_stage_profile {
+        if let Some(m) = hp.qualified_metric_for_round(current_round) {
+            return (Some(m.clone()), Some("hero_stage"));
+        }
+        if let Some(m) = hp.qualified_all_as_metric(current_round) {
+            return (Some(m), Some("hero_all"));
+        }
+    }
+    if let Some(m) = global_stage.and_then(|s| s.metric_for_round(current_round)) {
+        return (Some(m.clone()), Some("global_stage"));
+    }
+    (None, None)
+}
+
 /// Dual-channel slot assembler supporting Channel 2 official icon template overrides for any slot
 /// where primary text OCR missed or returned low confidence.
 #[allow(clippy::too_many_arguments)]
@@ -1222,8 +1251,10 @@ pub fn resolve_ocr_slots_with_overrides(
                 let g = global_map.get(&meta.id).copied();
                 let h = hero_map.get(&meta.id).copied();
                 let bd = big_data.by_augment.get(&meta.id);
-                let cur_stage = bd.and_then(|s| s.metric_for_round(current_round));
-                let eval = tactics::evaluate_augment_with_tactics(
+                let hero_bd = hero_build.and_then(|b| b.hero_augment_stages.get(&meta.id));
+                let (cur_stage, stage_scope) =
+                    resolve_effective_stage_metric(hero_bd, bd, current_round);
+                let eval = tactics::evaluate_augment_with_tactics_with_hero(
                     meta,
                     h,
                     owned_item_ids,
@@ -1231,17 +1262,31 @@ pub fn resolve_ocr_slots_with_overrides(
                     special_rules,
                     current_round,
                     bd,
+                    hero_bd,
                     ddragon,
                 );
 
-                // Prefer high-Elo stage win rate for ★ 本局首选 when available (n>=1000), fallback to 101 global WR
+                // Prefer hero-specific stage/all win rate (already sample-gated), then global stage WR (n>=1000),
+                // and finally 101 global WR.
+                let is_hero_scoped = matches!(stage_scope, Some("hero_stage" | "hero_all"));
                 let effective_wr_opt = cur_stage
-                    .filter(|m| m.sample_count >= 1000)
+                    .as_ref()
+                    .filter(|m| is_hero_scoped || m.sample_count >= 1000)
                     .map(|m| m.win_rate)
                     .or_else(|| g.map(|r| r.win_rate));
                 let effective_wr = effective_wr_opt.unwrap_or(0.50);
                 let wr_pts = (effective_wr - 0.50) * 100.0;
-                let hero_pts = match h.map(|r| r.grade.as_str()).unwrap_or("") {
+                let resolved_hero_grade = if is_hero_scoped {
+                    cur_stage
+                        .as_ref()
+                        .map(|m| m.tier.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| h.map(|r| r.grade.as_str()))
+                        .unwrap_or("")
+                } else {
+                    h.map(|r| r.grade.as_str()).unwrap_or("")
+                };
+                let hero_pts = match resolved_hero_grade {
                     "S" | "S+" => 7.0,
                     "A" => 3.5,
                     "B" => 1.0,
@@ -1279,10 +1324,14 @@ pub fn resolve_ocr_slots_with_overrides(
                     verdict: eval.verdict.to_string(),
                     verdict_label: eval.verdict_label.to_string(),
                     is_best_pick: false,
-                    stage_win_rate: cur_stage.map(|m| m.win_rate),
-                    stage_pick_rate: cur_stage.map(|m| m.pick_rate),
-                    stage_tier: cur_stage.map(|m| m.tier.clone()).filter(|s| !s.is_empty()),
-                    stage_sample_count: cur_stage.map(|m| m.sample_count).unwrap_or(0),
+                    stage_win_rate: cur_stage.as_ref().map(|m| m.win_rate),
+                    stage_pick_rate: cur_stage.as_ref().map(|m| m.pick_rate),
+                    stage_tier: cur_stage
+                        .as_ref()
+                        .map(|m| m.tier.clone())
+                        .filter(|s| !s.is_empty()),
+                    stage_sample_count: cur_stage.as_ref().map(|m| m.sample_count).unwrap_or(0),
+                    stage_scope: stage_scope.map(ToOwned::to_owned),
                     synergy_reason: eval.reason,
                     special_build_hint: eval.special_build_hint,
                     equivalent_gold: eq_gold,
@@ -1318,6 +1367,7 @@ pub fn resolve_ocr_slots_with_overrides(
                     stage_pick_rate: None,
                     stage_tier: None,
                     stage_sample_count: 0,
+                    stage_scope: None,
                     synergy_reason: if raw.trim().is_empty() {
                         "未检测到强化名称（请确认处于无边框模式且强化卡片已弹出）".to_string()
                     } else {
@@ -2601,6 +2651,7 @@ mod tests {
             stage_pick_rate: None,
             stage_tier: None,
             stage_sample_count: 0,
+            stage_scope: None,
             synergy_reason: String::new(),
             special_build_hint: None,
             equivalent_gold: 0,
@@ -2987,5 +3038,246 @@ mod tests {
         assert_eq!(slots[0].verdict_label, "质变联动 · 首选");
         assert!(!slots[1].is_best_pick);
         assert!(slots[1].combo_partner_name.is_none());
+    }
+
+    #[test]
+    fn hero_specific_stage_stats_override_global_for_veigar_eureka_vs_spatula() {
+        use crate::sources::aramkit::{AramkitHeroAugmentProfile, AramkitHeroAugmentStat};
+
+        let mut catalog = HashMap::new();
+        catalog.insert(
+            1030,
+            AugmentCatalogItem {
+                id: 1030,
+                name: "尤里卡".into(),
+                name_en: "ARAM_Eureka".into(),
+                level: "kPrismatic".into(),
+                level_zh: "棱彩".into(),
+                tooltip: "获得相当于法术强度的技能急速。".into(),
+                icon_url: String::new(),
+                small_icon_url: String::new(),
+            },
+        );
+        catalog.insert(
+            1154,
+            AugmentCatalogItem {
+                id: 1154,
+                name: "海牛阿福的勇士".into(),
+                name_en: "ARAM_Quest_UrfsChampion".into(),
+                level: "kPrismatic".into(),
+                level_zh: "棱彩".into(),
+                tooltip: "任务：参与击杀次。奖励：金铲铲".into(),
+                icon_url: String::new(),
+                small_icon_url: String::new(),
+            },
+        );
+        let hex = HexDataSnapshot {
+            catalog,
+            ..Default::default()
+        };
+        let dd = DDragonCatalog::default();
+
+        // Global Stage 1 (inverted vs Veigar: Spatula 51.57% > Eureka 50.24%)
+        let mut by_augment = HashMap::new();
+        by_augment.insert(
+            1030,
+            AugmentBigDataStages {
+                augment_id: 1030,
+                stages: [
+                    Some(StageAugmentMetric {
+                        stage: 1,
+                        rank: 81,
+                        tier: "B".into(),
+                        sample_count: 520_293,
+                        win_rate: 0.5024,
+                        pick_rate: 0.0129,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+                early_pick_share: 0.47,
+                best_stage: 3,
+            },
+        );
+        by_augment.insert(
+            1154,
+            AugmentBigDataStages {
+                augment_id: 1154,
+                stages: [
+                    Some(StageAugmentMetric {
+                        stage: 1,
+                        rank: 46,
+                        tier: "A".into(),
+                        sample_count: 314_974,
+                        win_rate: 0.5157,
+                        pick_rate: 0.0078,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+                early_pick_share: 1.0,
+                best_stage: 1,
+            },
+        );
+        let bd = BigDataStageSnapshot {
+            by_augment,
+            ..Default::default()
+        };
+
+        // Veigar-specific Stage 1 (true reality: Eureka 54.18% S >> Spatula 47.74% B)
+        let mut hero_augment_stages = HashMap::new();
+        hero_augment_stages.insert(
+            1030,
+            AramkitHeroAugmentProfile {
+                augment_id: 1030,
+                all: Some(AramkitHeroAugmentStat {
+                    augment_id: 1030,
+                    rank: 3,
+                    tier: "S".into(),
+                    sample_count: 81_320,
+                    pick_rate: 0.185,
+                    win_rate: 0.5341,
+                }),
+                stages: [
+                    Some(StageAugmentMetric {
+                        stage: 1,
+                        rank: 4,
+                        tier: "S".into(),
+                        sample_count: 21_059,
+                        win_rate: 0.5418,
+                        pick_rate: 0.0486,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+            },
+        );
+        hero_augment_stages.insert(
+            1154,
+            AramkitHeroAugmentProfile {
+                augment_id: 1154,
+                all: Some(AramkitHeroAugmentStat {
+                    augment_id: 1154,
+                    rank: 77,
+                    tier: "B".into(),
+                    sample_count: 3_973,
+                    pick_rate: 0.009,
+                    win_rate: 0.4709,
+                }),
+                stages: [
+                    Some(StageAugmentMetric {
+                        stage: 1,
+                        rank: 53,
+                        tier: "B".into(),
+                        sample_count: 2_147,
+                        win_rate: 0.4774,
+                        pick_rate: 0.005,
+                    }),
+                    None,
+                    None,
+                    None,
+                ],
+            },
+        );
+        let veigar_build = HexHeroBuildDetail {
+            champion_id: 45,
+            hero_augment_stages,
+            ..Default::default()
+        };
+
+        let slots = resolve_ocr_slots(
+            ["尤里卡".into(), "海牛阿福的勇士".into(), String::new()],
+            &hex,
+            Some(&veigar_build),
+            &[],
+            None,
+            &[],
+            1,
+            &bd,
+            &dd,
+        );
+        assert_eq!(slots[0].stage_scope.as_deref(), Some("hero_stage"));
+        assert_eq!(slots[1].stage_scope.as_deref(), Some("hero_stage"));
+        assert!((slots[0].stage_win_rate.unwrap() - 0.5418).abs() < 1e-4);
+        assert!((slots[1].stage_win_rate.unwrap() - 0.4774).abs() < 1e-4);
+        assert!(slots[0].stage_win_rate.unwrap() > slots[1].stage_win_rate.unwrap());
+        assert_eq!(slots[0].stage_tier.as_deref(), Some("S"));
+        assert_eq!(slots[1].stage_tier.as_deref(), Some("B"));
+        assert!(slots[0].is_best_pick);
+        assert!(!slots[1].is_best_pick);
+        assert!(!slots[1].synergy_reason.contains("第1轮抓成长/节奏收益最高"));
+    }
+
+    #[test]
+    fn stage_metric_falls_back_from_hero_stage_to_hero_all_to_global() {
+        use crate::sources::aramkit::{AramkitHeroAugmentProfile, AramkitHeroAugmentStat};
+
+        let global = AugmentBigDataStages {
+            augment_id: 1030,
+            stages: [
+                Some(StageAugmentMetric {
+                    stage: 1,
+                    rank: 81,
+                    tier: "B".into(),
+                    sample_count: 500_000,
+                    win_rate: 0.5024,
+                    pick_rate: 0.012,
+                }),
+                None,
+                None,
+                None,
+            ],
+            early_pick_share: 0.5,
+            best_stage: 1,
+        };
+
+        // Case 1: hero stage has low samples (80 < 150), hero all has enough (320 >= 250) -> hero_all
+        let low_stage_profile = AramkitHeroAugmentProfile {
+            augment_id: 1030,
+            all: Some(AramkitHeroAugmentStat {
+                augment_id: 1030,
+                rank: 5,
+                tier: "S".into(),
+                sample_count: 320,
+                pick_rate: 0.05,
+                win_rate: 0.551,
+            }),
+            stages: [
+                Some(StageAugmentMetric {
+                    stage: 1,
+                    rank: 10,
+                    tier: "A".into(),
+                    sample_count: 80,
+                    win_rate: 0.60,
+                    pick_rate: 0.02,
+                }),
+                None,
+                None,
+                None,
+            ],
+        };
+        let (m1, sc1) = resolve_effective_stage_metric(Some(&low_stage_profile), Some(&global), 1);
+        assert_eq!(sc1, Some("hero_all"));
+        assert!((m1.unwrap().win_rate - 0.551).abs() < 1e-4);
+
+        // Case 2: both hero stage and hero all below thresholds -> global_stage
+        let tiny_profile = AramkitHeroAugmentProfile {
+            augment_id: 1030,
+            all: Some(AramkitHeroAugmentStat {
+                augment_id: 1030,
+                rank: 5,
+                tier: "S".into(),
+                sample_count: 120,
+                pick_rate: 0.05,
+                win_rate: 0.59,
+            }),
+            stages: [None, None, None, None],
+        };
+        let (m2, sc2) = resolve_effective_stage_metric(Some(&tiny_profile), Some(&global), 1);
+        assert_eq!(sc2, Some("global_stage"));
+        assert!((m2.unwrap().win_rate - 0.5024).abs() < 1e-4);
     }
 }

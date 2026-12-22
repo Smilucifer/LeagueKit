@@ -20,6 +20,7 @@ onMounted(() => {
   void liveStore.bootstrap();
   if (props.surface === "main") {
     void store.bootstrap();
+    void matchesStore.ensureAutoSyncListener();
   } else {
     // Only preload DDragon / HexData on overlay WebViews that actually render them
     if (

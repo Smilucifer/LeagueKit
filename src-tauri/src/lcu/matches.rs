@@ -1831,6 +1831,94 @@ fn compute_recent_profile_stats(
 /// Synchronize matches for puuid using SGP Primary (per-tag continuous pagination cursors) + LCU Automatic Fallback,
 /// persist atomically in SQLite, score with independent Scoring Engine v3, and compute 30-game stats & Haidou MMR.
 #[allow(clippy::too_many_arguments)]
+/// Lightweight post-game incremental sync: fetches only the newest page (SGP primary,
+/// LCU fallback) and upserts into SQLite without computing full scoring or MMR anchors.
+/// Returns `(synced_new_matches, channel_used)`.
+pub async fn sync_latest_matches_to_storage(
+    lcu_http: &Client,
+    sgp_http: &Client,
+    sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
+    creds: &LcuCredentials,
+    storage: &MatchStorage,
+    puuid: &str,
+    queue_filter: &str,
+) -> Result<(usize, String), String> {
+    if puuid.trim().is_empty() {
+        return Ok((0, "sqlite-cache".to_string()));
+    }
+
+    let mut synced_new_matches = 0usize;
+    let mut sgp_err: Option<String> = None;
+
+    if let Some((sgp_host, sgp_token, _platform_id)) = fetch_sgp_context(lcu_http, creds).await {
+        match fetch_via_sgp(
+            sgp_http,
+            sgp_cursors,
+            sgp_host,
+            &sgp_token,
+            storage,
+            puuid,
+            queue_filter,
+            SgpFetchOptions {
+                start_index: 0,
+                max_pages: 1,
+                stop_on_known_page: false,
+            },
+        )
+        .await
+        {
+            Ok((games, _)) => {
+                let ts = now_ms() as i64;
+                for g in &games {
+                    match storage.upsert_match(g, ts) {
+                        Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
+                            synced_new_matches += 1;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                "post-game upsert_match failed for SGP game {}: {e}",
+                                g.game_id
+                            );
+                        }
+                    }
+                }
+                return Ok((synced_new_matches, "sgp".to_string()));
+            }
+            Err(e) => {
+                tracing::debug!("Post-game SGP sync unavailable, falling back to LCU: {e}");
+                sgp_err = Some(e);
+            }
+        }
+    }
+
+    match fetch_via_lcu_fallback(lcu_http, creds, storage, puuid).await {
+        Ok(games) => {
+            let ts = now_ms() as i64;
+            for g in &games {
+                match storage.upsert_match(g, ts) {
+                    Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
+                        synced_new_matches += 1;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "post-game upsert_match failed for LCU game {}: {e}",
+                            g.game_id
+                        );
+                    }
+                }
+            }
+            Ok((synced_new_matches, "lcu-fallback".to_string()))
+        }
+        Err(e) => Err(match sgp_err {
+            Some(se) => format!("SGP: {se}; LCU: {e}"),
+            None => e,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn sync_and_score_player(
     lcu_http: &Client,
     sgp_http: &Client,
@@ -1843,11 +1931,20 @@ pub async fn sync_and_score_player(
     is_self: bool,
     queue_filter: &str,
     force_refresh: bool,
+    cache_only: bool,
+    channel_hint: Option<&str>,
     start_index: usize,
     pages: usize,
     display_limit: usize,
 ) -> Result<PlayerMatchOverview, String> {
-    let mut channel_used = "sqlite-cache".to_string();
+    let mut channel_used = if cache_only {
+        channel_hint
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or("sqlite-cache")
+            .to_string()
+    } else {
+        "sqlite-cache".to_string()
+    };
     let mut channel_notice: Option<String> = None;
     let mut synced_new_matches = 0usize;
     let mut can_load_more = false;
@@ -1859,7 +1956,7 @@ pub async fn sync_and_score_player(
     let read_limit = want_limit.max(40);
 
     if let Some(c) = creds {
-        if force_refresh || start_index > 0 || existing_count < 40 {
+        if !cache_only && (force_refresh || start_index > 0 || existing_count < 40) {
             let mut sgp_ok = false;
             if let Some((sgp_host, sgp_token, _platform_id)) = fetch_sgp_context(lcu_http, c).await {
                 match fetch_via_sgp(
@@ -2648,5 +2745,16 @@ mod tests {
         );
         assert!(est_loss.performance_delta < 0);
         assert!(est_loss.estimated_score.unwrap() < est_win.estimated_score.unwrap());
+    }
+
+    #[test]
+    fn queue_filter_for_queue_id_maps_known_and_unknown_queues() {
+        assert_eq!(queue_filter_for_queue_id(Some(2400)), "kiwi");
+        assert_eq!(queue_filter_for_queue_id(Some(3270)), "kiwi");
+        assert_eq!(queue_filter_for_queue_id(Some(420)), "ranked");
+        assert_eq!(queue_filter_for_queue_id(Some(440)), "ranked");
+        assert_eq!(queue_filter_for_queue_id(Some(450)), "aram");
+        assert_eq!(queue_filter_for_queue_id(Some(430)), "all");
+        assert_eq!(queue_filter_for_queue_id(None), "all");
     }
 }

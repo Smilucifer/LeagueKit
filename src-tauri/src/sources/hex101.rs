@@ -194,6 +194,8 @@ pub struct HexHeroBuildDetail {
     #[serde(default)]
     pub augment_combos: Vec<HexAugmentCombo>,
     #[serde(default)]
+    pub hero_augment_stages: HashMap<u32, crate::sources::aramkit::AramkitHeroAugmentProfile>,
+    #[serde(default)]
     pub summoners: Vec<HexSummonerPair>,
     #[serde(default)]
     pub build_archetypes: Vec<HexBuildArchetype>,
@@ -1034,6 +1036,7 @@ pub fn parse_hero_build_detail(root: &Value, champion_id: i64) -> HexHeroBuildDe
         ),
         guide: None,
         augment_combos: Vec::new(),
+        hero_augment_stages: HashMap::new(),
         summoners: Vec::new(),
         build_archetypes: Vec::new(),
         notice: None,

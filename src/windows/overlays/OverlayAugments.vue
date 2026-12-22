@@ -465,7 +465,15 @@ function goldTooltip(slot: OcrAugmentSlot): string {
                     {{ slot.globalWinRate !== null ? (slot.globalWinRate * 100).toFixed(1) + "%" : "—" }}
                   </div>
                   <div class="mt-0.5 text-[10px] font-semibold text-[#94a3b8]">
-                    {{ slot.stageWinRate !== null ? `R${displayRound} 高分` : "全局胜率" }}
+                    {{
+                      slot.stageWinRate !== null
+                        ? slot.stageScope === "hero_stage"
+                          ? `R${displayRound} 本英雄`
+                          : slot.stageScope === "hero_all"
+                            ? "本英雄高分"
+                            : `R${displayRound} 全局`
+                        : "全局胜率"
+                    }}
                   </div>
                 </div>
               </div>

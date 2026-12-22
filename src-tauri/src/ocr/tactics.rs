@@ -6,7 +6,9 @@
 
 use crate::lcu::live::LiveClientPlayerState;
 use crate::overlay::SpecialBuildRule;
-use crate::sources::aramkit::AugmentBigDataStages;
+use crate::sources::aramkit::{
+    AramkitHeroAugmentProfile, AugmentBigDataStages, MIN_HERO_STAGE_SAMPLES,
+};
 use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::{
     AugmentCatalogItem, HexDataSnapshot, HexHeroAugmentPick,
@@ -807,6 +809,34 @@ pub fn evaluate_augment_with_tactics(
     stage_stats: Option<&AugmentBigDataStages>,
     ddragon: &DDragonCatalog,
 ) -> AugmentTacticalEval {
+    evaluate_augment_with_tactics_with_hero(
+        meta,
+        hero_pick,
+        owned_item_ids,
+        tactics,
+        special_rules,
+        current_round,
+        stage_stats,
+        None,
+        ddragon,
+    )
+}
+
+/// Hero-aware variant of `evaluate_augment_with_tactics`: prefers per-champion per-stage win rates
+/// (gated by `MIN_HERO_STAGE_SAMPLES`) for strength/timing verdicts while keeping global million-game
+/// stage stats for structural early-skew/availability signals.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_augment_with_tactics_with_hero(
+    meta: &AugmentCatalogItem,
+    hero_pick: Option<&HexHeroAugmentPick>,
+    owned_item_ids: &[u32],
+    tactics: Option<&LiveTeamTactics>,
+    special_rules: &[SpecialBuildRule],
+    current_round: u8,
+    stage_stats: Option<&AugmentBigDataStages>,
+    hero_stage_stats: Option<&AramkitHeroAugmentProfile>,
+    ddragon: &DDragonCatalog,
+) -> AugmentTacticalEval {
     let tip = &meta.tooltip;
     let combined = format!("{} {}", meta.name, tip);
 
@@ -991,11 +1021,20 @@ pub fn evaluate_augment_with_tactics(
         .count();
 
     let stage_ref = current_round.min(4);
-    let cur_stage = stage_stats.and_then(|s| s.metric_for_round(current_round));
-    let s1_wr = stage_stats.and_then(|s| s.stage1_win_rate());
-    let wr_drop_vs_r1 = match (s1_wr, cur_stage) {
-        (Some(w1), Some(cm)) if cm.sample_count >= 500 => Some(w1 - cm.win_rate),
-        _ => None,
+    let hero_cur_stage = hero_stage_stats.and_then(|s| s.qualified_metric_for_round(current_round));
+    let global_cur_stage = stage_stats.and_then(|s| s.metric_for_round(current_round));
+    let using_hero_stage = hero_cur_stage.is_some();
+    let cur_stage = hero_cur_stage.or(global_cur_stage);
+
+    let hero_s1_wr = hero_stage_stats.and_then(|s| s.stage1_win_rate());
+    let global_s1_wr = stage_stats.and_then(|s| s.stage1_win_rate());
+    let s1_wr = hero_s1_wr.or(global_s1_wr);
+    let wr_drop_vs_r1 = match (hero_s1_wr, hero_cur_stage) {
+        (Some(w1), Some(cm)) => Some(w1 - cm.win_rate),
+        _ => match (global_s1_wr, global_cur_stage) {
+            (Some(w1), Some(cm)) if cm.sample_count >= 500 => Some(w1 - cm.win_rate),
+            _ => None,
+        },
     };
     let bigdata_late_absent = stage_stats
         .map(|s| s.has_early_data() && s.metric_for_round(current_round).is_none())
@@ -1004,8 +1043,17 @@ pub fn evaluate_augment_with_tactics(
         .map(|s| s.has_early_data() && s.early_pick_share >= 0.80)
         .unwrap_or(false);
     // When big-data proves strong & high-sample late-stage performance, do not let generic keywords override it
+    let min_healthy_samples = if using_hero_stage {
+        MIN_HERO_STAGE_SAMPLES
+    } else {
+        1000
+    };
     let bigdata_late_healthy = cur_stage
-        .map(|cm| cm.sample_count >= 1000 && cm.win_rate >= 0.495 && wr_drop_vs_r1.unwrap_or(0.0) < 0.025)
+        .map(|cm| {
+            cm.sample_count >= min_healthy_samples
+                && cm.win_rate >= 0.495
+                && wr_drop_vs_r1.unwrap_or(0.0) < 0.025
+        })
         .unwrap_or(false);
     let semantic_early_scaling = (combined.contains("任务：")
         && (combined.contains("层") || combined.contains("击杀") || combined.contains("心之钢")))
@@ -1055,19 +1103,29 @@ pub fn evaluate_augment_with_tactics(
             );
         }
     } else if current_round == 1 {
-        let s1_strong = stage_stats
-            .map(|s| {
-                s.best_stage == 1
-                    && s.stages[0]
-                        .as_ref()
-                        .map(|m| m.sample_count >= 500 && (m.tier == "S" || m.win_rate >= 0.54))
-                        .unwrap_or(false)
-            })
+        let hero_s1_strong = hero_stage_stats
+            .and_then(|s| s.qualified_metric_for_round(1))
+            .map(|m| m.tier == "S" || m.win_rate >= 0.54)
             .unwrap_or(false);
+        let global_s1_strong = hero_s1_wr.is_none()
+            && stage_stats
+                .map(|s| {
+                    s.best_stage == 1
+                        && s.stages[0]
+                            .as_ref()
+                            .map(|m| m.sample_count >= 500 && (m.tier == "S" || m.win_rate >= 0.54))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
         let s1_not_weak = s1_wr.map(|w| w >= 0.49).unwrap_or(true);
-        if s1_strong {
+        if hero_s1_strong {
             bonus += 4.0;
-            if let Some(w1) = s1_wr {
+            if let Some(w1) = hero_s1_wr {
+                reasons.push(format!("本英雄R1强势 ({:.1}%)", w1 * 100.0));
+            }
+        } else if global_s1_strong {
+            bonus += 4.0;
+            if let Some(w1) = global_s1_wr {
                 reasons.push(format!("高分段R1强势 ({:.1}%)", w1 * 100.0));
             }
         } else if s1_not_weak && (bigdata_early_skew || semantic_early_scaling || is_armor_crash) {

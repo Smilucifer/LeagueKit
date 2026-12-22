@@ -355,6 +355,9 @@ pub fn enrich_hero_build(
                 .then_with(|| b.sample_count.cmp(&a.sample_count))
         });
         detail.augment_combos = combos;
+        if !he.augment_stats.is_empty() {
+            detail.hero_augment_stages = he.augment_stats.clone();
+        }
 
         let mut sums: Vec<HexSummonerPair> = he
             .summoners

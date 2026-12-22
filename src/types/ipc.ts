@@ -418,6 +418,14 @@ export interface PlayerMatchOverview {
   matches: ScoredMatchItem[];
 }
 
+export interface MatchesAutoSyncedEvent {
+  puuid: string;
+  queueFilter: QueueFilter | "all";
+  syncedNewMatches: number;
+  channelUsed: "sgp" | "lcu-fallback" | "sqlite-cache";
+  timestampMs: number;
+}
+
 export interface TimelineFrameSummary {
   timestampMs: number;
   blueGold: number;
@@ -804,6 +812,7 @@ export interface OcrAugmentSlot {
   stagePickRate: number | null;
   stageTier: string | null;
   stageSampleCount: number;
+  stageScope?: "hero_stage" | "hero_all" | "global_stage" | null;
   synergyReason: string;
   specialBuildHint: string | null;
   equivalentGold?: number;
