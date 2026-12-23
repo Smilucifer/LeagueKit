@@ -3358,7 +3358,7 @@ mod tests {
             height: 44,
             data: vec![0u8; 240 * 44 * 4],
         };
-        for px in snow_frame.data.chunks_exact_mut(4) {
+        for px in snow_frame.data.as_chunks_mut::<4>().0 {
             px[0] = 235; // B
             px[1] = 215; // G
             px[2] = 195; // R
