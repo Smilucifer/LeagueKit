@@ -1449,15 +1449,19 @@ pub fn refresh_personal_memory_for_snapshot(
         return;
     }
 
-    let mut champ_ids: Vec<i64> = Vec::new();
-    if snap.local_champion_id > 0 {
-        champ_ids.push(snap.local_champion_id);
+    // Personal champion mastery is ONLY displayed in ChampSelect (OverlayDraft).
+    // Skipping it during InProgress avoids unnecessary SQLite reads at match entry.
+    if snap.phase == GameflowPhase::ChampSelect {
+        let mut champ_ids: Vec<i64> = Vec::new();
+        if snap.local_champion_id > 0 {
+            champ_ids.push(snap.local_champion_id);
+        }
+        champ_ids.extend(snap.offered_champion_ids.iter().copied());
+        champ_ids.extend(snap.bench_champion_ids.iter().copied());
+        let q_ids = queue_ids_for_filter(&snap.queue_filter);
+        snap.personal_champion_stats =
+            compute_personal_champion_stats(storage, local_puuid, &q_ids, &champ_ids, catalog);
     }
-    champ_ids.extend(snap.offered_champion_ids.iter().copied());
-    champ_ids.extend(snap.bench_champion_ids.iter().copied());
-    let q_ids = queue_ids_for_filter(&snap.queue_filter);
-    snap.personal_champion_stats =
-        compute_personal_champion_stats(storage, local_puuid, &q_ids, &champ_ids, catalog);
 
     let other_puuids: Vec<String> = snap
         .blue_team
@@ -1474,7 +1478,8 @@ pub fn refresh_personal_memory_for_snapshot(
     }
 }
 
-/// Phase 2 (throttled background): Sync up to 1 page per player from SGP/LCU (concurrency 3) & recompute premades.
+/// Phase 2 (throttled background): Sync up to 1 page (capped at 20 matches) per loading player
+/// from SGP/LCU with bounded concurrency & EcoQoS blocking SQLite batch commits.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrich_snapshot_network(
     snap: &mut LiveGameSnapshot,
@@ -1482,11 +1487,25 @@ pub async fn enrich_snapshot_network(
     sgp_http: &Client,
     sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     creds: Option<&LcuCredentials>,
-    storage: &MatchStorage,
-    catalog: &DDragonCatalog,
-    hex_data: &HexDataSnapshot,
+    storage: &std::sync::Arc<MatchStorage>,
+    catalog: &std::sync::Arc<DDragonCatalog>,
+    hex_data: &std::sync::Arc<HexDataSnapshot>,
     force_refresh: bool,
+    concurrency: usize,
 ) {
+    let qf = snap.queue_filter.clone();
+    let puuids: Vec<String> = snap
+        .blue_team
+        .iter()
+        .chain(snap.red_team.iter())
+        .filter(|c| !c.puuid.is_empty() && (force_refresh || c.is_loading))
+        .map(|c| c.puuid.clone())
+        .collect();
+    if puuids.is_empty() {
+        snap.loading_players = false;
+        return;
+    }
+
     let sgp_ctx = match creds {
         Some(c) => crate::lcu::matches::fetch_sgp_context(lcu_http, c).await,
         None => None,
@@ -1495,18 +1514,9 @@ pub async fn enrich_snapshot_network(
         .as_ref()
         .map(|(host, tok, _)| (*host, tok.as_str()));
 
-    let qf = snap.queue_filter.clone();
-    let puuids: Vec<String> = snap
-        .blue_team
-        .iter()
-        .chain(snap.red_team.iter())
-        .filter(|c| !c.puuid.is_empty())
-        .map(|c| c.puuid.clone())
-        .collect();
-
     let mut bundles: HashMap<String, LivePlayerScoredBundle> = HashMap::new();
-    // Bounded chunks of 3 concurrent requests to stay polite to SGP/LCU rate limits
-    for chunk in puuids.chunks(3) {
+    let chunk_size = concurrency.clamp(1, 3);
+    for chunk in puuids.chunks(chunk_size) {
         let futs = chunk.iter().map(|puuid| {
             let p = puuid.clone();
             let q = qf.clone();
@@ -1545,8 +1555,10 @@ pub async fn enrich_snapshot_network(
         );
     }
 
+    let blue_touched = snap.blue_team.iter().any(|c| bundles.contains_key(&c.puuid));
+    let red_touched = snap.red_team.iter().any(|c| bundles.contains_key(&c.puuid));
+
     for card in snap.blue_team.iter_mut().chain(snap.red_team.iter_mut()) {
-        card.premade_group = None;
         if let Some(b) = bundles.remove(&card.puuid) {
             apply_bundle(card, b, false);
         } else {
@@ -1554,8 +1566,25 @@ pub async fn enrich_snapshot_network(
         }
     }
 
-    let next_gid = assign_premade_groups(&mut snap.blue_team, &mate_maps, 1);
-    assign_premade_groups(&mut snap.red_team, &mate_maps, next_gid);
+    if blue_touched {
+        for c in &mut snap.blue_team {
+            c.premade_group = None;
+        }
+        let _ = assign_premade_groups(&mut snap.blue_team, &mate_maps, 1);
+    }
+    if red_touched {
+        for c in &mut snap.red_team {
+            c.premade_group = None;
+        }
+        let next_gid = snap
+            .blue_team
+            .iter()
+            .filter_map(|c| c.premade_group)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        assign_premade_groups(&mut snap.red_team, &mate_maps, next_gid);
+    }
     snap.loading_players = false;
     snap.updated_at_ms = now_ms();
 }

@@ -62,7 +62,13 @@ pub fn compute_personal_champion_stats(
         return HashMap::new();
     }
     let matches = storage
-        .list_player_matches(local_puuid, queue_ids, 400)
+        .list_player_champion_matches_filtered(
+            local_puuid,
+            queue_ids,
+            target_champ_ids,
+            REMAKE_DURATION_SEC,
+            400,
+        )
         .unwrap_or_default();
 
     let mut agg: HashMap<i64, (u32, u32, f64, u32)> = HashMap::new();
@@ -127,60 +133,27 @@ pub fn compute_familiar_encounters(
     if local_puuid.trim().is_empty() || target_puuids.is_empty() {
         return HashMap::new();
     }
-    let targets: HashSet<&str> = target_puuids
-        .iter()
-        .map(|s| s.as_str())
-        .filter(|s| !s.is_empty() && *s != local_puuid)
-        .collect();
-    if targets.is_empty() {
-        return HashMap::new();
-    }
-
-    let matches = storage
-        .list_player_matches(local_puuid, &[], 350)
+    let raw = storage
+        .query_familiar_encounters_sql(local_puuid, target_puuids, REMAKE_DURATION_SEC, 350)
         .unwrap_or_default();
-    let mut map: HashMap<String, FamiliarEncounter> = HashMap::new();
-
-    for m in &matches {
-        if m.game_duration_sec < REMAKE_DURATION_SEC {
-            continue;
-        }
-        let Some(me) = m.participants.iter().find(|p| p.puuid == local_puuid) else {
-            continue;
-        };
-        for p in &m.participants {
-            if !targets.contains(p.puuid.as_str()) {
-                continue;
-            }
-            let entry = map
-                .entry(p.puuid.clone())
-                .or_insert_with(|| FamiliarEncounter {
-                    puuid: p.puuid.clone(),
-                    ally_games: 0,
-                    ally_wins: 0,
-                    enemy_games: 0,
-                    enemy_wins: 0,
-                    last_seen_ms: 0,
-                });
-            if p.team_id == me.team_id {
-                entry.ally_games += 1;
-                if me.win {
-                    entry.ally_wins += 1;
-                }
-            } else {
-                entry.enemy_games += 1;
-                if me.win {
-                    entry.enemy_wins += 1;
-                }
-            }
-            if m.game_creation_ms > entry.last_seen_ms {
-                entry.last_seen_ms = m.game_creation_ms;
-            }
-        }
-    }
-
-    map.retain(|_, v| v.ally_games + v.enemy_games >= 2);
-    map
+    raw.into_iter()
+        .filter(|(_, (ag, _, eg, _, _))| ag + eg >= 2)
+        .map(
+            |(puuid, (ally_games, ally_wins, enemy_games, enemy_wins, last_seen_ms))| {
+                (
+                    puuid.clone(),
+                    FamiliarEncounter {
+                        puuid,
+                        ally_games,
+                        ally_wins,
+                        enemy_games,
+                        enemy_wins,
+                        last_seen_ms,
+                    },
+                )
+            },
+        )
+        .collect()
 }
 
 /// Fast local SQLite lookup of personal augment `(games, wins)` across KIWI queues (2400 / 3270).

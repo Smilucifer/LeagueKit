@@ -316,6 +316,47 @@ impl PaddleRecEngine {
         Ok(ctc_greedy_decode(slice, shape[1], shape[2], &self.dict))
     }
 
+    /// Recognize a batch of card crops concurrently across a persistent 2-worker EcoQoS thread pool
+    /// (plus the caller thread), avoiding per-scan OS thread spawn/teardown jitter while keeping
+    /// all inference strictly on BELOW_NORMAL + EcoQoS (E-Core preferred on hybrid CPUs).
+    pub fn recognize_bgra_batch_arc(self: &Arc<Self>, imgs: &[BgraImage]) -> Vec<(String, f32)> {
+        if imgs.len() <= 1 {
+            return imgs
+                .iter()
+                .map(|img| self.recognize_bgra(img).unwrap_or_default())
+                .collect();
+        }
+        let pool = ocr_worker_pool();
+        let mut out = vec![(String::new(), 0.0f32); imgs.len()];
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, (String, f32))>();
+
+        // Dispatch up to 2 crops to the persistent EcoQoS workers and run remaining crops on caller thread
+        // (which is already under BgThreadPriorityGuard).
+        let worker_count = (imgs.len() - 1).min(2);
+        for (idx, img) in imgs.iter().enumerate().take(worker_count) {
+            let job = OcrBatchJob {
+                engine: Arc::clone(self),
+                idx,
+                img: img.clone(),
+                reply: done_tx.clone(),
+            };
+            if pool.tx.send(job).is_err() {
+                out[idx] = self.recognize_bgra(img).unwrap_or_default();
+            }
+        }
+        drop(done_tx);
+
+        for (idx, img) in imgs.iter().enumerate().skip(worker_count) {
+            out[idx] = self.recognize_bgra(img).unwrap_or_default();
+        }
+        for (idx, res) in done_rx {
+            if idx < out.len() {
+                out[idx] = res;
+            }
+        }
+        out
+    }
+
     /// Recognize a batch of card crops concurrently across worker threads (typically 3-4 cards in ~30ms).
     pub fn recognize_bgra_batch(&self, imgs: &[BgraImage]) -> Vec<(String, f32)> {
         if imgs.len() <= 1 {
@@ -329,8 +370,6 @@ impl PaddleRecEngine {
                 .iter()
                 .map(|img| {
                     s.spawn(move || {
-                        // Windows child threads start at THREAD_PRIORITY_NORMAL regardless of caller priority;
-                        // explicitly lower each parallel ONNX worker to BELOW_NORMAL so game FPS is untouched.
                         let _prio_guard = super::BgThreadPriorityGuard::enter();
                         self.recognize_bgra(img).unwrap_or_default()
                     })
@@ -342,6 +381,48 @@ impl PaddleRecEngine {
                 .collect()
         })
     }
+}
+
+struct OcrBatchJob {
+    engine: Arc<PaddleRecEngine>,
+    idx: usize,
+    img: BgraImage,
+    reply: std::sync::mpsc::Sender<(usize, (String, f32))>,
+}
+
+struct OcrWorkerPool {
+    tx: std::sync::mpsc::Sender<OcrBatchJob>,
+}
+
+fn ocr_worker_pool() -> &'static OcrWorkerPool {
+    static POOL: OnceLock<OcrWorkerPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<OcrBatchJob>();
+        let shared_rx = Arc::new(std::sync::Mutex::new(rx));
+        for worker_idx in 0..2 {
+            let rx_c = Arc::clone(&shared_rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("leaguekit-ocr-{worker_idx}"))
+                .spawn(move || {
+                    // Permanently pin this worker thread to BELOW_NORMAL + EcoQoS for its entire lifetime
+                    let _prio_guard = super::BgThreadPriorityGuard::enter();
+                    loop {
+                        let job = {
+                            let Ok(guard) = rx_c.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        let res = job.engine.recognize_bgra(&job.img).unwrap_or_default();
+                        let _ = job.reply.send((job.idx, res));
+                    }
+                });
+        }
+        OcrWorkerPool { tx }
+    })
 }
 
 async fn download_verified_file(
@@ -482,7 +563,11 @@ pub async fn ensure_initialized(client: reqwest::Client) {
 
     let mp = model_path.clone();
     let dp = dict_path.clone();
-    let loaded = tokio::task::spawn_blocking(move || PaddleRecEngine::load_from_paths(&mp, &dp)).await;
+    let loaded = tokio::task::spawn_blocking(move || {
+        let _prio_guard = super::BgThreadPriorityGuard::enter();
+        PaddleRecEngine::load_from_paths(&mp, &dp)
+    })
+    .await;
     match loaded {
         Ok(Ok(engine)) => {
             tracing::info!(

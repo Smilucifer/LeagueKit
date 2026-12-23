@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 
@@ -364,6 +364,7 @@ impl AppRuntimeState {
         let st_ref = Arc::clone(&self.storage);
         let p_ref = local_puuid.to_string();
         let computed = tokio::task::spawn_blocking(move || {
+            let _prio = ocr::BgThreadPriorityGuard::enter();
             crate::lcu::analytics::compute_personal_augment_map(&st_ref, &p_ref)
         })
         .await
@@ -573,11 +574,12 @@ pub fn spawn_live_roster_refresh(
             preserve_champ_select_ocr_cards(&mut snap, &prev);
         }
 
-        // Phase 1: Offload local SQLite cache hydration to blocking thread pool (zero async stalls)
+        // Phase 1: Offload local SQLite cache hydration to blocking thread pool under EcoQoS
         let storage_p1 = Arc::clone(&state.storage);
         let catalog_p1 = Arc::clone(&catalog);
         let hex_p1 = Arc::clone(&hex_data);
         snap = match tokio::task::spawn_blocking(move || {
+            let _prio = ocr::BgThreadPriorityGuard::enter();
             live::hydrate_snapshot_from_cache(&mut snap, &storage_p1, &catalog_p1, &hex_p1);
             snap
         })
@@ -598,6 +600,22 @@ pub fn spawn_live_roster_refresh(
         }
         let _ = app.emit("live:snapshot", &snap);
 
+        // Pre-warm personal augment history RAM cache during KIWI ChampSelect (under EcoQoS)
+        // so Round 1 augment detection in InProgress t=0..15s does 0 SQLite scans!
+        if phase == GameflowPhase::ChampSelect
+            && (matches!(queue_id, Some(2400) | Some(3270)) || snap.queue_filter == "kiwi")
+        {
+            if let Some(ref puuid) = local_puuid {
+                if !puuid.trim().is_empty() {
+                    let st_warm = Arc::clone(&state);
+                    let p_warm = puuid.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = st_warm.get_personal_augment_map_cached(&p_warm).await;
+                    });
+                }
+            }
+        }
+
         // Pre-fetch active champion's 101 build & hero-specific augment ranks
         if snap.local_champion_id > 0 {
             let app_b = app.clone();
@@ -608,8 +626,27 @@ pub fn spawn_live_roster_refresh(
             });
         }
 
-        // Phase 2: Throttled 1-page SGP/LCU network sync (concurrency 3, zero MMR fan-out)
+        // Phase 2: Throttled 1-page SGP/LCU network sync (capped at 20 matches, single-tx batch upsert).
+        // During InProgress when `overlay-players` is disabled and `main` is not actively focused,
+        // defer enemy sync by 20s and run at concurrency 1 so opening t=0..20s has ZERO scouting I/O!
         if snap.loading_players || force_network {
+            let mut phase2_concurrency = 3usize;
+            if phase == GameflowPhase::InProgress && !force_network {
+                let players_overlay_enabled = state.layout.read().await.players.enabled;
+                let main_visible = app
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .unwrap_or(false);
+                let game_fg = ocr::is_riot_game_foreground();
+                if !players_overlay_enabled && (!main_visible || game_fg) {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    if state.live_sync_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    phase2_concurrency = 1;
+                }
+            }
+
             live::enrich_snapshot_network(
                 &mut snap,
                 &state.lcu_http,
@@ -620,6 +657,7 @@ pub fn spawn_live_roster_refresh(
                 &catalog,
                 &hex_data,
                 force_network,
+                phase2_concurrency,
             )
             .await;
 
@@ -628,7 +666,7 @@ pub fn spawn_live_roster_refresh(
             }
             {
                 let mut guard = state.live_game.write().await;
-                // Preserve OCR cards & personal win-rate stats discovered during the 1-3s Phase 2 network sync
+                // Preserve OCR cards & personal win-rate stats discovered during Phase 2 network sync
                 preserve_champ_select_ocr_cards(&mut snap, &guard);
                 *guard = snap.clone();
             }
@@ -651,7 +689,15 @@ pub fn spawn_augment_ocr_watcher(
     initial_game_rect: Option<ScreenRect>,
     precomputed_first: Option<OcrAugmentResultEvent>,
 ) {
-    spawn_augment_ocr_watcher_with_sig(app, state, initial_game_rect, precomputed_first, None);
+    spawn_augment_ocr_watcher_with_sig(
+        app,
+        state,
+        initial_game_rect,
+        precomputed_first,
+        None,
+        None,
+        None,
+    );
 }
 
 fn spawn_augment_ocr_watcher_with_sig(
@@ -659,7 +705,9 @@ fn spawn_augment_ocr_watcher_with_sig(
     state: Arc<AppRuntimeState>,
     initial_game_rect: Option<ScreenRect>,
     precomputed_first: Option<OcrAugmentResultEvent>,
+    precomputed_fp: Option<ocr::StripFingerprint>,
     precomputed_sig: Option<u64>,
+    precomputed_bonus_cache: Option<ocr::BonusOcrCache>,
 ) {
     let my_gen = state.augments_watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
     state.augments_active.store(true, Ordering::SeqCst);
@@ -707,8 +755,13 @@ fn spawn_augment_ocr_watcher_with_sig(
             personal_aug_map,
         } = ctx;
 
+        let bonus_cache = Arc::new(std::sync::Mutex::new(
+            precomputed_bonus_cache.unwrap_or_default(),
+        ));
+
         let run_once = |rect: Option<ScreenRect>,
                         build_for_scan: Option<HexHeroBuildDetail>,
+                        prev_fp: Option<ocr::StripFingerprint>,
                         prev_sig: Option<u64>,
                         allow_skip: bool| {
             let hex_c = Arc::clone(&hex_data);
@@ -717,8 +770,10 @@ fn spawn_augment_ocr_watcher_with_sig(
             let items_c = owned_items.clone();
             let tactics_c = tactics.clone();
             let rules_c = special_rules.clone();
+            let bcache_c = Arc::clone(&bonus_cache);
             tokio::task::spawn_blocking(move || {
-                ocr::run_native_augment_ocr_with_sig(
+                let mut cache_guard = bcache_c.lock().unwrap_or_else(|e| e.into_inner());
+                ocr::run_native_augment_ocr_ex(
                     rect,
                     &hex_c,
                     hero_id,
@@ -729,9 +784,11 @@ fn spawn_augment_ocr_watcher_with_sig(
                     current_round,
                     &bd_c,
                     &dd_c,
+                    prev_fp,
                     prev_sig,
                     allow_skip,
                     false,
+                    Some(&mut *cache_guard),
                 )
             })
         };
@@ -739,6 +796,7 @@ fn spawn_augment_ocr_watcher_with_sig(
         ocr::reset_mouse_click_latch();
         let mut watch_tracker = ocr::AugmentWatchTracker::default();
         let mut last_emitted_event: Option<OcrAugmentResultEvent> = None;
+        let mut last_strip_fp: Option<ocr::StripFingerprint> = precomputed_fp;
         let mut last_strip_sig: Option<u64> = precomputed_sig;
         let mut last_scored_picked: Vec<u32> = state.picked_augments.read().await.clone();
         let mut last_had_build: bool = hero_build.is_some();
@@ -766,17 +824,27 @@ fn spawn_augment_ocr_watcher_with_sig(
             }
         }
 
-        // Helper: sleep while sampling card-body clicks at 50ms resolution so quick clicks are never missed
+        // Helper: sleep while sampling card-body clicks at 50ms resolution so quick clicks are never missed;
+        // wakes up early (after 150ms settle) if a fresh card click is detected during longer idle waits.
         async fn sleep_sampling_clicks(
             total_ms: u64,
             rect: Option<ScreenRect>,
             card_count: usize,
             last_click: &mut Option<(Instant, Option<usize>)>,
         ) {
+            let prev_ts = last_click.map(|(t, _)| t);
             let steps = (total_ms / 50).max(1);
+            let mut post_click_steps = 0u32;
             for _ in 0..steps {
                 if let Some(r) = rect {
                     record_click(last_click, ocr::detect_card_body_click_detail(r, card_count));
+                }
+                let clicked_now = last_click.map(|(t, _)| t) != prev_ts;
+                if clicked_now {
+                    post_click_steps += 1;
+                    if post_click_steps >= 3 {
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -853,25 +921,35 @@ fn spawn_augment_ocr_watcher_with_sig(
                 && latest_picked_pre == last_scored_picked
                 && latest_build.is_some() == last_had_build;
 
-            let Ok((maybe_event, next_sig)) =
-                run_once(rect, latest_build.clone(), last_strip_sig, allow_static_skip).await
+            let Ok((maybe_event, next_fp, next_sig)) = run_once(
+                rect,
+                latest_build.clone(),
+                last_strip_fp,
+                last_strip_sig,
+                allow_static_skip,
+            )
+            .await
             else {
                 break;
             };
             if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
                 return;
             }
+            if next_fp.is_some() {
+                last_strip_fp = next_fp;
+            }
             if next_sig.is_some() {
                 last_strip_sig = next_sig;
             }
             let Some(mut event) = maybe_event else {
-                // Title strip pixels are byte-for-byte identical while all cards are already cleanly matched:
-                // skip PaddleOCR + WinRT bonus OCR + IPC emit (0ms CPU), while preserving hover & 50ms click tracking.
+                // Inner card title pixels are perceptually unchanged while all cards are cleanly matched:
+                // skip PaddleOCR + WinRT bonus OCR + IPC emit (0ms CPU), widening idle cadence to 850ms
+                // while 50ms click sampling wakes early on any fresh click.
                 if let Some(slot) = cursor_slot_before_scan {
                     last_hovered_slot = Some(slot);
                 }
                 scan_idx += 1;
-                sleep_sampling_clicks(400, rect, current_card_count, &mut last_card_click).await;
+                sleep_sampling_clicks(850, rect, current_card_count, &mut last_card_click).await;
                 continue;
             };
             if event.card_count == 3 || event.card_count == 4 {
@@ -951,7 +1029,14 @@ fn spawn_augment_ocr_watcher_with_sig(
             }
 
             scan_idx += 1;
-            sleep_sampling_clicks(400, rect, current_card_count, &mut last_card_click).await;
+            let all_matched_now =
+                event.slots.len() >= 3 && event.slots.iter().all(|s| s.matched);
+            let wait_ms = if watch_tracker.has_seen_modal && all_matched_now {
+                850
+            } else {
+                400
+            };
+            sleep_sampling_clicks(wait_ms, rect, current_card_count, &mut last_card_click).await;
         }
 
         // Only clean up if this watcher generation is still the active one
@@ -1050,7 +1135,8 @@ fn spawn_silent_augment_auto_probe(
         };
 
         let res = tokio::task::spawn_blocking(move || {
-            let (maybe_ev, next_sig) = ocr::run_native_augment_ocr_with_sig(
+            let mut probe_bonus_cache = ocr::BonusOcrCache::new();
+            let (maybe_ev, next_fp, next_sig) = ocr::run_native_augment_ocr_ex(
                 Some(game_rect),
                 &ctx.hex_data,
                 ctx.hero_id,
@@ -1061,9 +1147,11 @@ fn spawn_silent_augment_auto_probe(
                 ctx.current_round,
                 &ctx.big_data,
                 &ctx.ddragon,
+                None,
                 prev_sig,
                 true,
                 true,
+                Some(&mut probe_bonus_cache),
             );
             let ev_opt = maybe_ev.map(|mut ev| {
                 ocr::apply_dual_augment_combo_boost(
@@ -1074,11 +1162,11 @@ fn spawn_silent_augment_auto_probe(
                 );
                 ev
             });
-            (ev_opt, next_sig)
+            (ev_opt, next_fp, next_sig, probe_bonus_cache)
         })
         .await;
 
-        if let Ok((maybe_event, next_sig)) = res {
+        if let Ok((maybe_event, next_fp, next_sig, probe_bonus_cache)) = res {
             if let Some(s) = next_sig {
                 last_sig_atom.store(s, Ordering::Relaxed);
             }
@@ -1111,7 +1199,9 @@ fn spawn_silent_augment_auto_probe(
                         Arc::clone(&state),
                         Some(game_rect),
                         Some(event),
+                        next_fp,
                         next_sig,
+                        Some(probe_bonus_cache),
                     );
                 }
             }
@@ -2024,9 +2114,12 @@ pub fn spawn_fsm_loop(
                                 tracker.sync_hide(&app, "overlay-augments");
 
                                 // Smart-windowed silent KIWI auto-detect (0% CPU during normal combat!)
-                                if cfg.auto_detect_augments && cfg.augments.enabled {
+                                if cfg.auto_detect_augments
+                                    && cfg.augments.enabled
+                                    && !ocr::is_scoreboard_tab_held()
+                                {
                                     let due = last_auto_probe_at
-                                        .map(|t| now.duration_since(t) >= Duration::from_millis(900))
+                                        .map(|t| now.duration_since(t) >= Duration::from_millis(1100))
                                         .unwrap_or(true);
                                     if due {
                                         // Copy scalar fields and drop live_client read lock BEFORE locking auto_detect

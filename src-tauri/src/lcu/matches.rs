@@ -626,6 +626,7 @@ struct SgpFetchOptions {
     start_index: usize,
     max_pages: usize,
     stop_on_known_page: bool,
+    page_size: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,14 +640,19 @@ async fn fetch_via_sgp(
     queue_filter: &str,
     opts: SgpFetchOptions,
 ) -> Result<(Vec<NormalizedMatch>, bool), String> {
-    let SgpFetchOptions { start_index, max_pages, stop_on_known_page } = opts;
+    let SgpFetchOptions {
+        start_index,
+        max_pages,
+        stop_on_known_page,
+        page_size,
+    } = opts;
 
     let mut collected = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut any_can_load_more = false;
     let is_load_more = start_index > 0;
 
-    const SGP_PAGE_SIZE: usize = 40;
+    let sgp_page_size: usize = page_size.unwrap_or(40).clamp(10, 40);
     for (_qid_opt, tag) in sgp_tags_for_filter(queue_filter) {
         let tag_key = tag.unwrap_or("all").to_string();
         let cursor_key = (puuid.to_string(), tag_key);
@@ -670,9 +676,9 @@ async fn fetch_via_sgp(
         let mut tag_exhausted = prev_cursor.exhausted && !is_load_more;
 
         for page in 0..max_pages.max(1) {
-            let offset = tag_base_offset + page * SGP_PAGE_SIZE;
+            let offset = tag_base_offset + page * sgp_page_size;
             let mut url = format!(
-                "{sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex={offset}&count={SGP_PAGE_SIZE}"
+                "{sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex={offset}&count={sgp_page_size}"
             );
             if let Some(t) = tag {
                 url.push_str("&tag=");
@@ -701,21 +707,23 @@ async fn fetch_via_sgp(
             let page_len = page_games.len();
             last_offset_reached = offset + page_len;
 
-            let mut all_known_sgp = page_len > 0;
+            let check_known = stop_on_known_page && page > 0 && page_len > 0;
+            let page_ids: Vec<i64> = if check_known {
+                page_games.iter().map(|m| m.game_id).collect()
+            } else {
+                Vec::new()
+            };
             for m in page_games {
-                if storage.existing_source(m.game_id) != Some(DataSourceKind::SgpFull) {
-                    all_known_sgp = false;
-                }
                 if seen_ids.insert(m.game_id) {
                     collected.push(m);
                 }
             }
 
-            if page_len < SGP_PAGE_SIZE {
+            if page_len < sgp_page_size {
                 tag_exhausted = true;
                 break;
             }
-            if stop_on_known_page && all_known_sgp && page > 0 {
+            if check_known && storage.are_all_known_sgp(&page_ids) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1876,6 +1884,7 @@ pub async fn sync_latest_matches_to_storage(
                 start_index: 0,
                 max_pages: 1,
                 stop_on_known_page: false,
+                page_size: None,
             },
         )
         .await
@@ -1984,6 +1993,7 @@ pub async fn sync_and_score_player(
                         start_index,
                         max_pages: want_pages,
                         stop_on_known_page: start_index == 0 && !force_refresh,
+                        page_size: None,
                     },
                 )
                 .await
@@ -2318,6 +2328,8 @@ pub fn evaluate_live_player_from_storage(
 }
 
 /// Fast 1-page live-lobby sync for one participant (SGP primary + LCU fallback, zero MMR fan-out).
+/// All SQLite reads/writes (single batch transaction) and match scoring run inside `spawn_blocking`
+/// under `BgThreadPriorityGuard` (BELOW_NORMAL + EcoQoS) so Tokio workers & LoL FPS are never stalled.
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_and_score_live_player(
     lcu_http: &Client,
@@ -2325,9 +2337,9 @@ pub async fn sync_and_score_live_player(
     sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     sgp_ctx: Option<(&'static str, &str)>,
     creds: Option<&LcuCredentials>,
-    storage: &MatchStorage,
-    catalog: &DDragonCatalog,
-    hex_data: &HexDataSnapshot,
+    storage: &std::sync::Arc<MatchStorage>,
+    catalog: &std::sync::Arc<DDragonCatalog>,
+    hex_data: &std::sync::Arc<HexDataSnapshot>,
     puuid: &str,
     queue_filter: &str,
     force_refresh: bool,
@@ -2337,9 +2349,20 @@ pub async fn sync_and_score_live_player(
     }
 
     let queue_ids = queue_ids_for_filter(queue_filter);
-    let existing = storage.count_player_matches(puuid, &queue_ids);
+    let existing = {
+        let st = std::sync::Arc::clone(storage);
+        let p = puuid.to_string();
+        let qids = queue_ids.clone();
+        tokio::task::spawn_blocking(move || {
+            let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+            st.count_player_matches(&p, &qids)
+        })
+        .await
+        .unwrap_or(0)
+    };
     let should_fetch = force_refresh || existing < 15;
 
+    let mut fetched_games: Vec<NormalizedMatch> = Vec::new();
     if should_fetch {
         let mut sgp_ok = false;
         if let Some((sgp_host, sgp_token)) = sgp_ctx {
@@ -2355,30 +2378,41 @@ pub async fn sync_and_score_live_player(
                     start_index: 0,
                     max_pages: 1,
                     stop_on_known_page: !force_refresh,
+                    // Scoring only uses up to 15 matches; cap live-lobby fetch to 20 per tag
+                    page_size: Some(20),
                 },
             )
             .await
             {
-                let ts = now_ms() as i64;
-                for g in &games {
-                    let _ = storage.upsert_match(g, ts);
-                }
+                fetched_games = games;
                 sgp_ok = true;
             }
         }
         if !sgp_ok {
             if let Some(c) = creds {
                 if let Ok(games) = fetch_via_lcu_fallback(lcu_http, c, storage, puuid).await {
-                    let ts = now_ms() as i64;
-                    for g in &games {
-                        let _ = storage.upsert_match(g, ts);
-                    }
+                    fetched_games = games;
                 }
             }
         }
     }
 
-    evaluate_live_player_from_storage(storage, catalog, hex_data, puuid, queue_filter)
+    // Single SQLite batch transaction + rescoring offloaded to EcoQoS blocking pool
+    let st = std::sync::Arc::clone(storage);
+    let cat = std::sync::Arc::clone(catalog);
+    let hex = std::sync::Arc::clone(hex_data);
+    let p_owned = puuid.to_string();
+    let qf_owned = queue_filter.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+        if !fetched_games.is_empty() {
+            let ts = now_ms() as i64;
+            let _ = st.upsert_matches_batch(&fetched_games, ts);
+        }
+        evaluate_live_player_from_storage(&st, &cat, &hex, &p_owned, &qf_owned)
+    })
+    .await
+    .unwrap_or_else(|_| evaluate_live_player_from_storage(storage, catalog, hex_data, puuid, queue_filter))
 }
 
 /// Look up any summoner by gameName#tagLine or PUUID via local LCU.
