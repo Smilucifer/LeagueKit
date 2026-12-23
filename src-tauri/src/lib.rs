@@ -76,10 +76,27 @@ pub fn run() {
                     let dd_cat = sources::ddragon::load_or_fetch_catalog(&st.hex_http).await;
                     if !dd_cat.champions.is_empty() {
                         let ver = dd_cat.version.clone();
+                        let mut icon_urls: Vec<String> = dd_cat
+                            .champions
+                            .values()
+                            .filter(|c| !c.icon_url.is_empty())
+                            .map(|c| c.icon_url.clone())
+                            .collect();
+                        for (&iid, it) in &dd_cat.items {
+                            if iid < 10000 && it.gold_total >= 300 && !it.icon_url.is_empty() {
+                                icon_urls.push(it.icon_url.clone());
+                            }
+                        }
                         let mut guard = st.ddragon.write().await;
                         *guard = Arc::new(dd_cat);
                         drop(guard);
                         let _ = ah.emit("ddragon:ready", &ver);
+
+                        // Pre-warm base champion & item PNGs during lobby idle (pauses automatically on InProgress)
+                        let ip_flag = Arc::clone(&st.in_progress_active);
+                        tauri::async_runtime::spawn(async move {
+                            sources::icon_cache::prewarm_icons_when_idle(icon_urls, ip_flag).await;
+                        });
                     }
                 });
             }
@@ -105,14 +122,22 @@ pub fn run() {
 
                         if !catalog_for_icons.is_empty() {
                             // Build or load official large_Icon 32x32 template cache for Channel 2 OCR recovery
+                            // AND pre-warm any missing augment icon PNGs into the shared lkicon disk cache during lobby idle.
+                            let aug_icon_urls: Vec<String> = catalog_for_icons
+                                .values()
+                                .filter(|a| !a.icon_url.is_empty())
+                                .map(|a| a.icon_url.clone())
+                                .collect();
                             let http_icons = st.hex_http.clone();
                             let ah_icons = ah.clone();
+                            let ip_flag = Arc::clone(&st.in_progress_active);
                             tauri::async_runtime::spawn(async move {
                                 ocr::icon_match::ensure_templates_ready(http_icons, catalog_for_icons).await;
                                 let _ = ah_icons.emit(
                                     "ocr:engine-status",
                                     ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
                                 );
+                                sources::icon_cache::prewarm_icons_when_idle(aug_icon_urls, ip_flag).await;
                             });
                         }
                     }

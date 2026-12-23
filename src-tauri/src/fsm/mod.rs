@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 
@@ -140,9 +140,11 @@ pub struct AppRuntimeState {
     pub big_data_stages: RwLock<Arc<BigDataStageSnapshot>>,
     pub big_data_retry_inflight: AtomicBool,
     pub auto_detect: RwLock<ocr::AutoDetectWindowController>,
-    /// Per-match cached personal augment history `(puuid, session_gen, map)` so silent auto-probes
-    /// and active watchers never re-scan 600 SQLite match JSON blobs mid-match.
+    /// Cached personal augment history `(puuid, match_db_write_gen, map)` pre-warmed as soon as
+    /// LCU connects in lobby and invalidated only when post-game sync stores new matches.
     pub personal_aug_cache: RwLock<Option<PersonalAugmentCacheEntry>>,
+    pub match_db_write_gen: AtomicU64,
+    pub in_progress_active: Arc<AtomicBool>,
     pub death_audit_count: AtomicU32,
     pub last_death_audit_bits: AtomicU64,
     pub live_sync_gen: AtomicU64,
@@ -206,6 +208,8 @@ impl AppRuntimeState {
             big_data_retry_inflight: AtomicBool::new(false),
             auto_detect: RwLock::new(ocr::AutoDetectWindowController::default()),
             personal_aug_cache: RwLock::new(None),
+            match_db_write_gen: AtomicU64::new(0),
+            in_progress_active: Arc::new(AtomicBool::new(false)),
             death_audit_count: AtomicU32::new(0),
             last_death_audit_bits: AtomicU64::new(0),
             live_sync_gen: AtomicU64::new(0),
@@ -485,7 +489,8 @@ impl AppRuntimeState {
         emit_live_client_targeted(app, &lc);
     }
 
-    /// Return per-match cached personal augment `(games, wins)` map without re-reading SQLite mid-match.
+    /// Return cached personal augment `(games, wins)` map keyed by `(puuid, match_db_write_gen)`,
+    /// pre-warmed on LCU login/lobby so InProgress t=0..15s has 0 SQLite scans.
     pub async fn get_personal_augment_map_cached(
         &self,
         local_puuid: &str,
@@ -493,7 +498,7 @@ impl AppRuntimeState {
         if local_puuid.trim().is_empty() {
             return HashMap::new();
         }
-        let cur_gen = self.session_gen.load(Ordering::SeqCst);
+        let cur_gen = self.match_db_write_gen.load(Ordering::SeqCst);
         {
             let guard = self.personal_aug_cache.read().await;
             if let Some((ref p, g, ref map)) = *guard {
@@ -627,10 +632,6 @@ pub async fn clear_live_state(app: &AppHandle, state: &AppRuntimeState) {
     {
         let mut ad = state.auto_detect.write().await;
         ad.reset();
-    }
-    {
-        let mut cache = state.personal_aug_cache.write().await;
-        *cache = None;
     }
     {
         let mut dcache = state.derived_live_cache.write().await;
@@ -776,23 +777,20 @@ pub fn spawn_live_roster_refresh(
         }
 
         // Phase 2: Throttled 1-page SGP/LCU network sync (capped at 20 matches, single-tx batch upsert).
-        // During InProgress when `overlay-players` is disabled and `main` is not actively focused,
-        // defer enemy sync by 20s and run at concurrency 1 so opening t=0..20s has ZERO scouting I/O!
+        // - Single-screen occluded behind LoL (and overlay-players disabled): defer 20s + concurrency 1 -> 0 opening I/O.
+        // - Dual-monitor where `main` is visible side-by-side on Monitor 2: run immediately at gentle concurrency 1 under EcoQoS!
         if snap.loading_players || force_network {
             let mut phase2_concurrency = 3usize;
             if phase == GameflowPhase::InProgress && !force_network {
                 let players_overlay_enabled = state.layout.read().await.players.enabled;
-                let main_visible = app
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false);
-                let game_fg = ocr::is_riot_game_foreground();
-                if !players_overlay_enabled && (!main_visible || game_fg) {
-                    tokio::time::sleep(Duration::from_secs(20)).await;
-                    if state.live_sync_gen.load(Ordering::SeqCst) != my_gen {
-                        return;
-                    }
+                if !players_overlay_enabled {
                     phase2_concurrency = 1;
+                    if is_main_occluded_by_game(&app) {
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        if state.live_sync_gen.load(Ordering::SeqCst) != my_gen {
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -1443,6 +1441,7 @@ pub fn spawn_fsm_loop(
         let mut last_cursor_sample_at: Option<Instant> = None;
         let mut main_paused_for_game = false;
         let mut prev_visible_surfaces: Vec<String> = Vec::new();
+        let mut last_warmed_puuid: Option<String> = None;
 
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
@@ -1746,6 +1745,28 @@ pub fn spawn_fsm_loop(
             } else {
                 effective_snap.phase.clone()
             };
+            state.in_progress_active.store(
+                current_live_phase == GameflowPhase::InProgress,
+                Ordering::Release,
+            );
+            // Pre-warm personal augment history RAM cache as soon as LCU connects in lobby (EcoQoS)
+            if current_live_phase != GameflowPhase::InProgress {
+                if let Some(puuid) = effective_snap
+                    .summoner
+                    .as_ref()
+                    .map(|s| s.puuid.as_str())
+                    .filter(|p| !p.trim().is_empty())
+                {
+                    if last_warmed_puuid.as_deref() != Some(puuid) {
+                        last_warmed_puuid = Some(puuid.to_string());
+                        let st_warm = Arc::clone(&state);
+                        let p_warm = puuid.to_string();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = st_warm.get_personal_augment_map_cached(&p_warm).await;
+                        });
+                    }
+                }
+            }
             match post_game_tracker.observe(
                 &current_live_phase,
                 effective_snap.summoner.as_ref().map(|s| s.puuid.as_str()),
@@ -2317,11 +2338,10 @@ pub fn spawn_fsm_loop(
             }
             prev_visible_surfaces = visible_surfaces.clone();
 
-            // Catch-up push to `main` when the player Alt-Tabs back from foreground LoL
+            // Catch-up push to `main` when returning from single-monitor game occlusion
+            // (dual-monitor side-by-side keeps `is_main_occluded_by_game == false` and stays live!)
             if effective_snap.phase == GameflowPhase::InProgress {
-                let game_fg = ocr::is_riot_game_foreground();
-                let main_vis = is_window_visible(&app, "main");
-                if game_fg || !main_vis {
+                if is_main_occluded_by_game(&app) {
                     main_paused_for_game = true;
                 } else if main_paused_for_game {
                     main_paused_for_game = false;
@@ -2624,5 +2644,41 @@ mod tests {
         let mut dead_next = dead_prev.clone();
         dead_next.respawn_timer = 11.0;
         assert!(live_client_should_emit(&dead_prev, &dead_next));
+    }
+
+    #[test]
+    fn dual_monitor_overlap_ratio_distinguishes_side_by_side_from_single_screen_occlusion() {
+        let game_primary = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        // Dual monitor: LeagueKit main window sits cleanly on Monitor 2 (x=2560..4060)
+        let main_monitor2 = ScreenRect {
+            x: 2660,
+            y: 120,
+            width: 1500,
+            height: 900,
+        };
+        assert_eq!(rect_overlap_ratio(main_monitor2, game_primary), 0.0);
+
+        // Single monitor: borderless LoL completely covers LeagueKit main window
+        let main_same_monitor = ScreenRect {
+            x: 200,
+            y: 120,
+            width: 1500,
+            height: 900,
+        };
+        assert!((rect_overlap_ratio(main_same_monitor, game_primary) - 1.0).abs() < 1e-6);
+
+        // Edge overlap (<50%) across monitor bezel: still considered visible side-by-side
+        let main_straddling = ScreenRect {
+            x: 2300,
+            y: 120,
+            width: 1500,
+            height: 900,
+        };
+        assert!(rect_overlap_ratio(main_straddling, game_primary) < 0.50);
     }
 }

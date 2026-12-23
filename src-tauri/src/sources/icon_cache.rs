@@ -7,8 +7,10 @@
 use crate::sources::atomic_write_bytes;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const ALLOWED_PREFIXES: &[&str] = &[
@@ -159,6 +161,121 @@ pub async fn load_or_fetch_icon(url: &str) -> Result<(Vec<u8>, &'static str), (u
     }
 
     Ok((bytes, mime))
+}
+
+/// Fast synchronous disk presence check (intended for `spawn_blocking`).
+pub fn is_icon_cached_on_disk(url: &str) -> bool {
+    if !is_allowed_icon_url(url) {
+        return true;
+    }
+    let (ext, _) = guess_ext_and_mime(url);
+    cache_file_path(url, ext)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len() >= 32)
+        .unwrap_or(false)
+}
+
+/// Persist already-downloaded icon bytes (e.g. from `ocr::icon_match`) into the shared disk cache
+/// so augment icons are never downloaded twice.
+pub fn persist_icon_bytes_if_missing(url: &str, bytes: &[u8]) {
+    if bytes.len() < 32 || !is_allowed_icon_url(url) {
+        return;
+    }
+    let (ext, _) = guess_ext_and_mime(url);
+    let Some(path) = cache_file_path(url, ext) else {
+        return;
+    };
+    if std::fs::metadata(&path).map(|m| m.len() >= 32).unwrap_or(false) {
+        return;
+    }
+    let _ = atomic_write_bytes(&path, bytes);
+}
+
+/// Lobby-idle low-priority icon pre-warmer:
+/// - Skips any URL already present on disk (<2ms on subsequent launches, 0 network requests).
+/// - Downloads only missing allowlisted CDN icons at gentle concurrency 4 under EcoQoS.
+/// - Automatically pauses whenever `in_progress_active` is `true` so gameplay bandwidth & CPU stay untouched.
+pub async fn prewarm_icons_when_idle(urls: Vec<String>, in_progress_active: Arc<AtomicBool>) {
+    if urls.is_empty() {
+        return;
+    }
+    let mut unique: Vec<String> = Vec::with_capacity(urls.len());
+    let mut seen = HashSet::new();
+    for u in urls {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && is_allowed_icon_url(trimmed) && seen.insert(trimmed.to_string()) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return;
+    }
+
+    let missing: Vec<String> = tokio::task::spawn_blocking(move || {
+        let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+        unique
+            .into_iter()
+            .filter(|u| !is_icon_cached_on_disk(u))
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+
+    if missing.is_empty() {
+        return;
+    }
+
+    tracing::info!(
+        "Pre-warming {} missing CDN icons during lobby idle (concurrency=4, pauses on InProgress)...",
+        missing.len()
+    );
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for url in missing {
+        // Pause cleanly whenever the player is actively in a match
+        while in_progress_active.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+            break;
+        };
+        let ip_flag = Arc::clone(&in_progress_active);
+        join_set.spawn(async move {
+            let _permit = permit;
+            if ip_flag.load(Ordering::Acquire) {
+                return false;
+            }
+            let Ok(resp) = icon_http_client().get(&url).send().await else {
+                return false;
+            };
+            if !resp.status().is_success() {
+                return false;
+            }
+            let Ok(bytes) = resp.bytes().await else {
+                return false;
+            };
+            if bytes.len() < 32 {
+                return false;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                persist_icon_bytes_if_missing(&url, &bytes);
+            })
+            .await;
+            true
+        });
+    }
+
+    let mut warmed = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        if matches!(res, Ok(true)) {
+            warmed += 1;
+        }
+    }
+    if warmed > 0 {
+        tracing::info!("Lobby-idle icon cache pre-warm completed (+{warmed} icons cached)");
+    }
 }
 
 #[cfg(test)]

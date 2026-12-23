@@ -12,8 +12,56 @@ pub(super) fn is_window_visible(app: &AppHandle, label: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Fraction of `main_rect`'s area overlapped by `game_rect` (0.0 on dual-monitor side-by-side,
+/// ~1.0 when borderless LoL covers `main` on the same monitor).
+pub(super) fn rect_overlap_ratio(main_rect: ScreenRect, game_rect: ScreenRect) -> f64 {
+    let mw = main_rect.width.max(0) as i64;
+    let mh = main_rect.height.max(0) as i64;
+    let main_area = mw * mh;
+    if main_area <= 0 {
+        return 1.0;
+    }
+    let m_r = main_rect.x as i64 + mw;
+    let m_b = main_rect.y as i64 + mh;
+    let g_r = game_rect.x as i64 + game_rect.width.max(0) as i64;
+    let g_b = game_rect.y as i64 + game_rect.height.max(0) as i64;
+
+    let inter_w = (m_r.min(g_r) - (main_rect.x as i64).max(game_rect.x as i64)).max(0);
+    let inter_h = (m_b.min(g_b) - (main_rect.y as i64).max(game_rect.y as i64)).max(0);
+    ((inter_w * inter_h) as f64) / (main_area as f64)
+}
+
+/// Returns `true` ONLY when `main` is hidden, minimized, or genuinely covered (>= 50% area)
+/// behind foreground `RiotWindowClass` on the same monitor.
+/// On dual-monitor setups where LoL runs on Monitor 1 and LeagueKit `main` sits visibly on Monitor 2,
+/// overlap is 0% -> returns `false` so Monitor 2 stays live-updated without requiring Alt-Tab!
+pub(super) fn is_main_occluded_by_game(app: &AppHandle) -> bool {
+    let Some(win) = app.get_webview_window("main") else {
+        return true;
+    };
+    if !win.is_visible().unwrap_or(false) || win.is_minimized().unwrap_or(false) {
+        return true;
+    }
+    if !ocr::is_riot_game_foreground() {
+        return false;
+    }
+    let Some(game_rect) = overlay::find_riot_game_client_rect() else {
+        return false;
+    };
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return false;
+    };
+    let main_rect = ScreenRect {
+        x: pos.x,
+        y: pos.y,
+        width: size.width as i32,
+        height: size.height as i32,
+    };
+    rect_overlap_ratio(main_rect, game_rect) >= 0.50
+}
+
 /// Emit `live:client` strictly to visible consuming surfaces (`overlay-build`, `overlay-death`,
-/// and `main` ONLY when visible and not occluded behind foreground `RiotWindowClass`).
+/// and `main` whenever visible and NOT geometrically occluded behind foreground `RiotWindowClass`).
 pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot) {
     if !lc.connected {
         for label in ["main", "overlay-build", "overlay-death"] {
@@ -27,7 +75,7 @@ pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot
     if is_window_visible(app, "overlay-death") || lc.is_dead || lc.economy_hint.is_some() {
         let _ = app.emit_to("overlay-death", "live:client", lc);
     }
-    if is_window_visible(app, "main") && !ocr::is_riot_game_foreground() {
+    if !is_main_occluded_by_game(app) {
         let _ = app.emit_to("main", "live:client", lc);
     }
 }
@@ -63,7 +111,7 @@ pub(super) fn emit_hero_build_targeted<T: Serialize + Clone>(app: &AppHandle, pa
 
 pub(super) fn emit_ocr_result_targeted(app: &AppHandle, ev: &OcrAugmentResultEvent) {
     let _ = app.emit_to("overlay-augments", "ocr:augment-result", ev);
-    if is_window_visible(app, "main") && !ocr::is_riot_game_foreground() {
+    if !is_main_occluded_by_game(app) {
         let _ = app.emit_to("main", "ocr:augment-result", ev);
     }
 }

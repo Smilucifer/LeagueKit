@@ -453,10 +453,20 @@ pub async fn ensure_templates_ready(
                 _ => None,
             };
             let grid = match bytes {
-                Some(b) => tokio::task::spawn_blocking(move || png_bytes_to_template_grid(&b))
+                Some(b) => {
+                    let url_for_cache = url.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _prio = super::BgThreadPriorityGuard::enter();
+                        crate::sources::icon_cache::persist_icon_bytes_if_missing(
+                            &url_for_cache,
+                            &b,
+                        );
+                        png_bytes_to_template_grid(&b)
+                    })
                     .await
                     .ok()
-                    .flatten(),
+                    .flatten()
+                }
                 None => None,
             };
             (url, grid)

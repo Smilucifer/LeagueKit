@@ -165,6 +165,15 @@ pub(super) fn spawn_post_game_match_sync(
                         return;
                     }
                     if synced_new_matches > 0 {
+                        // Invalidate and quietly re-warm personal augment RAM cache in lobby/post-game
+                        state.match_db_write_gen.fetch_add(1, Ordering::SeqCst);
+                        {
+                            let st_warm = Arc::clone(&state);
+                            let p_warm = puuid.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = st_warm.get_personal_augment_map_cached(&p_warm).await;
+                            });
+                        }
                         tracing::info!(
                             "Post-game auto-sync stored {} new match(es) for {} (filter={}, channel={}, attempt={}/{})",
                             synced_new_matches,
