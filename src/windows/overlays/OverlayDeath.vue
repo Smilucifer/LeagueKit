@@ -3,7 +3,7 @@ import { computed } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useLiveStore } from "@/stores/live";
 
-const { layout } = useOverlayLayout();
+const { layout, previewActive } = useOverlayLayout();
 const liveStore = useLiveStore();
 
 const isDeadMode = computed(
@@ -34,7 +34,7 @@ const containerBorderCls = computed(() => {
 
 <template>
   <div
-    v-if="isDeadMode || ecoHint"
+    v-if="previewActive || isDeadMode || ecoHint"
     class="flex h-full w-full items-center justify-between gap-2 rounded-xl border px-3 text-[12px]"
     :class="containerBorderCls"
     :style="layout.opacity < 0.98 ? { opacity: layout.opacity } : undefined"

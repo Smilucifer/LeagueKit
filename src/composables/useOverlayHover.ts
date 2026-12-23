@@ -67,6 +67,34 @@ export function useOverlayHover(haloPx = 8) {
     }
   }
 
+  function isInsidePopup(node: Node | null): boolean {
+    if (!node) return false;
+    const el = node instanceof Element ? node : node.parentElement;
+    return el !== null && el.closest("[data-patch-tip-popup]") !== null;
+  }
+
+  function isPopupOnlyNode(node: Node): boolean {
+    if (node.nodeType === Node.COMMENT_NODE) return true;
+    return node instanceof Element && node.hasAttribute("data-patch-tip-popup");
+  }
+
+  function isPurePopupMutation(m: MutationRecord): boolean {
+    if (isInsidePopup(m.target)) return true;
+    if (m.type === "childList") {
+      const total = m.addedNodes.length + m.removedNodes.length;
+      if (total > 0) {
+        for (const n of Array.from(m.addedNodes)) {
+          if (!isPopupOnlyNode(n)) return false;
+        }
+        for (const n of Array.from(m.removedNodes)) {
+          if (!isPopupOnlyNode(n)) return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
   function hitTest(ev: OverlayCursorEvent) {
     if (!ev.inside || ev.nx < 0 || ev.ny < 0) {
       if (hoveredTipId.value !== null) {
@@ -99,12 +127,20 @@ export function useOverlayHover(haloPx = 8) {
 
   onMounted(async () => {
     markDirty();
-    observer = new MutationObserver(markDirty);
+    observer = new MutationObserver((records) => {
+      for (const m of records) {
+        if (!isPurePopupMutation(m)) {
+          markDirty();
+          return;
+        }
+      }
+    });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
+      characterData: true,
       attributes: true,
-      attributeFilter: ["data-patch-tip-id"],
+      attributeFilter: ["data-patch-tip-id", "style", "class"],
     });
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(markDirty);

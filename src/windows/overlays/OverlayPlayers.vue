@@ -6,7 +6,7 @@ import { useMatchesStore } from "@/stores/matches";
 import { aggregateScoreColor, formatAggregateScore, tierBadge } from "@/lib/scoreTheme";
 import type { LivePlayerCard } from "@/types/ipc";
 
-const { layout } = useOverlayLayout();
+const { layout, previewActive } = useOverlayLayout();
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
 
@@ -35,7 +35,7 @@ function shortTier(card: LivePlayerCard): { text: string; cls: string } {
 <template>
   <!-- Default TOP-LEFT compact 10-player overview card (unmounted when disabled/empty -> zero hidden DOM/img) -->
   <div
-    v-if="layout.players.enabled && hasPlayers"
+    v-if="layout.players.enabled && (previewActive || hasPlayers)"
     class="flex h-full w-full flex-col justify-between rounded-xl border border-[#38d9e8]/40 bg-[#090e17]/94 p-2"
     :style="layout.opacity + 0.06 < 0.99 ? { opacity: Math.min(1, layout.opacity + 0.06) } : undefined"
   >

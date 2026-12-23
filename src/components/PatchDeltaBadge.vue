@@ -128,6 +128,7 @@ function scopeBadgeCls(scope: string): string {
     <!-- Rich Floating Hextech Detail Card -->
     <div
       v-if="isOpen"
+      data-patch-tip-popup
       class="pointer-events-none absolute z-[90] w-[290px] rounded-[10px] border bg-[#080d18]/[0.98] px-3 py-2.5 text-left shadow-[0_14px_36px_rgba(0,0,0,0.85)]"
       :class="[tipBorderCls, tipPosCls]"
     >

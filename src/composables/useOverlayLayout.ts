@@ -5,32 +5,46 @@ import type { OverlayLayoutConfig } from "@/types/ipc";
 
 export function useOverlayLayout() {
   const layout = ref<OverlayLayoutConfig>(structuredClone(DEFAULT_LAYOUT));
-  let unlisten: (() => void) | null = null;
+  const previewActive = ref(false);
+  let unlisteners: Array<() => void> = [];
   let disposed = false;
 
   onMounted(async () => {
-    const initial = await safeInvoke<OverlayLayoutConfig>("get_overlay_layout");
+    const [fnLayout, fnPreview] = await Promise.all([
+      safeListen<OverlayLayoutConfig>("overlay:layout", (next) => {
+        layout.value = next;
+      }),
+      safeListen<boolean>("overlay:preview", (active) => {
+        previewActive.value = Boolean(active);
+      }),
+    ]);
+    if (disposed) {
+      fnLayout();
+      fnPreview();
+      return;
+    }
+    unlisteners = [fnLayout, fnPreview];
+
+    const [initial, initialPreview] = await Promise.all([
+      safeInvoke<OverlayLayoutConfig>("get_overlay_layout"),
+      safeInvoke<boolean>("get_overlay_preview_active"),
+    ]);
     if (disposed) return;
     if (initial) {
       layout.value = initial;
     }
-    const fn = await safeListen<OverlayLayoutConfig>("overlay:layout", (next) => {
-      layout.value = next;
-    });
-    if (disposed) {
-      fn();
-    } else {
-      unlisten = fn;
+    if (typeof initialPreview === "boolean") {
+      previewActive.value = initialPreview;
     }
   });
 
   onUnmounted(() => {
     disposed = true;
-    if (unlisten) {
-      unlisten();
-      unlisten = null;
+    for (const fn of unlisteners) {
+      fn();
     }
+    unlisteners = [];
   });
 
-  return { layout };
+  return { layout, previewActive };
 }
