@@ -3,181 +3,25 @@ import { computed } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
-import type { BuildAdvisory, ItemMeta } from "@/types/ipc";
+import { normalizeItemId, useDDragonHelpers } from "@/lib/ddragonHelpers";
+import {
+  BOOT_BASE_IDS,
+  STARTER_BASE_IDS,
+  augmentRarityBorderCls,
+  isAugmentAdvisory,
+  itemFitsArchetypeFrontend,
+  pct,
+  threatTagCls,
+  urgencyScore,
+} from "@/lib/buildStyleMap";
+import BuildAdvisorySection from "./build/BuildAdvisorySection.vue";
+import BuildNextGoalFooter from "./build/BuildNextGoalFooter.vue";
+import type { BuildAdvisory } from "@/types/ipc";
 
 const { layout } = useOverlayLayout();
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
-
-// Known LoL/ARAM/KIWI base IDs for boots and starter/consumable filtering
-const BOOT_BASE_IDS = new Set<number>([
-  1001, 2422, 3005, 3006, 3009, 3010, 3013, 3020, 3047, 3111, 3117, 3158,
-]);
-
-const STARTER_BASE_IDS = new Set<number>([
-  1054, 1055, 1056, 1082, 1083, 2003, 2031, 2051, 2055, 3112, 3177, 3184, 3802,
-]);
-
-const ENCHANTER_BASES = new Set<number>([
-  6617, 2526, 6616, 3504, 6621, 3107, 3222, 6620, 4005, 2065, 3109, 3190, 4011,
-]);
-const ON_HIT_BASES = new Set<number>([3153, 3124, 3091, 3302, 6672, 3115]);
-const LETHALITY_BASES = new Set<number>([3142, 6696, 3814, 6701, 6697, 6695, 6694, 3179, 6698]);
-const BRUISER_SPECIAL_BASES = new Set<number>([6333, 3156, 6692]);
-
-const URGENCY_RANK: Record<string, number> = {
-  high: 0,
-  medium: 1,
-  info: 2,
-};
-
-function normalizeItemId(id: number): number {
-  return id >= 10000 ? id % 10000 : id;
-}
-
-function resolveItemMeta(id: number): ItemMeta | null {
-  if (!id || id <= 0) return null;
-  return (
-    matchesStore.itemMeta(id) ??
-    (id >= 10000 ? matchesStore.itemMeta(id % 10000) : null)
-  );
-}
-
-function itemIcon(id: number): string {
-  return resolveItemMeta(id)?.iconUrl ?? "";
-}
-
-function itemName(id: number): string {
-  return resolveItemMeta(id)?.name ?? `#${id}`;
-}
-
-function pct(v: number | null | undefined): string {
-  return typeof v === "number" && v > 0 ? `${(v * 100).toFixed(1)}%` : "—";
-}
-
-function isAugmentAdvisory(adv: BuildAdvisory): boolean {
-  return (
-    adv.triggerSource === "augment" ||
-    adv.kind === "destiny_weapon" ||
-    adv.kind === "special" ||
-    adv.kind === "augment_synergy"
-  );
-}
-
-function urgencyScore(urgency?: string): number {
-  if (!urgency) return 1;
-  return URGENCY_RANK[urgency] ?? 1;
-}
-
-function augmentRarityBorderCls(level: string): string {
-  if (level === "kPrismatic") {
-    return "border-[#d8b4fe]/90 bg-[#25133b] shadow-[0_0_6px_rgba(192,132,252,0.3)]";
-  }
-  if (level === "kGold") {
-    return "border-[#f5c97a]/90 bg-[#2b200d] shadow-[0_0_6px_rgba(245,201,122,0.25)]";
-  }
-  if (level === "kSilver") {
-    return "border-[#cbd5e1]/80 bg-[#1e293b]";
-  }
-  return "border-[#d4a853]/45 bg-[#151c2c]";
-}
-
-function threatTagCls(tag: string): string {
-  if (tag.includes("叠甲")) {
-    return "border-[#fb7185]/45 bg-[#36111c]/90 text-[#fda4af]";
-  }
-  if (tag.includes("魔抗")) {
-    return "border-[#f472b6]/45 bg-[#331126]/90 text-[#f9a8d4]";
-  }
-  if (tag.includes("回复")) {
-    return "border-[#34d399]/45 bg-[#0a2f25]/90 text-[#6ee7b7]";
-  }
-  if (tag.includes("暴击")) {
-    return "border-[#fbbf24]/50 bg-[#362109]/90 text-[#fde68a]";
-  }
-  if (tag.includes("高盾")) {
-    return "border-[#c084fc]/50 bg-[#271238]/90 text-[#e9d5ff]";
-  }
-  if (tag.includes("强控")) {
-    return "border-[#38bdf8]/45 bg-[#0c2940]/90 text-[#7dd3fc]";
-  }
-  return "border-white/15 bg-white/[0.06] text-[#cbd5e1]";
-}
-
-function counterKindLabel(kind: string): string {
-  switch (kind) {
-    case "penetration":
-      return "穿透";
-    case "grievous":
-      return "重伤";
-    case "defense":
-      return "防装";
-    case "hp_shred":
-      return "切坦";
-    case "anti_shield":
-      return "破盾";
-    default:
-      return "针对";
-  }
-}
-
-function counterCardCls(kind: string, satisfied: boolean): string {
-  if (satisfied) {
-    return "border-[#34d399]/40 bg-gradient-to-r from-[#0b231b] to-[#111622]";
-  }
-  switch (kind) {
-    case "penetration":
-      return "border-[#fb7185]/55 bg-gradient-to-r from-[#281119] to-[#121622]";
-    case "grievous":
-      return "border-[#34d399]/50 bg-gradient-to-r from-[#0f241f] via-[#1c131c] to-[#121622]";
-    case "defense":
-      return "border-[#38bdf8]/50 bg-gradient-to-r from-[#0e1f33] via-[#141930] to-[#121622]";
-    case "hp_shred":
-      return "border-[#f59e0b]/55 bg-gradient-to-r from-[#261a0b] to-[#121622]";
-    case "anti_shield":
-      return "border-[#c084fc]/55 bg-gradient-to-r from-[#211330] to-[#121622]";
-    default:
-      return "border-[#38bdf8]/40 bg-gradient-to-r from-[#131d2d] to-[#121622]";
-  }
-}
-
-function counterKindPillCls(kind: string, satisfied: boolean): string {
-  if (satisfied) {
-    return "border-[#34d399]/60 bg-[#064e3b]/85 text-[#6ee7b7]";
-  }
-  switch (kind) {
-    case "penetration":
-      return "border-[#fb7185]/65 bg-[#4c0d1f]/90 text-[#fda4af]";
-    case "grievous":
-      return "border-[#34d399]/65 bg-[#0b3b2c]/90 text-[#a7f3d0]";
-    case "defense":
-      return "border-[#38bdf8]/60 bg-[#0c3554]/90 text-[#7dd3fc]";
-    case "hp_shred":
-      return "border-[#fbbf24]/65 bg-[#452708]/90 text-[#fde68a]";
-    case "anti_shield":
-      return "border-[#c084fc]/65 bg-[#33154d]/90 text-[#e9d5ff]";
-    default:
-      return "border-[#38bdf8]/50 bg-[#0e2d47]/85 text-[#7dd3fc]";
-  }
-}
-
-function counterTitleCls(kind: string, satisfied: boolean): string {
-  if (satisfied) return "text-[#6ee7b7]";
-  switch (kind) {
-    case "penetration":
-      return "text-[#ffe4e6]";
-    case "grievous":
-      return "text-[#d1fae5]";
-    case "defense":
-      return "text-[#e0f2fe]";
-    case "hp_shred":
-      return "text-[#fef3c7]";
-    case "anti_shield":
-      return "text-[#f3e8ff]";
-    default:
-      return "text-[#f1f5f9]";
-  }
-}
+const { itemMeta: resolveItemMeta, itemIcon, itemName } = useDDragonHelpers();
 
 // Protect HUD legibility over bright game VFX: gently clamp opacity to [0.92, 0.98]
 const safeOpacity = computed(() => {
@@ -478,45 +322,8 @@ const situationalPoolIds = computed<number[]>(() => {
 
   const arch = activeArchetype.value;
   const isPivoted = isPivotedArchetype.value;
-  const archHasAny = (archKey: string, preds: string[]): boolean => {
-    const k = archKey.trim().toLowerCase();
-    const tokens = k.split(/[_\-\s/]+/);
-    return preds.some((p) => k === p || tokens.includes(p));
-  };
-  const itemFitsArch = (id: number, archKey: string): boolean => {
-    const base = normalizeItemId(id);
-    const tags = resolveItemMeta(id)?.tags ?? [];
-    if (archHasAny(archKey, ["utility", "support", "enchanter"])) {
-      return ENCHANTER_BASES.has(base);
-    }
-    if (archHasAny(archKey, ["ap", "mage"])) {
-      return !ENCHANTER_BASES.has(base) && tags.includes("SpellDamage");
-    }
-    if (archHasAny(archKey, ["tank"])) {
-      return (
-        !ENCHANTER_BASES.has(base) &&
-        !tags.includes("SpellDamage") &&
-        !tags.includes("Damage") &&
-        (tags.includes("Health") || tags.includes("Armor") || tags.includes("SpellBlock"))
-      );
-    }
-    if (archHasAny(archKey, ["crit"])) {
-      return tags.includes("CriticalStrike");
-    }
-    if (archHasAny(archKey, ["on_hit", "onhit"])) {
-      return ON_HIT_BASES.has(base) || tags.includes("OnHit") || tags.includes("AttackSpeed");
-    }
-    if (archHasAny(archKey, ["lethality", "assassin"])) {
-      return LETHALITY_BASES.has(base) || tags.includes("ArmorPenetration");
-    }
-    if (archHasAny(archKey, ["ad"])) {
-      return tags.includes("Damage") || tags.includes("ArmorPenetration");
-    }
-    if (archHasAny(archKey, ["bruiser", "fighter"])) {
-      return BRUISER_SPECIAL_BASES.has(base) || (tags.includes("Damage") && tags.includes("Health"));
-    }
-    return true;
-  };
+  const itemFitsArch = (id: number, archKey: string): boolean =>
+    itemFitsArchetypeFrontend(id, archKey, resolveItemMeta(id));
 
   if (isPivoted && arch) {
     // Pivoted Pass 0: Remaining high-Elo core variants inside the pivoted archetype itself
@@ -583,12 +390,6 @@ const hasBuildContent = computed(() => {
     situationalPoolIds.value.length > 0
   );
 });
-
-const nextGoal = computed(() => liveStore.client.nextItemGoal);
-
-const formattedCurrentGold = computed(() =>
-  Math.floor(liveStore.client.currentGold || 0).toLocaleString("en-US")
-);
 </script>
 
 <template>
@@ -764,198 +565,12 @@ const formattedCurrentGold = computed(() =>
         class="hex-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden"
         :class="isDense ? 'gap-1' : 'gap-1.5'"
       >
-        <!-- Section A: 符文联动出装 (Augment-Linked Synergy) -->
-        <div v-if="augmentAdvisories.length" class="flex shrink-0 flex-col gap-1">
-          <div class="flex items-center justify-between px-0.5 text-[10px] font-bold leading-none">
-            <span class="inline-flex items-center gap-1 text-[#f5c97a]">
-              <svg class="h-2.5 w-2.5 shrink-0" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path d="M9.5 1.25L3.25 9h4.1l-.85 5.75L12.75 7h-4.1l.85-5.75z" />
-              </svg>
-              符文联动出装
-            </span>
-            <span class="text-[#94a3b8]">强化质变核心</span>
-          </div>
-
-          <div
-            v-for="adv in augmentAdvisories"
-            :key="adv.id"
-            class="rounded-lg border px-2 shadow-[inset_0_1px_0_rgba(254,240,138,0.16)]"
-            :class="[
-              adv.kind === 'destiny_weapon' && !adv.satisfied
-                ? 'border-[#fbbf24]/85 bg-gradient-to-r from-[#3a2207] via-[#24190c] to-[#121622] shadow-[0_0_14px_rgba(245,158,11,0.22)]'
-                : 'border-[#f5c97a]/55 bg-gradient-to-r from-[#241b0d] to-[#121622]',
-              isDense ? 'py-1' : 'py-1.5',
-            ]"
-          >
-            <div class="flex items-center justify-between gap-1.5">
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-1">
-                  <span
-                    v-if="adv.kind === 'destiny_weapon' && !adv.satisfied"
-                    class="shrink-0 rounded bg-[#f59e0b] px-1 py-[1px] text-[9px] font-black leading-none text-[#140f05]"
-                  >
-                    首件必锁
-                  </span>
-                  <span class="truncate text-[11.5px] font-extrabold leading-tight text-[#fef08a]">
-                    {{ adv.title }}
-                  </span>
-                  <span
-                    v-if="adv.kind === 'destiny_weapon' && !adv.satisfied"
-                    class="shrink-0 text-[9px] font-bold leading-none text-[#fca5a5]"
-                  >
-                    不可售出
-                  </span>
-                  <span
-                    v-else-if="adv.satisfied"
-                    class="shrink-0 rounded border border-[#34d399]/60 bg-[#064e3b]/85 px-1 py-[1px] text-[9px] font-bold leading-none text-[#6ee7b7]"
-                  >
-                    {{ adv.kind === 'destiny_weapon' ? '已锁定' : '已配齐' }}
-                  </span>
-                </div>
-                <div
-                  class="mt-0.5 text-[10.5px] leading-tight text-[#e5d5b3]"
-                  :class="adv.kind === 'destiny_weapon' && !adv.satisfied ? 'line-clamp-2' : 'truncate'"
-                  :title="adv.detail"
-                >
-                  {{ adv.detail }}
-                </div>
-              </div>
-
-              <!-- 24x24 Recommended Synergy Item Icons -->
-              <div v-if="adv.itemIds.length" class="flex shrink-0 items-center gap-1">
-                <div
-                  v-for="iid in adv.itemIds.slice(0, 3)"
-                  :key="iid"
-                  class="relative h-6 w-6 shrink-0"
-                  :title="itemName(iid)"
-                >
-                  <img
-                    v-if="itemIcon(iid)"
-                    :src="itemIcon(iid)"
-                    :alt="itemName(iid)"
-                    decoding="async"
-                    width="24"
-                    height="24"
-                    class="h-6 w-6 rounded border object-cover"
-                    :class="
-                      isItemOwned(iid)
-                        ? 'border-[#34d399] ring-1 ring-[#34d399]/80'
-                        : 'border-[#f5c97a]/55'
-                    "
-                  />
-                  <span
-                    v-else
-                    class="flex h-6 w-6 items-center justify-center rounded border border-[#f5c97a]/40 bg-[#1a150c] text-[8.5px] font-bold text-[#fde68a]"
-                  >
-                    {{ iid % 10000 }}
-                  </span>
-                  <span
-                    v-if="isItemOwned(iid)"
-                    class="absolute -bottom-0.5 -right-0.5 flex h-3 w-3 items-center justify-center rounded-sm bg-[#10b981] text-[8px] font-black leading-none text-[#042f1e]"
-                  >
-                    ✓
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Section B: 针对出装推荐 (Enemy-Equipment Counter-Builds) -->
-        <div v-if="counterAdvisories.length" class="flex shrink-0 flex-col gap-1">
-          <div class="flex items-center justify-between px-0.5 text-[10px] font-bold leading-none">
-            <span class="inline-flex items-center gap-1 text-[#fda4af]">
-              <svg class="h-2.5 w-2.5 shrink-0" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <path
-                  d="M8 1.25L2.5 3.6v4.2c0 3.35 2.34 6.14 5.5 6.95 3.16-.81 5.5-3.6 5.5-6.95V3.6L8 1.25z"
-                />
-              </svg>
-              针对出装推荐
-            </span>
-            <span class="text-[#94a3b8]">按敌方已出装备实时判定</span>
-          </div>
-
-          <div
-            v-for="adv in counterAdvisories"
-            :key="adv.id"
-            class="rounded-lg border px-2"
-            :class="[counterCardCls(adv.kind, adv.satisfied), isDense ? 'py-1' : 'py-1.5']"
-          >
-            <div class="flex items-center justify-between gap-1.5">
-              <div class="min-w-0 flex-1">
-                <div class="flex items-center gap-1 overflow-hidden">
-                  <span
-                    class="shrink-0 rounded border px-1 py-[1px] text-[9.5px] font-extrabold leading-none"
-                    :class="counterKindPillCls(adv.kind, adv.satisfied)"
-                  >
-                    {{ counterKindLabel(adv.kind) }}
-                  </span>
-                  <span
-                    class="truncate text-[11px] font-extrabold leading-tight"
-                    :class="counterTitleCls(adv.kind, adv.satisfied)"
-                  >
-                    {{ adv.title }}
-                  </span>
-                  <span
-                    v-if="adv.triggerSource === 'death_audit'"
-                    class="shrink-0 rounded border border-[#f59e0b]/65 bg-[#3b1c0a]/90 px-1 py-[1px] text-[9px] font-extrabold leading-none text-[#fde68a]"
-                  >
-                    阵亡推荐
-                  </span>
-                  <span
-                    v-else-if="adv.satisfied"
-                    class="shrink-0 rounded border border-[#34d399]/60 bg-[#064e3b]/85 px-1 py-[1px] text-[9px] font-bold leading-none text-[#6ee7b7]"
-                  >
-                    已针对 ✓
-                  </span>
-                </div>
-                <div
-                  class="mt-0.5 truncate text-[10.5px] leading-tight text-[#dbe4f0]"
-                  :title="adv.detail"
-                >
-                  {{ adv.detail }}
-                </div>
-              </div>
-
-              <!-- 24x24 Recommended Counter Item Icons -->
-              <div v-if="adv.itemIds.length" class="flex shrink-0 items-center gap-1">
-                <div
-                  v-for="iid in adv.itemIds.slice(0, 3)"
-                  :key="iid"
-                  class="relative h-6 w-6 shrink-0"
-                  :title="itemName(iid)"
-                >
-                  <img
-                    v-if="itemIcon(iid)"
-                    :src="itemIcon(iid)"
-                    :alt="itemName(iid)"
-                    decoding="async"
-                    width="24"
-                    height="24"
-                    class="h-6 w-6 rounded border object-cover"
-                    :class="
-                      isItemOwned(iid)
-                        ? 'border-[#34d399] ring-1 ring-[#34d399]/80'
-                        : 'border-white/25'
-                    "
-                  />
-                  <span
-                    v-else
-                    class="flex h-6 w-6 items-center justify-center rounded border border-white/20 bg-white/[0.06] text-[8.5px] font-bold text-[#e2e8f0]"
-                  >
-                    {{ iid % 10000 }}
-                  </span>
-                  <span
-                    v-if="isItemOwned(iid)"
-                    class="absolute -bottom-0.5 -right-0.5 flex h-3 w-3 items-center justify-center rounded-sm bg-[#10b981] text-[8px] font-black leading-none text-[#042f1e]"
-                  >
-                    ✓
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <BuildAdvisorySection
+          :augment-advisories="augmentAdvisories"
+          :counter-advisories="counterAdvisories"
+          :owned-set="ownedSet"
+          :is-dense="isDense"
+        />
 
         <!-- Section C: 完整出装路线 (HexBox+ Full Progression) -->
         <div
@@ -1363,49 +978,7 @@ const formattedCurrentGold = computed(() =>
         </div>
       </div>
 
-      <!-- 4. Footer: Live Next Item Goal + Tabular Gold -->
-      <div
-        class="flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.09] pt-1 text-[10.5px] leading-none"
-      >
-        <div v-if="nextGoal" class="flex min-w-0 flex-1 items-center gap-1.5">
-          <img
-            v-if="nextGoal.iconUrl || itemIcon(nextGoal.itemId)"
-            :src="nextGoal.iconUrl || itemIcon(nextGoal.itemId)"
-            :alt="nextGoal.itemName"
-            decoding="async"
-            width="16"
-            height="16"
-            class="h-4 w-4 shrink-0 rounded border object-cover"
-            :class="nextGoal.goldDeficit <= 0 ? 'border-[#34d399]' : 'border-white/20'"
-          />
-          <span class="min-w-0 truncate text-[#cbd5e1]" :title="nextGoal.itemName">
-            下一件 <b class="font-bold text-[#f8fafc]">{{ nextGoal.itemName }}</b>
-            <span class="mx-1 text-[#64748b]">·</span>
-            <span
-              v-if="nextGoal.goldDeficit <= 0"
-              class="font-extrabold text-[#34d399]"
-            >
-              可购 ✓
-            </span>
-            <span v-else class="num font-bold text-[#fde68a]">
-              差 {{ Math.ceil(nextGoal.goldDeficit).toLocaleString("en-US") }}G
-            </span>
-          </span>
-        </div>
-        <span v-else class="truncate text-[#94a3b8]">点击穿透 · 退局即隐</span>
-
-        <span
-          v-if="liveStore.client.connected"
-          class="num inline-flex shrink-0 items-center gap-1 font-extrabold text-[#fef08a]"
-        >
-          <svg class="h-3 w-3 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle cx="8" cy="8" r="6.75" fill="#d99b26" stroke="#fef08a" stroke-width="1.1" />
-            <circle cx="8" cy="8" r="4.3" stroke="#78350f" stroke-opacity="0.55" stroke-width="0.9" />
-            <path d="M8 4.9L9.85 8L8 11.1L6.15 8L8 4.9Z" fill="#fef9c3" />
-          </svg>
-          {{ formattedCurrentGold }} G
-        </span>
-      </div>
+      <BuildNextGoalFooter />
     </div>
   </div>
 </template>

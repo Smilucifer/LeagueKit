@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
+import { LOL_HIGH_FREQ_KEYS, mapKeyboardCodeToToken } from "@/lib/hotkeyCodes";
 import {
   Keyboard,
   Eye,
@@ -34,22 +35,6 @@ const surfaceMeta: {
   { key: "players", label: "本局十人", desc: "十人速览（默认关闭）" },
 ];
 
-const LOL_HIGH_FREQ_KEYS = new Set([
-  "Q",
-  "W",
-  "E",
-  "R",
-  "D",
-  "F",
-  "B",
-  "P",
-  "Tab",
-  "1",
-  "2",
-  "3",
-  "4",
-]);
-
 const recordingTarget = ref<RecorderTarget | null>(null);
 const sideHint = ref<{ text: string; tone: "ok" | "warn" | "error" | "muted" } | null>(null);
 const ocrHint = ref<{ text: string; tone: "ok" | "warn" | "error" | "muted" } | null>(null);
@@ -61,69 +46,6 @@ const hasElevationWarning = computed(
 const hasWindowModeWarning = computed(
   () => Boolean(store.windowMode?.found && !store.windowMode.overlayCompatible)
 );
-
-function mapKeyboardCodeToToken(code: string): string | null {
-  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
-  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
-  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
-  if (/^Numpad[0-9]$/.test(code)) return code;
-  switch (code) {
-    case "Backquote":
-      return "`";
-    case "Minus":
-      return "-";
-    case "Equal":
-      return "=";
-    case "BracketLeft":
-      return "[";
-    case "BracketRight":
-      return "]";
-    case "Backslash":
-      return "\\";
-    case "Semicolon":
-      return ";";
-    case "Quote":
-      return "'";
-    case "Comma":
-      return ",";
-    case "Period":
-      return ".";
-    case "Slash":
-      return "/";
-    case "Space":
-      return "Space";
-    case "Tab":
-      return "Tab";
-    case "Insert":
-      return "Insert";
-    case "Delete":
-      return "Delete";
-    case "Home":
-      return "Home";
-    case "End":
-      return "End";
-    case "PageUp":
-      return "PageUp";
-    case "PageDown":
-      return "PageDown";
-    case "ArrowUp":
-      return "Up";
-    case "ArrowDown":
-      return "Down";
-    case "ArrowLeft":
-      return "Left";
-    case "ArrowRight":
-      return "Right";
-    case "NumpadAdd":
-    case "NumpadSubtract":
-    case "NumpadMultiply":
-    case "NumpadDivide":
-    case "NumpadDecimal":
-      return code;
-    default:
-      return null;
-  }
-}
 
 function toggleRecorder(target: RecorderTarget) {
   if (recordingTarget.value === target) {
