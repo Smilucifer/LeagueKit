@@ -668,6 +668,7 @@ pub fn resolve_active_archetype(
     })
 }
 
+#[cfg(test)]
 pub fn resolve_active_archetype_key(
     build: &HexHeroBuildDetail,
     owned_item_ids: &[u32],

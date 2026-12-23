@@ -4,29 +4,15 @@ use crate::sources;
 use crate::sources::ddragon::FrontendDDragonCatalog;
 use crate::sources::hex101::HexDataSnapshot;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 #[tauri::command]
 pub async fn get_ddragon_meta(
+    app: AppHandle,
     state: State<'_, ManagedState>,
 ) -> Result<FrontendDDragonCatalog, String> {
-    {
-        let current = Arc::clone(&*state.0.ddragon.read().await);
-        if !current.champions.is_empty() {
-            return Ok(current.to_frontend_dto());
-        }
-    }
-    let loaded = sources::ddragon::load_or_fetch_catalog(&state.0.hex_http).await;
-    if !loaded.champions.is_empty() {
-        let dto = loaded.to_frontend_dto();
-        let mut guard = state.0.ddragon.write().await;
-        *guard = Arc::new(loaded);
-        drop(guard);
-        state.0.bump_catalog_version();
-        Ok(dto)
-    } else {
-        Ok(state.0.ddragon.read().await.to_frontend_dto())
-    }
+    let (cat, _) = state.0.ensure_ddragon_loaded(Some(&app)).await;
+    Ok(cat.to_frontend_dto())
 }
 
 pub fn merge_hex_snapshot(
@@ -55,42 +41,16 @@ pub fn merge_hex_snapshot(
 
 #[tauri::command]
 pub async fn get_hex_data(
+    app: AppHandle,
     state: State<'_, ManagedState>,
     force_refresh: Option<bool>,
 ) -> Result<HexDataSnapshot, String> {
     let force = force_refresh.unwrap_or(false);
-    if !force {
-        let current = Arc::clone(&*state.0.hex_data.read().await);
-        if !current.augments.is_empty() && !current.high_elo_heroes.is_empty() {
-            return Ok((*current).clone());
-        }
-    }
-    let (loaded, he_ranks) = tokio::join!(
-        sources::hex101::load_or_fetch_hex_data(&state.0.hex_http, force),
-        sources::aramkit::load_or_fetch_high_elo_champion_rankings(&state.0.hex_http, force)
-    );
+    let (snap, _) = state.0.ensure_hex_data_loaded(force, Some(&app)).await;
     if force || state.0.big_data_stages.read().await.by_augment.is_empty() {
-        let st = Arc::clone(&state.0);
-        tauri::async_runtime::spawn(async move {
-            let bd = sources::aramkit::load_or_fetch_bigdata_stages(&st.hex_http, force).await;
-            if !bd.by_augment.is_empty() {
-                let mut guard = st.big_data_stages.write().await;
-                *guard = Arc::new(bd);
-            }
-        });
+        state.0.spawn_big_data_stages_refresh(force);
     }
-    let existing = Arc::clone(&*state.0.hex_data.read().await);
-    let merged = merge_hex_snapshot(&existing, loaded, he_ranks);
-    if !merged.catalog.is_empty()
-        || !merged.augments.is_empty()
-        || !merged.high_elo_heroes.is_empty()
-    {
-        let mut guard = state.0.hex_data.write().await;
-        *guard = Arc::new(merged.clone());
-        drop(guard);
-        state.0.bump_catalog_version();
-    }
-    Ok(merged)
+    Ok((*snap).clone())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -116,7 +76,6 @@ pub struct PersonalAugmentAudit {
     qualified_count: usize,
     top_best: Vec<PersonalAugmentStatRow>,
     top_traps: Vec<PersonalAugmentStatRow>,
-    all_qualified: Vec<PersonalAugmentStatRow>,
 }
 
 #[tauri::command]
@@ -149,7 +108,6 @@ pub async fn get_personal_augment_audit(
             qualified_count: 0,
             top_best: Vec::new(),
             top_traps: Vec::new(),
-            all_qualified: Vec::new(),
         });
     }
 
@@ -248,7 +206,6 @@ pub async fn get_personal_augment_audit(
             qualified_count,
             top_best,
             top_traps,
-            all_qualified: rows,
         })
     })
     .await
@@ -287,6 +244,7 @@ pub async fn get_duo_chemistry_report(
     let storage = Arc::clone(&state.0.storage);
     let catalog = Arc::clone(&*state.0.ddragon.read().await);
     tokio::task::spawn_blocking(move || {
+        let _prio = crate::ocr::BgThreadPriorityGuard::enter();
         lcu::analytics::build_duo_chemistry_report(&storage, &catalog, &target_puuid, &qf)
     })
     .await
@@ -295,28 +253,11 @@ pub async fn get_duo_chemistry_report(
 
 #[tauri::command]
 pub async fn get_patch_notes(
+    app: AppHandle,
     state: State<'_, ManagedState>,
     force_refresh: Option<bool>,
 ) -> Result<sources::patch_notes::PatchNotesSnapshot, String> {
     let force = force_refresh.unwrap_or(false);
-    if !force {
-        let cur = Arc::clone(&*state.0.patch_notes.read().await);
-        if !cur.patch_version.is_empty() && (!cur.champions.is_empty() || !cur.augments.is_empty()) {
-            return Ok((*cur).clone());
-        }
-    }
-    let dd = Arc::clone(&*state.0.ddragon.read().await);
-    let hex = Arc::clone(&*state.0.hex_data.read().await);
-    let snap = sources::patch_notes::load_or_fetch_patch_notes(
-        &state.0.sgp_http,
-        &dd,
-        &hex.catalog,
-        force,
-    )
-    .await;
-    if !snap.champions.is_empty() || !snap.augments.is_empty() {
-        let mut guard = state.0.patch_notes.write().await;
-        *guard = Arc::new(snap.clone());
-    }
-    Ok(snap)
+    let snap = state.0.ensure_patch_notes_loaded(force, Some(&app)).await;
+    Ok((*snap).clone())
 }

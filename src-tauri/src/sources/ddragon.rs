@@ -388,7 +388,8 @@ fn parse_semver_key(ver: &str) -> (u32, u32, u32) {
     )
 }
 
-fn load_latest_cached_catalog() -> Option<DDragonCatalog> {
+/// Synchronously load the newest version-bound Data Dragon catalog from disk cache.
+pub fn load_latest_cached_catalog() -> Option<DDragonCatalog> {
     let root = cache_dir()?;
     let entries = std::fs::read_dir(&root).ok()?;
     let mut candidates: Vec<((u32, u32, u32), String, PathBuf)> = entries
@@ -417,8 +418,23 @@ fn load_latest_cached_catalog() -> Option<DDragonCatalog> {
     None
 }
 
-/// Load Data Dragon catalog, preferring version-bound disk cache and refreshing automatically on patch bump.
-pub async fn load_or_fetch_catalog(client: &Client) -> DDragonCatalog {
+/// Non-blocking EcoQoS disk cache loader for instant startup (<10ms on warm cache).
+pub async fn load_cached_catalog_async() -> Option<DDragonCatalog> {
+    tokio::task::spawn_blocking(|| {
+        let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+        load_latest_cached_catalog()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Check `versions.json` and download/parse a newer Data Dragon catalog ONLY if `remote_version`
+/// differs from `current_version`. All disk I/O and multi-MB JSON parsing run under EcoQoS.
+pub async fn refresh_catalog_if_newer(
+    client: &Client,
+    current_version: Option<&str>,
+) -> Option<DDragonCatalog> {
     let remote_version = match client
         .get("https://ddragon.leagueoflegends.com/api/versions.json")
         .send()
@@ -432,24 +448,28 @@ pub async fn load_or_fetch_catalog(client: &Client) -> DDragonCatalog {
         _ => None,
     };
 
-    // Offline / versions.json timeout: immediately use the newest local cached version
-    // instead of blocking another full timeout trying to download FALLBACK_VERSION.
-    let Some(version) = remote_version else {
-        if let Some(cat) = load_latest_cached_catalog() {
-            return cat;
-        }
-        return DDragonCatalog::default();
-    };
+    let version = remote_version?;
+    if current_version.is_some_and(|cur| !cur.is_empty() && cur == version) {
+        return None;
+    }
 
     let version_dir = cache_dir().map(|d| d.join(&version));
     let champ_path = version_dir.as_ref().map(|d| d.join("champion.json"));
     let item_path = version_dir.as_ref().map(|d| d.join("item.json"));
 
     if let (Some(cp), Some(ip)) = (&champ_path, &item_path) {
-        if let (Ok(cj), Ok(ij)) = (std::fs::read_to_string(cp), std::fs::read_to_string(ip)) {
-            if let Ok(cat) = parse_catalog(&version, &cj, &ij) {
-                return cat;
-            }
+        let cp_c = cp.clone();
+        let ip_c = ip.clone();
+        let ver_c = version.clone();
+        if let Ok(Some(cat)) = tokio::task::spawn_blocking(move || {
+            let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+            let cj = std::fs::read_to_string(&cp_c).ok()?;
+            let ij = std::fs::read_to_string(&ip_c).ok()?;
+            parse_catalog(&ver_c, &cj, &ij).ok()
+        })
+        .await
+        {
+            return Some(cat);
         }
     }
 
@@ -465,7 +485,10 @@ pub async fn load_or_fetch_catalog(client: &Client) -> DDragonCatalog {
     if let (Ok(cr), Ok(ir)) = (champ_res, item_res) {
         if cr.status().is_success() && ir.status().is_success() {
             if let (Ok(cj), Ok(ij)) = (cr.text().await, ir.text().await) {
-                if let Ok(cat) = parse_catalog(&version, &cj, &ij) {
+                let ver_c = version.clone();
+                let parsed = tokio::task::spawn_blocking(move || {
+                    let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                    let cat = parse_catalog(&ver_c, &cj, &ij).ok()?;
                     if let (Some(dir), Some(cp), Some(ip)) =
                         (&version_dir, &champ_path, &item_path)
                     {
@@ -473,20 +496,29 @@ pub async fn load_or_fetch_catalog(client: &Client) -> DDragonCatalog {
                         let _ = crate::sources::atomic_write_str(cp, &cj);
                         let _ = crate::sources::atomic_write_str(ip, &ij);
                     }
-                    return cat;
+                    Some(cat)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(cat) = parsed {
+                    return Some(cat);
                 }
             }
         }
     }
+    None
+}
 
-    if let Some(cat) = load_latest_cached_catalog() {
+/// Load Data Dragon catalog, preferring version-bound disk cache and refreshing automatically on patch bump.
+pub async fn load_or_fetch_catalog(client: &Client) -> DDragonCatalog {
+    if let Some(cat) = refresh_catalog_if_newer(client, None).await {
         return cat;
     }
-
-    DDragonCatalog {
-        version,
-        ..Default::default()
+    if let Some(cat) = load_cached_catalog_async().await {
+        return cat;
     }
+    DDragonCatalog::default()
 }
 
 #[cfg(test)]

@@ -188,10 +188,11 @@ pub struct HexHeroBuildDetail {
     pub first_items: Vec<HexBuildItemRow>,
     pub situational: Vec<HexBuildItemRow>,
     pub skills: Vec<HexSkillPlan>,
+    #[serde(default, skip_serializing)]
     pub partners: Vec<HexSynergyPartner>,
     #[serde(default)]
     pub guide: Option<HeroKiwiGuideSummary>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub augment_combos: Vec<HexAugmentCombo>,
     #[serde(default)]
     pub hero_augment_stages: HashMap<u32, crate::sources::aramkit::AramkitHeroAugmentProfile>,
@@ -273,7 +274,14 @@ async fn fetch_json_cached(
     ttl_ms: u64,
     force_refresh: bool,
 ) -> Result<Value, String> {
-    let cached = read_disk_cache(key);
+    let key_owned = key.to_string();
+    let cached = tokio::task::spawn_blocking(move || {
+        let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+        read_disk_cache(&key_owned)
+    })
+    .await
+    .ok()
+    .flatten();
     let now = now_ms();
     if !force_refresh {
         if let Some(ref c) = cached {
@@ -293,7 +301,13 @@ async fn fetch_json_cached(
     {
         Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
             Ok(val) if is_valid_101_payload(key, &val) => {
-                write_disk_cache(key, &val);
+                let k_w = key.to_string();
+                let v_w = val.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                    write_disk_cache(&k_w, &v_w);
+                })
+                .await;
                 Ok(val)
             }
             Ok(_) => {

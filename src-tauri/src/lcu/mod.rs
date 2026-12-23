@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GameflowPhase {
@@ -117,35 +117,112 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Single lightweight process-name scan (zero PEB/exe opens) returning
+/// `(LeagueClient.exe PIDs, LeagueClientUx.exe u32 PIDs, LeagueClientUx.exe Pid handles)`.
+fn scan_league_pids(sys: &mut System) -> (Vec<u32>, Vec<u32>, Vec<Pid>) {
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let mut app_pids = Vec::new();
+    let mut ux_pids_u32 = Vec::new();
+    let mut ux_pids = Vec::new();
+    for (pid, proc) in sys.processes() {
+        let name = proc.name().to_string_lossy().to_ascii_lowercase();
+        if name == "leagueclient.exe" || name == "leagueclient" {
+            app_pids.push(pid.as_u32());
+        } else if name == "leagueclientux.exe" || name == "leagueclientux" {
+            ux_pids_u32.push(pid.as_u32());
+            ux_pids.push(*pid);
+        }
+    }
+    (app_pids, ux_pids_u32, ux_pids)
+}
+
 /// Discover LCU credentials:
-/// 1. Inspect running LeagueClientUx.exe command line (works reliably under WeGame where lockfile is often empty).
-/// 2. Fall back to valid lockfile paths.
-/// 3. Fall back to the newest LeagueClientUx.log when LeagueClientUx is confirmed running.
+/// 1. Single lightweight process-name scan — immediately returns `None` if no League client is running
+///    (zero PEB reads, zero lockfile disk I/O while desktop is idle).
+/// 2. Inspect ONLY matched `LeagueClientUx.exe` PIDs for command line & install dir.
+/// 3. Fall back to valid lockfile paths, then `LeagueClientUx.log` reusing the already-scanned PIDs & dir.
 pub fn discover_credentials() -> Option<LcuCredentials> {
-    if let Some(creds) = discover_from_process() {
+    let mut sys = System::new();
+    let (app_pids, ux_pids_u32, ux_pids) = scan_league_pids(&mut sys);
+    if app_pids.is_empty() && ux_pids.is_empty() {
+        return None;
+    }
+    let mut detected_dir: Option<PathBuf> = None;
+    if !ux_pids.is_empty() {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&ux_pids),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::Always)
+                .with_exe(UpdateKind::Always),
+        );
+        for pid in &ux_pids {
+            let Some(proc) = sys.process(*pid) else {
+                continue;
+            };
+            let mut port: Option<u16> = None;
+            let mut token: Option<String> = None;
+            let mut install_dir: Option<PathBuf> = None;
+            for arg in proc.cmd() {
+                let s = arg.to_string_lossy();
+                if let Some(val) = s.strip_prefix("--app-port=") {
+                    port = val.trim_matches('"').parse::<u16>().ok();
+                } else if let Some(val) = s.strip_prefix("--remoting-auth-token=") {
+                    let clean = val.trim_matches('"').to_string();
+                    if !clean.is_empty() {
+                        token = Some(clean);
+                    }
+                } else if let Some(val) = s.strip_prefix("--install-directory=") {
+                    let clean = val.trim_matches('"');
+                    if !clean.is_empty() {
+                        install_dir = Some(PathBuf::from(clean));
+                    }
+                }
+            }
+            if install_dir.is_none() {
+                install_dir = proc.exe().and_then(|p| p.parent()).map(PathBuf::from);
+            }
+            if detected_dir.is_none() {
+                detected_dir = install_dir.clone();
+            }
+            if let (Some(p), Some(t)) = (port, token) {
+                return Some(LcuCredentials {
+                    port: p,
+                    token: t,
+                    source: "wegame-process",
+                    install_dir,
+                });
+            }
+        }
+    }
+    if let Some(creds) = discover_from_lockfile(detected_dir.as_deref()) {
         return Some(creds);
     }
-    if let Some(creds) = discover_from_lockfile() {
-        return Some(creds);
-    }
-    discover_from_ux_log()
+    discover_from_ux_log_with_pids(&app_pids, &ux_pids_u32, detected_dir)
 }
 
 /// Best-effort discovery of LeagueClient installation directory from a running LeagueClientUx process.
 pub fn detect_install_dir_from_process() -> Option<PathBuf> {
     let mut sys = System::new();
+    let (_, _, ux_pids) = scan_league_pids(&mut sys);
+    if ux_pids.is_empty() {
+        return None;
+    }
     sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
+        ProcessesToUpdate::Some(&ux_pids),
         true,
         ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::Always)
             .with_exe(UpdateKind::Always),
     );
-    for proc in sys.processes().values() {
-        let name = proc.name().to_string_lossy().to_ascii_lowercase();
-        if name != "leagueclientux.exe" && name != "leagueclientux" {
+    for pid in &ux_pids {
+        let Some(proc) = sys.process(*pid) else {
             continue;
-        }
+        };
         for arg in proc.cmd() {
             let s = arg.to_string_lossy();
             if let Some(val) = s.strip_prefix("--install-directory=") {
@@ -159,55 +236,6 @@ pub fn detect_install_dir_from_process() -> Option<PathBuf> {
             if let Some(parent) = exe.parent() {
                 return Some(parent.to_path_buf());
             }
-        }
-    }
-    None
-}
-
-fn discover_from_process() -> Option<LcuCredentials> {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_exe(UpdateKind::Always),
-    );
-
-    for proc in sys.processes().values() {
-        let name = proc.name().to_string_lossy().to_ascii_lowercase();
-        if name != "leagueclientux.exe" && name != "leagueclientux" {
-            continue;
-        }
-        let mut port: Option<u16> = None;
-        let mut token: Option<String> = None;
-        let mut install_dir: Option<PathBuf> = None;
-        for arg in proc.cmd() {
-            let s = arg.to_string_lossy();
-            if let Some(val) = s.strip_prefix("--app-port=") {
-                port = val.trim_matches('"').parse::<u16>().ok();
-            } else if let Some(val) = s.strip_prefix("--remoting-auth-token=") {
-                let clean = val.trim_matches('"').to_string();
-                if !clean.is_empty() {
-                    token = Some(clean);
-                }
-            } else if let Some(val) = s.strip_prefix("--install-directory=") {
-                let clean = val.trim_matches('"');
-                if !clean.is_empty() {
-                    install_dir = Some(PathBuf::from(clean));
-                }
-            }
-        }
-        if install_dir.is_none() {
-            install_dir = proc.exe().and_then(|p| p.parent()).map(PathBuf::from);
-        }
-        if let (Some(p), Some(t)) = (port, token) {
-            return Some(LcuCredentials {
-                port: p,
-                token: t,
-                source: "wegame-process",
-                install_dir,
-            });
         }
     }
     None
@@ -258,9 +286,9 @@ pub(crate) fn read_file_shared_lossy(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn discover_from_lockfile() -> Option<LcuCredentials> {
+fn discover_from_lockfile(detected_dir: Option<&Path>) -> Option<LcuCredentials> {
     let mut candidates = Vec::new();
-    if let Some(dir) = detect_install_dir_from_process() {
+    if let Some(dir) = detected_dir {
         candidates.push(dir.join("lockfile"));
     }
     candidates.extend(default_lockfile_candidates());
@@ -277,28 +305,6 @@ fn discover_from_lockfile() -> Option<LcuCredentials> {
         }
     }
     None
-}
-
-/// Collect live PIDs of (LeagueClient.exe, LeagueClientUx.exe).
-/// Works even when WeGame launches LoL elevated as Administrator (unlike reading CommandLine).
-fn running_league_pids() -> (Vec<u32>, Vec<u32>) {
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    let mut app_pids = Vec::new();
-    let mut ux_pids = Vec::new();
-    for (pid, proc) in sys.processes() {
-        let name = proc.name().to_string_lossy().to_ascii_lowercase();
-        if name == "leagueclient.exe" || name == "leagueclient" {
-            app_pids.push(pid.as_u32());
-        } else if name == "leagueclientux.exe" || name == "leagueclientux" {
-            ux_pids.push(pid.as_u32());
-        }
-    }
-    (app_pids, ux_pids)
 }
 
 /// Extract the latest (port, token) pair from a LeagueClientUx log file.
@@ -414,14 +420,16 @@ pub fn ux_log_pid_priority(fname_lower: &str, app_pids: &[u32], ux_pids: &[u32])
     0
 }
 
-fn discover_from_ux_log() -> Option<LcuCredentials> {
-    let (app_pids, ux_pids) = running_league_pids();
+fn discover_from_ux_log_with_pids(
+    app_pids: &[u32],
+    ux_pids: &[u32],
+    detected_dir: Option<PathBuf>,
+) -> Option<LcuCredentials> {
     if app_pids.is_empty() && ux_pids.is_empty() {
         return None;
     }
 
     let mut search_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let detected_dir = detect_install_dir_from_process();
     if let Some(ref dir) = detected_dir {
         search_dirs.push((dir.clone(), dir.clone()));
         search_dirs.push((dir.join("Logs").join("LeagueClient Logs"), dir.clone()));
@@ -445,7 +453,7 @@ fn discover_from_ux_log() -> Option<LcuCredentials> {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            let prio = ux_log_pid_priority(&fname_lower, &app_pids, &ux_pids);
+            let prio = ux_log_pid_priority(&fname_lower, app_pids, ux_pids);
             candidates.push((prio, fname_raw, modified, entry.path(), install_dir.clone()));
         }
     }
@@ -525,9 +533,25 @@ struct RawQueue {
     id: Option<i64>,
 }
 
-pub async fn poll_snapshot(client: &Client, creds: &LcuCredentials) -> Result<ConnectionSnapshot, String> {
+pub async fn poll_snapshot(
+    client: &Client,
+    creds: &LcuCredentials,
+) -> Result<ConnectionSnapshot, String> {
+    poll_snapshot_with_cache(client, creds, None, true).await
+}
+
+/// Lightweight LCU heartbeat & session sync: reuses session-static fields (`summoner`, `sgp_ready`,
+/// `sgp_region`) once populated for the same LCU port, skips `/lol-gameflow/v1/session` when idle,
+/// and always refreshes queue session in `Lobby` or when `force_session_refresh` is requested.
+pub async fn poll_snapshot_with_cache(
+    client: &Client,
+    creds: &LcuCredentials,
+    prev: Option<&ConnectionSnapshot>,
+    force_session_refresh: bool,
+) -> Result<ConnectionSnapshot, String> {
     let base = format!("https://127.0.0.1:{}", creds.port);
     let auth = auth_header(&creds.token);
+    let same_port = prev.and_then(|p| p.port) == Some(creds.port);
 
     let phase_resp = client
         .get(format!("{base}/lol-gameflow/v1/gameflow-phase"))
@@ -541,73 +565,112 @@ pub async fn poll_snapshot(client: &Client, creds: &LcuCredentials) -> Result<Co
     let phase_text = phase_resp.text().await.map_err(|e| e.to_string())?;
     let phase = GameflowPhase::from_lcu_str(&phase_text);
 
-    let summoner = match client
-        .get(format!("{base}/lol-summoner/v1/current-summoner"))
-        .header("Authorization", &auth)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp.json::<RawSummoner>().await.ok().map(|r| {
-            SummonerBrief {
-                puuid: r.puuid.unwrap_or_default(),
-                game_name: r
-                    .game_name
-                    .filter(|s| !s.is_empty())
-                    .or(r.display_name)
-                    .unwrap_or_else(|| "未知召唤师".to_string()),
-                tag_line: r.tag_line.unwrap_or_default(),
-                summoner_level: r.summoner_level.unwrap_or(0),
-                profile_icon_id: r.profile_icon_id.unwrap_or(0),
-            }
-        }),
-        _ => None,
+    let cached_summoner = prev
+        .filter(|_| same_port)
+        .and_then(|p| p.summoner.as_ref())
+        .filter(|s| !s.puuid.is_empty())
+        .cloned();
+    let summoner = if let Some(s) = cached_summoner {
+        Some(s)
+    } else {
+        match client
+            .get(format!("{base}/lol-summoner/v1/current-summoner"))
+            .header("Authorization", &auth)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.json::<RawSummoner>().await.ok().map(|r| {
+                SummonerBrief {
+                    puuid: r.puuid.unwrap_or_default(),
+                    game_name: r
+                        .game_name
+                        .filter(|s| !s.is_empty())
+                        .or(r.display_name)
+                        .unwrap_or_else(|| "未知召唤师".to_string()),
+                    tag_line: r.tag_line.unwrap_or_default(),
+                    summoner_level: r.summoner_level.unwrap_or(0),
+                    profile_icon_id: r.profile_icon_id.unwrap_or(0),
+                }
+            }),
+            _ => None,
+        }
     };
 
-    let queue_id = match client
-        .get(format!("{base}/lol-gameflow/v1/session"))
-        .header("Authorization", &auth)
-        .send()
-        .await
+    let in_queue_phase = matches!(
+        phase,
+        GameflowPhase::Lobby
+            | GameflowPhase::Matchmaking
+            | GameflowPhase::ReadyCheck
+            | GameflowPhase::ChampSelect
+            | GameflowPhase::InProgress
+            | GameflowPhase::WaitingForStats
+            | GameflowPhase::EndOfGame
+    );
+    let queue_id = if !in_queue_phase {
+        None
+    } else if !force_session_refresh
+        && same_port
+        && phase != GameflowPhase::Lobby
+        && prev.map(|p| p.phase == phase).unwrap_or(false)
+        && prev.and_then(|p| p.queue_id).is_some()
     {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<RawGameflowSession>()
+        prev.and_then(|p| p.queue_id)
+    } else {
+        match client
+            .get(format!("{base}/lol-gameflow/v1/session"))
+            .header("Authorization", &auth)
+            .send()
             .await
-            .ok()
-            .and_then(|s| s.game_data)
-            .and_then(|g| g.queue)
-            .and_then(|q| q.id),
-        _ => None,
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<RawGameflowSession>()
+                .await
+                .ok()
+                .and_then(|s| s.game_data)
+                .and_then(|g| g.queue)
+                .and_then(|q| q.id),
+            _ => prev.filter(|_| same_port).and_then(|p| p.queue_id),
+        }
     };
 
-    // Probe SGP entitlement token readiness (read-only)
-    let sgp_ready = match client
-        .get(format!("{base}/entitlements/v1/token"))
-        .header("Authorization", &auth)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<RawEntitlements>()
+    // Probe SGP entitlement token readiness (read-only) once per session until ready
+    let sgp_ready = if same_port && prev.map(|p| p.sgp_ready).unwrap_or(false) {
+        true
+    } else {
+        match client
+            .get(format!("{base}/entitlements/v1/token"))
+            .header("Authorization", &auth)
+            .send()
             .await
-            .ok()
-            .and_then(|e| e.access_token)
-            .map(|t| !t.is_empty())
-            .unwrap_or(false),
-        _ => false,
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<RawEntitlements>()
+                .await
+                .ok()
+                .and_then(|e| e.access_token)
+                .map(|t| !t.is_empty())
+                .unwrap_or(false),
+            _ => false,
+        }
     };
 
-    let sgp_region = match client
-        .get(format!("{base}/riotclient/region-locale"))
-        .header("Authorization", &auth)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<RawRegionLocale>()
+    let cached_region = prev.filter(|_| same_port).and_then(|p| p.sgp_region.clone());
+    let sgp_region = if cached_region.is_some() {
+        cached_region
+    } else {
+        match client
+            .get(format!("{base}/riotclient/region-locale"))
+            .header("Authorization", &auth)
+            .send()
             .await
-            .ok()
-            .and_then(|r| r.region),
-        _ => None,
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<RawRegionLocale>()
+                .await
+                .ok()
+                .and_then(|r| r.region),
+            _ => None,
+        }
     };
 
     Ok(ConnectionSnapshot {

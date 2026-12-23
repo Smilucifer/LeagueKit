@@ -2,7 +2,7 @@ use crate::commands::ManagedState;
 use crate::fsm;
 use crate::lcu::ConnectionSnapshot;
 use crate::overlay::hotkeys::HotkeyBindStatus;
-use crate::overlay::{self, HotkeyProbeItem, OverlayLayoutConfig, WindowModeCheck};
+use crate::overlay::{self, OverlayLayoutConfig, WindowModeCheck};
 use crate::tactics;
 use crate::updater;
 use std::sync::atomic::Ordering;
@@ -15,16 +15,6 @@ pub async fn get_connection_snapshot(
     state: State<'_, ManagedState>,
 ) -> Result<ConnectionSnapshot, String> {
     Ok(state.0.connection.read().await.clone())
-}
-
-#[tauri::command]
-pub async fn probe_hotkey_conflicts(
-    state: State<'_, ManagedState>,
-) -> Result<Vec<HotkeyProbeItem>, String> {
-    let hk = Arc::clone(&state.0.hotkeys);
-    tokio::task::spawn_blocking(move || hk.probe_conflicts())
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

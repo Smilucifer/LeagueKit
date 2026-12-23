@@ -106,7 +106,8 @@ pub struct OverlayLayoutConfig {
     /// Built-in tactical build rule group IDs explicitly muted by the user (Morph A: unified engine catalog)
     #[serde(default)]
     pub disabled_tactical_rule_groups: Vec<String>,
-    #[serde(default = "default_special_build_rules")]
+    /// Legacy <v6 config field kept deserialize-only for one-time migration; no longer persisted or sent via IPC.
+    #[serde(default, skip_serializing)]
     pub special_build_rules: Vec<SpecialBuildRule>,
     pub augments: OverlayBox,
     pub death: OverlayBox,
@@ -126,7 +127,7 @@ impl Default for OverlayLayoutConfig {
             draft_rating_source: default_draft_rating_source(),
             build_dock: default_build_dock(),
             disabled_tactical_rule_groups: Vec::new(),
-            special_build_rules: default_special_build_rules(),
+            special_build_rules: Vec::new(),
             augments: OverlayBox {
                 // Horizontally centered ~1132x145 on 1920x1080 (0.205 + 0.59/2 = 0.500),
                 // raised cleanly above the 3 native augment cards & coin piles (bottom 0.182 < native card top ~0.19).
@@ -191,19 +192,6 @@ impl OverlayLayoutConfig {
         }
         rules
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HotkeyProbeItem {
-    pub id: String,
-    pub label: String,
-    pub key_combo: String,
-    pub free: bool,
-    pub owned_by_self: bool,
-    pub win32_error: u32,
-    pub recommended_role: Option<String>,
-    pub conflict_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,8 +299,8 @@ pub fn sanitize_layout_config(cfg: &mut OverlayLayoutConfig) {
     sanitize_box(&mut cfg.players);
     sanitize_box(&mut cfg.draft);
 
-    // Keep legacy special_build_rules in sync with unified built-in rule disable flags
-    cfg.special_build_rules = cfg.effective_special_build_rules();
+    // Legacy field is deserialize-only for <v6 migration; keep empty in memory after sanitization
+    cfg.special_build_rules.clear();
 }
 
 pub fn load_layout_config() -> OverlayLayoutConfig {
@@ -652,89 +640,6 @@ fn apply_win32_overlay_styles(win: &tauri::WebviewWindow) {
 
 #[cfg(not(windows))]
 fn apply_win32_overlay_styles(_win: &tauri::WebviewWindow) {}
-
-/// Non-destructive Win32 RegisterHotKey + UnregisterHotKey conflict probe (single source of truth).
-#[cfg(windows)]
-pub(crate) fn probe_hotkey_conflicts_with_owned(
-    bound_ocr: Option<(u32, u32)>,
-    bound_side: Option<(u32, u32)>,
-) -> Vec<HotkeyProbeItem> {
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT,
-    };
-
-    struct Spec {
-        id: &'static str,
-        label: &'static str,
-        combo: &'static str,
-        mods: u32,
-        vk: u32,
-        role: Option<&'static str>,
-        hint: Option<&'static str>,
-    }
-
-    let specs = [
-        Spec { id: "f8", label: "推荐 OCR 键", combo: "F8", mods: MOD_NOREPEAT, vk: 0x77, role: Some("OCR 主热键"), hint: None },
-        Spec { id: "alt-backtick", label: "左手速按备选", combo: "Alt+`", mods: MOD_ALT | MOD_NOREPEAT, vk: 0xC0, role: Some("OCR 备选"), hint: None },
-        Spec { id: "f7", label: "HexBox 同位备选", combo: "F7", mods: MOD_NOREPEAT, vk: 0x76, role: Some("OCR 备选"), hint: Some("若与 HexBox 双开冲突") },
-        Spec { id: "f6", label: "十人/流派显隐", combo: "F6", mods: MOD_NOREPEAT, vk: 0x75, role: Some("侧栏显隐"), hint: None },
-        Spec { id: "f9", label: "侧栏备选热键", combo: "F9", mods: MOD_NOREPEAT, vk: 0x78, role: Some("侧栏备选"), hint: None },
-        Spec { id: "alt-a", label: "常见冲突对照", combo: "Alt+A", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x41, role: None, hint: Some("微信默认截图") },
-        Spec { id: "alt-q", label: "常见冲突对照", combo: "Alt+Q", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x51, role: None, hint: Some("QQ/LoL自施法") },
-        Spec { id: "f12", label: "常见冲突对照", combo: "F12", mods: MOD_NOREPEAT, vk: 0x7B, role: None, hint: Some("Steam/LoL截图") },
-        Spec { id: "alt-space", label: "常见冲突对照", combo: "Alt+Space", mods: MOD_ALT | MOD_NOREPEAT, vk: 0x20, role: None, hint: Some("PowerToys") },
-    ];
-
-    let mut out = Vec::with_capacity(specs.len());
-    for (idx, s) in specs.iter().enumerate() {
-        let pair = (s.mods, s.vk);
-        if bound_ocr == Some(pair) || bound_side == Some(pair) {
-            out.push(HotkeyProbeItem {
-                id: s.id.to_string(),
-                label: s.label.to_string(),
-                key_combo: s.combo.to_string(),
-                free: true,
-                owned_by_self: true,
-                win32_error: 0,
-                recommended_role: s.role.map(|r| r.to_string()),
-                conflict_hint: s.hint.map(|h| h.to_string()),
-            });
-            continue;
-        }
-        let probe_id = 0x5A00 + idx as i32;
-        unsafe {
-            let ok = RegisterHotKey(std::ptr::null_mut(), probe_id, s.mods, s.vk);
-            let err = if ok != 0 {
-                UnregisterHotKey(std::ptr::null_mut(), probe_id);
-                0
-            } else {
-                GetLastError()
-            };
-            out.push(HotkeyProbeItem {
-                id: s.id.to_string(),
-                label: s.label.to_string(),
-                key_combo: s.combo.to_string(),
-                free: ok != 0,
-                owned_by_self: false,
-                win32_error: err,
-                recommended_role: s.role.map(|r| r.to_string()),
-                conflict_hint: s.hint.map(|h| h.to_string()),
-            });
-        }
-    }
-    out
-}
-
-#[cfg(windows)]
-pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
-    probe_hotkey_conflicts_with_owned(None, None)
-}
-
-#[cfg(not(windows))]
-pub fn probe_hotkey_conflicts() -> Vec<HotkeyProbeItem> {
-    Vec::new()
-}
 
 pub fn parse_window_mode_from_cfg(content: &str) -> Option<i32> {
     for line in content.lines() {

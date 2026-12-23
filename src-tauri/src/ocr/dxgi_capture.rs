@@ -227,11 +227,16 @@ mod imp {
                 return Err((true, "rect moved outside duplicated output".to_string()));
             }
             unsafe {
-                // Drain up to 4 queued desktop frames non-blockingly so we always read the freshest
-                // desktop image and never latch a pointer-only / blank initial frame (`LastPresentTime == 0`).
-                for attempt in 0..4u32 {
-                    let timeout_ms = if !self.has_cached_frame && attempt == 0 {
-                        20
+                // Drain up to 6 queued desktop frames so we always read the freshest desktop image.
+                // On a freshly created duplication session (`!has_cached_frame`), the first packet is
+                // often a pointer/metadata-only frame (`LastPresentTime == 0`); allow up to 3 brief
+                // VSync waits (16ms each) until the first real desktop frame arrives instead of
+                // timing out immediately at 0ms and falling back to a full-desktop GDI BitBlt stall.
+                let mut initial_waits = 0u32;
+                for _ in 0..6u32 {
+                    let timeout_ms = if !self.has_cached_frame && initial_waits < 3 {
+                        initial_waits += 1;
+                        16
                     } else {
                         0
                     };
@@ -266,7 +271,10 @@ mod imp {
                             copy_res?;
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                            break;
+                            if self.has_cached_frame || initial_waits >= 3 {
+                                break;
+                            }
+                            continue;
                         }
                         Err(e)
                             if e.code() == DXGI_ERROR_ACCESS_LOST
@@ -352,6 +360,23 @@ mod imp {
     }
 
     static DXGI_STATE: OnceLock<Mutex<Option<DxgiSession>>> = OnceLock::new();
+    static DXGI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn has_active_session() -> bool {
+        DXGI_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn release_session() {
+        if !DXGI_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if let Some(mutex) = DXGI_STATE.get() {
+            if let Ok(mut guard) = mutex.lock() {
+                *guard = None;
+                DXGI_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
 
     pub fn capture_rect(rect: ScreenRect) -> Result<BgraImage, String> {
         let mutex = DXGI_STATE.get_or_init(|| Mutex::new(None));
@@ -366,6 +391,7 @@ mod imp {
                 Err((false, msg)) => return Err(msg),
                 Err((true, _)) => {
                     *guard = None;
+                    DXGI_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -375,11 +401,13 @@ mod imp {
         match session.capture_subrect(rect) {
             Ok(img) => {
                 *guard = Some(session);
+                DXGI_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
                 Ok(img)
             }
             Err((false, msg)) => {
                 // Keep freshly created session for subsequent calls even if initial vsync timed out
                 *guard = Some(session);
+                DXGI_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
                 Err(msg)
             }
             Err((true, msg)) => Err(msg),
@@ -392,7 +420,25 @@ pub fn capture_rect(rect: ScreenRect) -> Result<BgraImage, String> {
     imp::capture_rect(rect)
 }
 
+#[cfg(windows)]
+pub fn has_active_session() -> bool {
+    imp::has_active_session()
+}
+
+#[cfg(windows)]
+pub fn release_session() {
+    imp::release_session();
+}
+
 #[cfg(not(windows))]
 pub fn capture_rect(_rect: ScreenRect) -> Result<BgraImage, String> {
     Err("DXGI Desktop Duplication 仅支持 Windows 平台".to_string())
 }
+
+#[cfg(not(windows))]
+pub fn has_active_session() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn release_session() {}

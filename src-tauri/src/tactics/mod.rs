@@ -128,44 +128,56 @@ pub struct LivePlayerArchetype {
     pub build_note: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveTeamTactics {
     pub ally_summary: String,
     pub enemy_summary: String,
     pub enemy_damage_hint: String,
+    #[serde(skip_serializing)]
     pub self_archetype: KiwiArchetype,
+    #[serde(skip_serializing)]
     pub self_damage_profile: DamageProfile,
     pub self_archetype_label: String,
+    #[serde(skip_serializing)]
     pub enemy_tanks: usize,
+    #[serde(skip_serializing)]
     pub enemy_bruisers: usize,
+    #[serde(skip_serializing)]
     pub enemy_squishies: usize,
+    #[serde(skip_serializing)]
     pub enemy_poke: usize,
+    #[serde(skip_serializing)]
     pub enemy_enchanters: usize,
+    #[serde(skip_serializing)]
     pub enemy_ap_count: usize,
+    #[serde(skip_serializing)]
     pub enemy_ad_count: usize,
+    #[serde(skip_serializing)]
     pub enemy_stacked_armor: usize,
+    #[serde(skip_serializing)]
     pub enemy_stacked_mr: usize,
+    #[serde(skip_serializing)]
     pub ally_frontline_count: usize,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_sustain_count: usize,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_hp_stackers: usize,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_shield_count: usize,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_crit_count: usize,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_cc_count: usize,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_armor_names: Vec<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_mr_names: Vec<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_sustain_names: Vec<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_shield_names: Vec<String>,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub enemy_crit_names: Vec<String>,
     #[serde(default)]
     pub threat_tags: Vec<String>,
@@ -952,6 +964,7 @@ pub fn rule_matches_augment(rule: &SpecialBuildRule, meta: &AugmentCatalogItem) 
 
 /// Context-aware evaluation of a single augment card against live team tactics, own build,
 /// current selection round (1..=6), 11M+ high-Elo big-data per-stage stats, and special build rules.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_augment_with_tactics(
     meta: &AugmentCatalogItem,
@@ -1373,6 +1386,7 @@ fn format_enemy_names(names: &[String]) -> String {
 /// 2. Automatic augment-family synergy linking for all picked KIWI augments
 /// 3. Live / death-audited enemy-equipment counter-builds (penetration, %HP shred, grievous wounds,
 ///    anti-shield, anti-crit, MR/Armor/CC defense)
+#[cfg(test)]
 pub fn compute_build_advisories(
     tactics: Option<&LiveTeamTactics>,
     owned_item_ids: &[u32],
@@ -2450,17 +2464,10 @@ mod tests {
         let dd = sample_ddragon();
         let mk_p = |name: &str, champ: &str, team: &str, items: Vec<u32>| LiveClientPlayerState {
             riot_id: name.into(),
-            game_name: name.into(),
-            tag_line: String::new(),
             champion_name: champ.into(),
             team: team.into(),
-            level: 11,
             is_dead: false,
             respawn_timer: 0.0,
-            kills: 3,
-            deaths: 2,
-            assists: 5,
-            creep_score: 20,
             item_ids: items,
         };
         let players = vec![
@@ -2652,33 +2659,33 @@ mod tests {
 
         let players = vec![
             LiveClientPlayerState {
-                riot_id: "Me#1".into(), game_name: "Me".into(), tag_line: "1".into(),
-                champion_name: "炼金术士".into(), team: "ORDER".into(), level: 10,
-                is_dead: true, respawn_timer: 18.0, kills: 2, deaths: 3, assists: 5, creep_score: 40,
+                riot_id: "Me#1".into(),
+                champion_name: "炼金术士".into(), team: "ORDER".into(),
+                is_dead: true, respawn_timer: 18.0,
                 item_ids: vec![3116],
             },
             LiveClientPlayerState {
-                riot_id: "E1#1".into(), game_name: "E1".into(), tag_line: "1".into(),
-                champion_name: "祖安狂人".into(), team: "CHAOS".into(), level: 11,
-                is_dead: false, respawn_timer: 0.0, kills: 3, deaths: 1, assists: 4, creep_score: 50,
+                riot_id: "E1#1".into(),
+                champion_name: "祖安狂人".into(), team: "CHAOS".into(),
+                is_dead: false, respawn_timer: 0.0,
                 item_ids: vec![3084, 4401],
             },
             LiveClientPlayerState {
-                riot_id: "E2#1".into(), game_name: "E2".into(), tag_line: "1".into(),
-                champion_name: "暴走萝莉".into(), team: "CHAOS".into(), level: 11,
-                is_dead: false, respawn_timer: 0.0, kills: 6, deaths: 1, assists: 3, creep_score: 60,
+                riot_id: "E2#1".into(),
+                champion_name: "暴走萝莉".into(), team: "CHAOS".into(),
+                is_dead: false, respawn_timer: 0.0,
                 item_ids: vec![3031],
             },
             LiveClientPlayerState {
-                riot_id: "E3#1".into(), game_name: "E3".into(), tag_line: "1".into(),
-                champion_name: "皮城女警".into(), team: "CHAOS".into(), level: 11,
-                is_dead: false, respawn_timer: 0.0, kills: 4, deaths: 2, assists: 5, creep_score: 55,
+                riot_id: "E3#1".into(),
+                champion_name: "皮城女警".into(), team: "CHAOS".into(),
+                is_dead: false, respawn_timer: 0.0,
                 item_ids: vec![3031],
             },
             LiveClientPlayerState {
-                riot_id: "E4#1".into(), game_name: "E4".into(), tag_line: "1".into(),
-                champion_name: "众星之子".into(), team: "CHAOS".into(), level: 10,
-                is_dead: false, respawn_timer: 0.0, kills: 0, deaths: 2, assists: 11, creep_score: 10,
+                riot_id: "E4#1".into(),
+                champion_name: "众星之子".into(), team: "CHAOS".into(),
+                is_dead: false, respawn_timer: 0.0,
                 item_ids: vec![],
             },
         ];

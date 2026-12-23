@@ -635,7 +635,7 @@ async fn fetch_via_sgp(
     sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     sgp_host: &str,
     bearer_token: &str,
-    storage: &MatchStorage,
+    storage: &std::sync::Arc<MatchStorage>,
     puuid: &str,
     queue_filter: &str,
     opts: SgpFetchOptions,
@@ -699,20 +699,31 @@ async fn fetch_via_sgp(
                 return Err(format!("SGP HTTP {}", resp.status()));
             }
 
-            let val: Value = resp
-                .json()
+            let raw_bytes = resp
+                .bytes()
                 .await
-                .map_err(|e| format!("SGP JSON parse error: {e}"))?;
-            let page_games = parse_sgp_match_history(&val);
+                .map_err(|e| format!("SGP body read error: {e}"))?;
+            let check_known_flag = stop_on_known_page && page > 0;
+            let st_parse = std::sync::Arc::clone(storage);
+            let (page_games, all_known) = tokio::task::spawn_blocking(move || {
+                let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                let val: Value = serde_json::from_slice(&raw_bytes)
+                    .map_err(|e| format!("SGP JSON parse error: {e}"))?;
+                let games = parse_sgp_match_history(&val);
+                let all_known = if check_known_flag && !games.is_empty() {
+                    let page_ids: Vec<i64> = games.iter().map(|m| m.game_id).collect();
+                    st_parse.are_all_known_sgp(&page_ids)
+                } else {
+                    false
+                };
+                Ok::<_, String>((games, all_known))
+            })
+            .await
+            .map_err(|e| format!("SGP parse task failed: {e}"))??;
+
             let page_len = page_games.len();
             last_offset_reached = offset + page_len;
 
-            let check_known = stop_on_known_page && page > 0 && page_len > 0;
-            let page_ids: Vec<i64> = if check_known {
-                page_games.iter().map(|m| m.game_id).collect()
-            } else {
-                Vec::new()
-            };
             for m in page_games {
                 if seen_ids.insert(m.game_id) {
                     collected.push(m);
@@ -723,7 +734,7 @@ async fn fetch_via_sgp(
                 tag_exhausted = true;
                 break;
             }
-            if check_known && storage.are_all_known_sgp(&page_ids) {
+            if all_known {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -752,7 +763,7 @@ async fn fetch_via_sgp(
 async fn fetch_via_lcu_fallback(
     lcu_http: &Client,
     creds: &LcuCredentials,
-    storage: &MatchStorage,
+    storage: &std::sync::Arc<MatchStorage>,
     puuid: &str,
 ) -> Result<Vec<NormalizedMatch>, String> {
     let base = format!("https://127.0.0.1:{}", creds.port);
@@ -770,22 +781,30 @@ async fn fetch_via_lcu_fallback(
     if !resp.status().is_success() {
         return Err(format!("LCU match list HTTP {}", resp.status()));
     }
-    let root: Value = resp
-        .json()
+    let list_bytes = resp
+        .bytes()
         .await
-        .map_err(|e| format!("LCU match list JSON error: {e}"))?;
-
-    let game_ids: Vec<i64> = root
-        .get("games")
-        .and_then(|g| g.get("games"))
-        .and_then(|a| a.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|item| val_i64(item, "gameId"))
-                .filter(|&id| id > 0 && storage.existing_source(id).is_none())
-                .collect()
-        })
-        .unwrap_or_default();
+        .map_err(|e| format!("LCU match list body error: {e}"))?;
+    let st_list = std::sync::Arc::clone(storage);
+    let game_ids: Vec<i64> = tokio::task::spawn_blocking(move || {
+        let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+        let root: Value = serde_json::from_slice(&list_bytes)
+            .map_err(|e| format!("LCU match list JSON error: {e}"))?;
+        let ids = root
+            .get("games")
+            .and_then(|g| g.get("games"))
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| val_i64(item, "gameId"))
+                    .filter(|&id| id > 0 && st_list.existing_source(id).is_none())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok::<_, String>(ids)
+    })
+    .await
+    .map_err(|e| format!("LCU list parse task failed: {e}"))??;
 
     // Fetch missing game details in bounded batches of 3 to avoid LCU 429 rate-limiting
     let mut fetched = Vec::new();
@@ -804,8 +823,15 @@ async fn fetch_via_lcu_fallback(
                 if !r.status().is_success() {
                     return None;
                 }
-                let val: Value = r.json().await.ok()?;
-                parse_lcu_game_detail(&val)
+                let body = r.bytes().await.ok()?;
+                tokio::task::spawn_blocking(move || {
+                    let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                    let val: Value = serde_json::from_slice(&body).ok()?;
+                    parse_lcu_game_detail(&val)
+                })
+                .await
+                .ok()
+                .flatten()
             });
         }
         let batch = futures_util::future::join_all(futs).await;
@@ -1860,7 +1886,7 @@ pub async fn sync_latest_matches_to_storage(
     sgp_http: &Client,
     sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     creds: &LcuCredentials,
-    storage: &MatchStorage,
+    storage: &std::sync::Arc<MatchStorage>,
     puuid: &str,
     queue_filter: &str,
 ) -> Result<(usize, String), String> {
@@ -1946,7 +1972,7 @@ pub async fn sync_and_score_player(
     sgp_http: &Client,
     sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     creds: Option<&LcuCredentials>,
-    storage: &MatchStorage,
+    storage: &std::sync::Arc<MatchStorage>,
     catalog: &DDragonCatalog,
     hex_data: &HexDataSnapshot,
     puuid: &str,

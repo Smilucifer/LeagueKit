@@ -15,7 +15,7 @@ pub mod input;
 pub mod matcher;
 pub mod watcher;
 pub use bonus::compute_augment_gold_value;
-pub use input::{detect_card_body_click, detect_card_body_click_detail, detect_card_body_click_n, detect_cursor_card_slot, detect_cursor_card_slot_n, is_riot_game_foreground, is_scoreboard_tab_held, reset_mouse_click_latch};
+pub use input::{detect_card_body_click_detail, detect_cursor_card_slot_n, is_riot_game_foreground, is_scoreboard_tab_held, reset_mouse_click_latch};
 pub use matcher::{match_augment_from_text, match_augment_from_text_in_subset, match_champion_from_text, normalize_augment_text};
 pub use watcher::{heal_augment_event_with_prev, AugmentWatchAction, AugmentWatchTracker, AutoDetectWindowController};
 use matcher::empty_ocr_slots;
@@ -268,6 +268,7 @@ pub fn augment_icon_crop_rects(game_rect: ScreenRect, card_count: usize) -> Vec<
 /// - Locates the primary bright-white title row band and tight horizontal text span, stopping at
 ///   any dark horizontal gap so category tag pills below never merge into the title.
 /// - Returns a cleanly padded `BgraImage` framed specifically for `h = 48` PaddleOCR / WinRT OCR.
+#[cfg(test)]
 pub fn extract_adaptive_title_crop(img: &BgraImage) -> BgraImage {
     extract_adaptive_title_crop_ex(img).0
 }
@@ -589,6 +590,7 @@ fn preprocess_bgra_for_winrt(img: &BgraImage, is_title: bool) -> (Vec<u8>, i32, 
     (dst, out_w as i32, out_h as i32)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_ocr_slots_n(
     raw_texts: Vec<String>,
@@ -656,27 +658,36 @@ pub fn resolve_ocr_slots_with_overrides(
     big_data: &BigDataStageSnapshot,
     ddragon: &DDragonCatalog,
 ) -> Vec<OcrAugmentSlot> {
-    let global_map: HashMap<u32, &HexAugmentRankRow> = hex_data
-        .augments
-        .iter()
-        .map(|r| (r.augment_id, r))
-        .collect();
-    let hero_map: HashMap<u32, &HexHeroAugmentPick> = hero_build
-        .map(|b| b.augments.iter().map(|a| (a.augment_id, a)).collect())
-        .unwrap_or_default();
+    let prematched = match_augment_texts(&raw_texts, &hex_data.catalog);
+    resolve_ocr_slots_with_prematched(
+        raw_texts,
+        &prematched,
+        icon_overrides,
+        bonus_texts,
+        hex_data,
+        hero_build,
+        owned_item_ids,
+        tactics,
+        special_rules,
+        current_round,
+        big_data,
+        ddragon,
+    )
+}
 
-    let n = raw_texts.len();
-    // First match all slots (merging Channel 2 icon recovery whenever text missed or had low confidence)
-    // and deduplicate identical augment_ids (keep highest confidence only).
-    let mut matches: Vec<Option<(&AugmentCatalogItem, f64)>> = raw_texts
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let text_m = match_augment_from_text(t, &hex_data.catalog);
+fn merge_text_and_icon_matches<'a>(
+    prematched: &[Option<(&'a AugmentCatalogItem, f64)>],
+    icon_overrides: &[Option<(u32, f64)>],
+    catalog: &'a HashMap<u32, AugmentCatalogItem>,
+    n: usize,
+) -> Vec<Option<(&'a AugmentCatalogItem, f64)>> {
+    let mut matches: Vec<Option<(&AugmentCatalogItem, f64)>> = (0..n)
+        .map(|i| {
+            let text_m = prematched.get(i).copied().flatten();
             let icon_m = icon_overrides
                 .get(i)
                 .and_then(|o| *o)
-                .and_then(|(id, sc)| hex_data.catalog.get(&id).map(|item| (item, sc)));
+                .and_then(|(id, sc)| catalog.get(&id).map(|item| (item, sc)));
             match (text_m, icon_m) {
                 (Some((tm, tc)), Some((im, ic))) => {
                     if tc >= 0.85 || tm.id == im.id {
@@ -706,6 +717,37 @@ pub fn resolve_ocr_slots_with_overrides(
             }
         }
     }
+    matches
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_ocr_slots_with_prematched(
+    raw_texts: Vec<String>,
+    prematched: &[Option<(&AugmentCatalogItem, f64)>],
+    icon_overrides: &[Option<(u32, f64)>],
+    bonus_texts: &[String],
+    hex_data: &HexDataSnapshot,
+    hero_build: Option<&HexHeroBuildDetail>,
+    owned_item_ids: &[u32],
+    tactics: Option<&LiveTeamTactics>,
+    special_rules: &[SpecialBuildRule],
+    current_round: u8,
+    big_data: &BigDataStageSnapshot,
+    ddragon: &DDragonCatalog,
+) -> Vec<OcrAugmentSlot> {
+    let global_map: HashMap<u32, &HexAugmentRankRow> = hex_data
+        .augments
+        .iter()
+        .map(|r| (r.augment_id, r))
+        .collect();
+    let hero_map: HashMap<u32, &HexHeroAugmentPick> = hero_build
+        .map(|b| b.augments.iter().map(|a| (a.augment_id, a)).collect())
+        .unwrap_or_default();
+
+    let n = raw_texts.len();
+    // Merge pre-matched text results with Channel 2 icon recovery whenever text missed or had low confidence
+    // and deduplicate identical augment_ids (keep highest confidence only).
+    let matches = merge_text_and_icon_matches(prematched, icon_overrides, &hex_data.catalog, n);
 
     let mut composite_scores: Vec<Option<f64>> = vec![None; n];
     let mut slots: Vec<OcrAugmentSlot> = raw_texts
@@ -904,6 +946,7 @@ pub fn resolve_ocr_slots_with_overrides(
 }
 
 /// Convenience wrapper for 3-slot tests & callers.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_ocr_slots(
     raw_texts: [String; 3],
@@ -1093,37 +1136,21 @@ pub fn merge_champ_select_cards(prev: &[i64], next: &[i64]) -> Vec<i64> {
     }
 }
 
-/// Read-only WinRT OCR for ARAM/KIWI pre-pick «选择你的英雄» Champion Cards (2-card or 3-card layout).
-/// Returns champion IDs in exact left-to-right card slot order so HexBox-style badges anchor 1:1 beneath each card.
-pub fn run_champ_select_cards_ocr(lobby_rect: ScreenRect, ddragon: &DDragonCatalog) -> Vec<i64> {
-    run_champ_select_cards_ocr_with_hint(lobby_rect, ddragon, &[])
-}
-
-/// Hint-aware pre-pick Champion Card OCR: when `existing` already established a 3-card layout with
-/// a missing (`0`) slot, probes the 3-card boxes directly and allows healing even a single recovered slot.
-pub fn run_champ_select_cards_ocr_with_hint(
-    lobby_rect: ScreenRect,
-    ddragon: &DDragonCatalog,
-    existing: &[i64],
-) -> Vec<i64> {
-    run_champ_select_cards_ocr_with_hint_and_sig(lobby_rect, ddragon, existing, None).0
-}
-
-/// Signature-aware pre-pick Champion Card OCR:
-/// - Uses a single batched GDI `BitBlt` per layout strip to minimize DWM sync overhead.
+/// Perceptual-fingerprint pre-pick Champion Card OCR:
+/// - Captures the union of 2-card & 3-card strips in a SINGLE DXGI/GDI capture on initial reveal.
 /// - When `existing` is already a complete 2-card layout (`[A, B]`), probes ONLY the 3-card strip
-///   for a delayed 3rd card, skipping ONNX/WinRT inference completely whenever the strip pixel
-///   signature is unchanged (`last_probe_sig == Some(sig)`), and requires all 3 cards (`min_valid = 3`)
+///   for a delayed 3rd card, skipping ONNX/WinRT inference completely whenever the perceptual
+///   `StripFingerprint` is similar (`is_similar_to`), and requires all 3 cards (`min_valid = 3`)
 ///   to upgrade so true 2-card layouts never flicker or misclassify.
-pub fn run_champ_select_cards_ocr_with_hint_and_sig(
+pub fn run_champ_select_cards_ocr_with_fp(
     lobby_rect: ScreenRect,
     ddragon: &DDragonCatalog,
     existing: &[i64],
-    last_probe_sig: Option<u64>,
-) -> (Vec<i64>, Option<u64>) {
+    prev_fp: Option<StripFingerprint>,
+) -> (Vec<i64>, Option<StripFingerprint>) {
     let _prio_guard = BgThreadPriorityGuard::enter();
     if ddragon.champions.is_empty() {
-        return (Vec::new(), last_probe_sig);
+        return (Vec::new(), prev_fp);
     }
     let match_texts = |texts: &[String], min_valid: usize| -> Vec<i64> {
         let mut ids = Vec::with_capacity(texts.len());
@@ -1154,47 +1181,100 @@ pub fn run_champ_select_cards_ocr_with_hint_and_sig(
         match_texts(&texts, min_valid)
     };
 
-    // Repair path: already locked onto a 3-card layout with a missing slot -> probe 3-card directly
+    // Repair path: already locked onto a 3-card layout with a missing slot -> single capture 3-card
     if existing.len() == 3 && existing.iter().any(|&id| id <= 0) {
         return (resolve_layout(&CHAMP_CARD_CROP_NORM_3, 1), None);
     }
 
     // Delayed 3rd-card expansion watch: 2 complete cards already shown -> single-BitBlt probe 3-card strip,
-    // short-circuit with 0ms OCR inference if pixels have not changed since the previous probe.
+    // short-circuit with 0ms OCR inference when perceptual StripFingerprint is unchanged.
     if existing.len() == 2 && existing.iter().all(|&id| id > 0) {
         let rects = rects_from_norm(lobby_rect, &CHAMP_CARD_CROP_NORM_3);
         let Ok((raw_imgs, _)) = capture_bgra_rects_batched_with_sig(&rects) else {
-            return (Vec::new(), last_probe_sig);
+            return (Vec::new(), prev_fp);
         };
-        let sig = compute_inner_crops_sig(&raw_imgs);
-        if last_probe_sig == Some(sig) {
-            return (Vec::new(), Some(sig));
+        let cur_fp = StripFingerprint::from_crops(&raw_imgs);
+        if prev_fp.is_some_and(|pf| pf.is_similar_to(&cur_fp)) {
+            return (Vec::new(), prev_fp);
         }
         let Ok((texts, _engine)) = recognize_captured_title_imgs(&raw_imgs, true) else {
-            return (Vec::new(), Some(sig));
+            return (Vec::new(), Some(cur_fp));
         };
-        return (match_texts(&texts, 3), Some(sig));
+        return (match_texts(&texts, 3), Some(cur_fp));
     }
 
+    // Initial reveal: capture the union strip of 2-card & 3-card title boxes in a SINGLE DXGI/GDI capture!
+    let rects_2 = rects_from_norm(lobby_rect, &CHAMP_CARD_CROP_NORM_2);
+    let rects_3 = rects_from_norm(lobby_rect, &CHAMP_CARD_CROP_NORM_3);
+    let all_rects = rects_2.iter().chain(rects_3.iter());
+    let min_x = all_rects.clone().map(|r| r.x).min().unwrap_or(0);
+    let min_y = all_rects.clone().map(|r| r.y).min().unwrap_or(0);
+    let max_x = all_rects
+        .clone()
+        .map(|r| r.x + r.width.max(1))
+        .max()
+        .unwrap_or(min_x + 1);
+    let max_y = all_rects
+        .map(|r| r.y + r.height.max(1))
+        .max()
+        .unwrap_or(min_y + 1);
+    let union_rect = ScreenRect {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(1),
+        height: (max_y - min_y).max(1),
+    };
+    let Ok(strip) = capture_bgra_rect_raw(union_rect) else {
+        return (Vec::new(), None);
+    };
+    let slice_rects = |rects: &[ScreenRect]| -> Vec<BgraImage> {
+        rects
+            .iter()
+            .map(|r| {
+                crop_bgra_subimage(
+                    &strip,
+                    (r.x - min_x).max(0) as usize,
+                    (r.y - min_y).max(0) as usize,
+                    r.width.max(1) as usize,
+                    r.height.max(1) as usize,
+                )
+            })
+            .collect()
+    };
+
     // Fast path: 2-card layout (standard ARAM/KIWI reveal)
-    let two = resolve_layout(&CHAMP_CARD_CROP_NORM_2, 2);
+    let imgs_2 = slice_rects(&rects_2);
+    let two = recognize_captured_title_imgs(&imgs_2, true)
+        .map(|(texts, _)| match_texts(&texts, 2))
+        .unwrap_or_default();
     if two.iter().filter(|&&id| id > 0).count() == 2 {
         return (two, None);
     }
-    // Fallback: 3-card blessed layout
-    let three = resolve_layout(&CHAMP_CARD_CROP_NORM_3, 2);
+    // Fallback: 3-card blessed layout sliced from the SAME already-captured frame (zero extra capture!)
+    let imgs_3 = slice_rects(&rects_3);
+    let three = recognize_captured_title_imgs(&imgs_3, true)
+        .map(|(texts, _)| match_texts(&texts, 2))
+        .unwrap_or_default();
     if three.iter().filter(|&&id| id > 0).count() >= 2 {
         return (three, None);
     }
     (two, None)
 }
 
-fn count_unique_augment_matches(texts: &[String], catalog: &HashMap<u32, AugmentCatalogItem>) -> usize {
+fn match_augment_texts<'a>(
+    texts: &[String],
+    catalog: &'a HashMap<u32, AugmentCatalogItem>,
+) -> Vec<Option<(&'a AugmentCatalogItem, f64)>> {
+    texts
+        .iter()
+        .map(|t| match_augment_from_text(t, catalog))
+        .collect()
+}
+
+fn count_unique_matches(matches: &[Option<(&AugmentCatalogItem, f64)>]) -> usize {
     let mut ids = std::collections::HashSet::new();
-    for t in texts {
-        if let Some((meta, _)) = match_augment_from_text(t, catalog) {
-            ids.insert(meta.id);
-        }
+    for (meta, _) in matches.iter().flatten() {
+        ids.insert(meta.id);
     }
     ids.len()
 }
@@ -1206,6 +1286,7 @@ fn recover_weak_slots_with_icons(
     game_rect: ScreenRect,
     card_count: usize,
     chosen_texts: &[String],
+    text_matches: &[Option<(&AugmentCatalogItem, f64)>],
     catalog: &HashMap<u32, AugmentCatalogItem>,
 ) -> Vec<Option<(u32, f64)>> {
     let mut overrides = vec![None; chosen_texts.len()];
@@ -1214,10 +1295,6 @@ fn recover_weak_slots_with_icons(
         return overrides;
     }
 
-    let text_matches: Vec<Option<(&AugmentCatalogItem, f64)>> = chosen_texts
-        .iter()
-        .map(|t| match_augment_from_text(t, catalog))
-        .collect();
     let matched_any = text_matches.iter().any(|m| m.is_some());
     if !matched_any {
         return overrides;
@@ -1277,41 +1354,6 @@ fn recover_weak_slots_with_icons(
 }
 
 /// Run synchronous GDI screen crop + dual-engine OCR (PaddleOCR v4 ONNX primary + WinRT fallback)
-/// on 3-choice or 4-choice augment card title boxes, plus Channel 2 official icon recovery for weak slots
-/// and secondary card-body bonus OCR (extra gold / anvils / encounter stats).
-/// Must be called inside `tokio::task::spawn_blocking`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_native_augment_ocr(
-    game_rect: Option<ScreenRect>,
-    hex_data: &HexDataSnapshot,
-    hero_champion_id: i64,
-    hero_build: Option<&HexHeroBuildDetail>,
-    owned_item_ids: &[u32],
-    tactics: Option<&LiveTeamTactics>,
-    special_rules: &[SpecialBuildRule],
-    current_round: u8,
-    big_data: &BigDataStageSnapshot,
-    ddragon: &DDragonCatalog,
-) -> OcrAugmentResultEvent {
-    run_native_augment_ocr_with_sig(
-        game_rect,
-        hex_data,
-        hero_champion_id,
-        hero_build,
-        owned_item_ids,
-        tactics,
-        special_rules,
-        current_round,
-        big_data,
-        ddragon,
-        None,
-        false,
-        false,
-    )
-    .0
-    .expect("non-skippable augment OCR always returns an event")
-}
-
 /// Compact perceptual inner-crop fingerprint (up to 4 cards × 8×4 coarse luma grid = 128 bytes)
 /// sampled strictly inside each card's inner title box (excluding the 40.5% live 3D game background
 /// outside the 3 cards). Tolerates prismatic card shimmer/glow while instantly catching card rerolls
@@ -1460,10 +1502,17 @@ impl StripFingerprint {
 /// Eliminates redundant 2x-upscaled WinRT OCR & bonus captures while cards stay unchanged.
 pub type BonusOcrCache = HashMap<(usize, u32), String>;
 
-/// Compute an inner-crop quantized signature strictly over the provided card sub-crops
-/// (never hashing live 3D game background gaps between cards).
-fn compute_inner_crops_sig(crops: &[BgraImage]) -> u64 {
-    StripFingerprint::from_crops(crops).to_u64_sig()
+/// Controls how `run_native_augment_ocr_ex` handles frames with no visible augment title bands:
+/// - `FullScan`: manual hotkey or initial scan before modal is seen; always runs full OCR and returns `Some(event)`.
+/// - `SilentNone`: background silent auto-probe; skips OCR on non-card frames and returns `None` (invisible).
+/// - `FastEmptyMiss`: active watcher after modal has been seen (`has_seen_modal == true`); skips PaddleOCR/4-card
+///   ONNX completely on post-pick empty 3D frames (~15us prefilter) and returns `Some(empty_event)` so
+///   `AugmentWatchTracker` records a miss and dismisses cleanly (NEVER returning `None` which means static-skip!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyFrameMode {
+    FullScan,
+    SilentNone,
+    FastEmptyMiss,
 }
 
 /// Performance-optimized augment OCR supporting:
@@ -1486,7 +1535,7 @@ pub fn run_native_augment_ocr_ex(
     prev_fp: Option<StripFingerprint>,
     prev_strip_sig: Option<u64>,
     allow_skip_if_unchanged: bool,
-    silent_probe: bool,
+    empty_mode: EmptyFrameMode,
     mut bonus_cache: Option<&mut BonusOcrCache>,
 ) -> (Option<OcrAugmentResultEvent>, Option<StripFingerprint>, Option<u64>) {
     let _prio_guard = BgThreadPriorityGuard::enter();
@@ -1499,6 +1548,11 @@ pub fn run_native_augment_ocr_ex(
     } else {
         "winrt-ocr"
     };
+    let silent_probe = empty_mode == EmptyFrameMode::SilentNone;
+    let use_prefilter = matches!(
+        empty_mode,
+        EmptyFrameMode::SilentNone | EmptyFrameMode::FastEmptyMiss
+    );
 
     let Some(rect) = game_rect else {
         if silent_probe {
@@ -1568,7 +1622,7 @@ pub fn run_native_augment_ocr_ex(
         }
     }
 
-    let (texts_3, engine_source, hits_3, try_4_card, prepared_4_opt) = if silent_probe {
+    let (texts_3, matches_3, engine_source, hits_3, try_4_card, prepared_4_opt) = if use_prefilter {
         let prep_3: Vec<Option<BgraImage>> =
             raw_3.iter().map(extract_if_augment_title_crop).collect();
         let card_like_3 = prep_3.iter().filter(|o| o.is_some()).count();
@@ -1576,9 +1630,32 @@ pub fn run_native_augment_ocr_ex(
             raw_4.iter().map(extract_if_augment_title_crop).collect();
         let card_like_4 = prep_4.iter().filter(|o| o.is_some()).count();
         if card_like_3 < 2 && card_like_4 < 2 {
-            return (None, Some(fp_3), Some(fp_3.to_u64_sig()));
+            if silent_probe {
+                return (None, Some(fp_3), Some(fp_3.to_u64_sig()));
+            }
+            // FastEmptyMiss: 0 ONNX inferences on post-pick 3D frames, while explicitly returning
+            // an empty event so the active watcher increments consecutive_misses and dismisses!
+            let empty = [String::new(), String::new(), String::new()];
+            return (
+                Some(OcrAugmentResultEvent {
+                    timestamp_ms: now_ms(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    source: default_source.to_string(),
+                    window_found: true,
+                    hero_champion_id,
+                    current_round,
+                    big_data_matches,
+                    enemy_summary,
+                    self_archetype_label,
+                    error: None,
+                    card_count: 3,
+                    slots: empty_ocr_slots(&empty),
+                }),
+                Some(fp_3),
+                Some(fp_3.to_u64_sig()),
+            );
         }
-        let (t3, eng, h3) = if card_like_3 >= 2 {
+        let (t3, m3, eng, h3) = if card_like_3 >= 2 {
             let prepared_imgs: Vec<BgraImage> = prep_3
                 .iter()
                 .enumerate()
@@ -1587,17 +1664,41 @@ pub fn run_native_augment_ocr_ex(
             let found_bands: Vec<bool> = prep_3.iter().map(|o| o.is_some()).collect();
             match recognize_prepared_title_imgs(&raw_3, &prepared_imgs, &found_bands) {
                 Ok((t, e)) => {
-                    let h = count_unique_augment_matches(&t, &hex_data.catalog);
-                    (t, e, h)
+                    let m = match_augment_texts(&t, &hex_data.catalog);
+                    let h = count_unique_matches(&m);
+                    (t, m, e, h)
                 }
-                Err(_) => return (None, Some(fp_3), Some(fp_3.to_u64_sig())),
+                Err(err) => {
+                    if silent_probe {
+                        return (None, Some(fp_3), Some(fp_3.to_u64_sig()));
+                    }
+                    let empty = [String::new(), String::new(), String::new()];
+                    return (
+                        Some(OcrAugmentResultEvent {
+                            timestamp_ms: now_ms(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            source: default_source.to_string(),
+                            window_found: true,
+                            hero_champion_id,
+                            current_round,
+                            big_data_matches,
+                            enemy_summary,
+                            self_archetype_label,
+                            error: Some(err),
+                            card_count: 3,
+                            slots: empty_ocr_slots(&empty),
+                        }),
+                        Some(fp_3),
+                        Some(fp_3.to_u64_sig()),
+                    );
+                }
             }
         } else {
-            (vec![String::new(); 3], default_source, 0)
+            (vec![String::new(); 3], vec![None; 3], default_source, 0)
         };
         // Gate 4-card probe strictly: never waste 4-8 ONNX inferences when 2+ cards already matched 3-card layout!
         let should_try_4 = h3 < 2 && card_like_4 >= 2;
-        (t3, eng, h3, should_try_4, Some(prep_4))
+        (t3, m3, eng, h3, should_try_4, Some(prep_4))
     } else {
         let (t3, eng) = match recognize_captured_title_imgs(&raw_3, true) {
             Ok(v) => v,
@@ -1623,13 +1724,14 @@ pub fn run_native_augment_ocr_ex(
                 );
             }
         };
-        let h3 = count_unique_augment_matches(&t3, &hex_data.catalog);
+        let m3 = match_augment_texts(&t3, &hex_data.catalog);
+        let h3 = count_unique_matches(&m3);
         // Gate 4-card probe strictly: only probe 4-card when 3-card matched < 2 cards!
-        (t3, eng, h3, h3 < 2, None)
+        (t3, m3, eng, h3, h3 < 2, None)
     };
 
     // Probe 4-choice layout from the SAME already-captured strip only when 3-card matched < 2 cards
-    let (chosen_texts, card_count) = if try_4_card {
+    let (chosen_texts, chosen_matches, card_count) = if try_4_card {
         let res_4 = if let Some(ref prep_4) = prepared_4_opt {
             let prepared_imgs: Vec<BgraImage> = prep_4
                 .iter()
@@ -1642,41 +1744,44 @@ pub fn run_native_augment_ocr_ex(
             recognize_captured_title_imgs(&raw_4, true)
         };
         if let Ok((texts_4, _)) = res_4 {
-            let hits_4 = count_unique_augment_matches(&texts_4, &hex_data.catalog);
+            let matches_4 = match_augment_texts(&texts_4, &hex_data.catalog);
+            let hits_4 = count_unique_matches(&matches_4);
             if hits_4 >= 3 && hits_4 > hits_3 {
-                (texts_4, 4usize)
+                (texts_4, matches_4, 4usize)
             } else {
-                (texts_3, 3usize)
+                (texts_3, matches_3, 3usize)
             }
         } else {
-            (texts_3, 3usize)
+            (texts_3, matches_3, 3usize)
         }
     } else {
-        (texts_3, 3usize)
+        (texts_3, matches_3, 3usize)
     };
 
     let active_fp = if card_count == 4 { fp_4 } else { fp_3 };
     let active_sig = active_fp.to_u64_sig();
 
     // Channel 2: Official large_Icon template recovery for any missed or low-confidence slot (batched single capture)
-    let icon_overrides =
-        recover_weak_slots_with_icons(rect, card_count, &chosen_texts, &hex_data.catalog);
+    let icon_overrides = recover_weak_slots_with_icons(
+        rect,
+        card_count,
+        &chosen_texts,
+        &chosen_matches,
+        &hex_data.catalog,
+    );
     let icon_recovered_any = icon_overrides.iter().any(|o| o.is_some());
 
-    let mut slot_matched_ids: Vec<Option<u32>> = Vec::with_capacity(chosen_texts.len());
-    let mut unique_ids = std::collections::HashSet::new();
-    for (i, t) in chosen_texts.iter().enumerate() {
-        let id_opt = if let Some((meta, _)) = match_augment_from_text(t, &hex_data.catalog) {
-            Some(meta.id)
-        } else {
-            icon_overrides.get(i).and_then(|o| *o).map(|(id, _)| id)
-        };
-        if let Some(id) = id_opt {
-            unique_ids.insert(id);
-        }
-        slot_matched_ids.push(id_opt);
-    }
-    let effective_hits = unique_ids.len();
+    let merged_matches = merge_text_and_icon_matches(
+        &chosen_matches,
+        &icon_overrides,
+        &hex_data.catalog,
+        chosen_texts.len(),
+    );
+    let slot_matched_ids: Vec<Option<u32>> = merged_matches
+        .iter()
+        .map(|m| m.map(|(meta, _)| meta.id))
+        .collect();
+    let effective_hits = slot_matched_ids.iter().filter(|id| id.is_some()).count();
 
     if silent_probe && effective_hits < 2 {
         return (None, Some(active_fp), Some(active_sig));
@@ -1745,8 +1850,9 @@ pub fn run_native_augment_ocr_ex(
             self_archetype_label,
             error: None,
             card_count: card_count as u8,
-            slots: resolve_ocr_slots_with_overrides(
+            slots: resolve_ocr_slots_with_prematched(
                 chosen_texts,
+                &chosen_matches,
                 &icon_overrides,
                 &bonus_texts,
                 hex_data,
@@ -1762,42 +1868,6 @@ pub fn run_native_augment_ocr_ex(
         Some(active_fp),
         Some(active_sig),
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_native_augment_ocr_with_sig(
-    game_rect: Option<ScreenRect>,
-    hex_data: &HexDataSnapshot,
-    hero_champion_id: i64,
-    hero_build: Option<&HexHeroBuildDetail>,
-    owned_item_ids: &[u32],
-    tactics: Option<&LiveTeamTactics>,
-    special_rules: &[SpecialBuildRule],
-    current_round: u8,
-    big_data: &BigDataStageSnapshot,
-    ddragon: &DDragonCatalog,
-    prev_strip_sig: Option<u64>,
-    allow_skip_if_unchanged: bool,
-    silent_probe: bool,
-) -> (Option<OcrAugmentResultEvent>, Option<u64>) {
-    let (ev, _, sig) = run_native_augment_ocr_ex(
-        game_rect,
-        hex_data,
-        hero_champion_id,
-        hero_build,
-        owned_item_ids,
-        tactics,
-        special_rules,
-        current_round,
-        big_data,
-        ddragon,
-        None,
-        prev_strip_sig,
-        allow_skip_if_unchanged,
-        silent_probe,
-        None,
-    );
-    (ev, sig)
 }
 
 /// Capture raw 1x BGRA pixels via hardware DXGI Desktop Duplication (zero DWM readback stalls),
@@ -2150,31 +2220,13 @@ fn recognize_bonus_rects_winrt(rects: &[ScreenRect]) -> Result<Vec<String>, Stri
 }
 
 #[cfg(windows)]
-fn recognize_bgra_slice_winrt(imgs: &[BgraImage], is_title: bool) -> Result<Vec<String>, String> {
-    use std::cell::RefCell;
-    use windows::core::HSTRING;
-    use windows::Globalization::Language;
+fn recognize_bgra_slice_winrt_on_thread(
+    engine: &windows::Media::Ocr::OcrEngine,
+    imgs: &[BgraImage],
+    is_title: bool,
+) -> Result<Vec<String>, String> {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-    use windows::Media::Ocr::OcrEngine;
     use windows::Security::Cryptography::CryptographicBuffer;
-
-    thread_local! {
-        static WINRT_OCR_ENGINE: RefCell<Option<OcrEngine>> = const { RefCell::new(None) };
-    }
-
-    let engine = WINRT_OCR_ENGINE.with(|cell| -> Result<OcrEngine, String> {
-        let mut borrow = cell.borrow_mut();
-        if let Some(ref existing) = *borrow {
-            return Ok(existing.clone());
-        }
-        let created = Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))
-            .ok()
-            .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
-            .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
-            .ok_or_else(|| "Windows.Media.Ocr 引擎初始化失败（请确认系统已安装中文语言包）".to_string())?;
-        *borrow = Some(created.clone());
-        Ok(created)
-    })?;
 
     let mut out = Vec::with_capacity(imgs.len());
     for img in imgs {
@@ -2224,6 +2276,87 @@ fn recognize_bgra_slice_winrt(imgs: &[BgraImage], is_title: bool) -> Result<Vec<
     }
 
     Ok(out)
+}
+
+#[cfg(windows)]
+struct WinRtOcrJob {
+    imgs: Vec<BgraImage>,
+    is_title: bool,
+    reply: std::sync::mpsc::Sender<Result<Vec<String>, String>>,
+}
+
+#[cfg(windows)]
+struct WinRtOcrWorker {
+    tx: std::sync::mpsc::Sender<WinRtOcrJob>,
+}
+
+#[cfg(windows)]
+fn winrt_ocr_worker() -> &'static WinRtOcrWorker {
+    use std::sync::OnceLock;
+    use windows::core::HSTRING;
+    use windows::Globalization::Language;
+    use windows::Media::Ocr::OcrEngine;
+
+    static WORKER: OnceLock<WinRtOcrWorker> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<WinRtOcrJob>();
+        let _ = std::thread::Builder::new()
+            .name("leaguekit-winrt-ocr".to_string())
+            .spawn(move || {
+                // Permanently pin WinRT OCR worker to BELOW_NORMAL + EcoQoS so language-model
+                // loading & recognition stay off game P-Cores and initialize ONCE across all calls.
+                let _prio_guard = BgThreadPriorityGuard::enter();
+                let mut cached_engine: Option<OcrEngine> = None;
+                while let Ok(job) = rx.recv() {
+                    let engine_res: Result<&OcrEngine, String> = if let Some(ref eng) = cached_engine {
+                        Ok(eng)
+                    } else {
+                        match Language::CreateLanguage(&HSTRING::from("zh-Hans-CN"))
+                            .ok()
+                            .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
+                            .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
+                        {
+                            Some(created) => {
+                                cached_engine = Some(created);
+                                Ok(cached_engine.as_ref().expect("just set"))
+                            }
+                            None => Err(
+                                "Windows.Media.Ocr 引擎初始化失败（请确认系统已安装中文语言包）"
+                                    .to_string(),
+                            ),
+                        }
+                    };
+                    let res = match engine_res {
+                        Ok(engine) => {
+                            recognize_bgra_slice_winrt_on_thread(engine, &job.imgs, job.is_title)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    let _ = job.reply.send(res);
+                }
+            });
+        WinRtOcrWorker { tx }
+    })
+}
+
+#[cfg(windows)]
+fn recognize_bgra_slice_winrt(imgs: &[BgraImage], is_title: bool) -> Result<Vec<String>, String> {
+    if imgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let job = WinRtOcrJob {
+        imgs: imgs.to_vec(),
+        is_title,
+        reply: reply_tx,
+    };
+    winrt_ocr_worker()
+        .tx
+        .send(job)
+        .map_err(|_| "WinRT OCR 后台线程已停止".to_string())?;
+    reply_rx
+        .recv()
+        .map_err(|_| "WinRT OCR 后台线程未返回结果".to_string())?
 }
 
 #[cfg(not(windows))]

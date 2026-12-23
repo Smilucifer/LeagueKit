@@ -1,4 +1,4 @@
-use crate::lcu::live::{self, LiveClientSnapshot, LiveGameSnapshot};
+use crate::lcu::live::{LiveClientSnapshot, LiveGameSnapshot};
 use crate::lcu::GameflowPhase;
 use crate::ocr::{self, OcrAugmentResultEvent};
 use crate::overlay::{self, OverlayBox, ScreenRect};
@@ -36,6 +36,15 @@ pub(super) fn rect_overlap_ratio(main_rect: ScreenRect, game_rect: ScreenRect) -
 /// On dual-monitor setups where LoL runs on Monitor 1 and LeagueKit `main` sits visibly on Monitor 2,
 /// overlap is 0% -> returns `false` so Monitor 2 stays live-updated without requiring Alt-Tab!
 pub(super) fn is_main_occluded_by_game(app: &AppHandle) -> bool {
+    is_main_occluded_by_game_with_rect(app, None)
+}
+
+/// Same as `is_main_occluded_by_game`, optionally reusing a pre-fetched `game_rect`
+/// from the 100ms FSM tick (`Some(opt_rect)`) to eliminate duplicate Win32 `FindWindowW` calls.
+pub(super) fn is_main_occluded_by_game_with_rect(
+    app: &AppHandle,
+    cached_game_rect: Option<Option<ScreenRect>>,
+) -> bool {
     let Some(win) = app.get_webview_window("main") else {
         return true;
     };
@@ -45,7 +54,11 @@ pub(super) fn is_main_occluded_by_game(app: &AppHandle) -> bool {
     if !ocr::is_riot_game_foreground() {
         return false;
     }
-    let Some(game_rect) = overlay::find_riot_game_client_rect() else {
+    let game_rect_opt = match cached_game_rect {
+        Some(r) => r,
+        None => overlay::find_riot_game_client_rect(),
+    };
+    let Some(game_rect) = game_rect_opt else {
         return false;
     };
     let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
@@ -68,11 +81,11 @@ pub fn emit_overlay_preview(app: &AppHandle, active: bool) {
     }
 }
 
-/// Emit `live:client` strictly to visible consuming surfaces (`overlay-build`, `overlay-death`,
-/// `overlay-augments`, and `main` whenever visible and NOT geometrically occluded behind foreground `RiotWindowClass`).
+/// Emit `live:client` strictly to consuming overlay surfaces (`overlay-build` and `overlay-death`).
+/// `main` and `overlay-augments` do not consume live client telemetry.
 pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot) {
     if !lc.connected {
-        for label in ["main", "overlay-build", "overlay-death", "overlay-augments"] {
+        for label in ["overlay-build", "overlay-death"] {
             let _ = app.emit_to(label, "live:client", lc);
         }
         return;
@@ -82,12 +95,6 @@ pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot
     }
     if is_window_visible(app, "overlay-death") || lc.is_dead || lc.economy_hint.is_some() {
         let _ = app.emit_to("overlay-death", "live:client", lc);
-    }
-    if is_window_visible(app, "overlay-augments") {
-        let _ = app.emit_to("overlay-augments", "live:client", lc);
-    }
-    if !is_main_occluded_by_game(app) {
-        let _ = app.emit_to("main", "live:client", lc);
     }
 }
 
@@ -99,7 +106,7 @@ pub(super) fn emit_live_snapshot_targeted(app: &AppHandle, snap: &LiveGameSnapsh
         }
         return;
     }
-    if is_window_visible(app, "main") {
+    if !is_main_occluded_by_game(app) {
         let _ = app.emit_to("main", "live:snapshot", snap);
     }
     if snap.phase == GameflowPhase::ChampSelect || is_window_visible(app, "overlay-draft") {
@@ -115,51 +122,26 @@ pub(super) fn emit_live_snapshot_targeted(app: &AppHandle, snap: &LiveGameSnapsh
 
 /// Emit `live:hero-build` strictly to surfaces that render hero build guides.
 pub(super) fn emit_hero_build_targeted<T: Serialize + Clone>(app: &AppHandle, payload: &T) {
-    for label in ["overlay-build", "overlay-draft", "main"] {
+    for label in ["overlay-build", "overlay-draft"] {
         let _ = app.emit_to(label, "live:hero-build", payload);
     }
 }
 
 pub(super) fn emit_ocr_result_targeted(app: &AppHandle, ev: &OcrAugmentResultEvent) {
     let _ = app.emit_to("overlay-augments", "ocr:augment-result", ev);
-    if !is_main_occluded_by_game(app) {
-        let _ = app.emit_to("main", "ocr:augment-result", ev);
-    }
 }
 
 pub(super) fn emit_ocr_clear_targeted(app: &AppHandle) {
     let _ = app.emit_to("overlay-augments", "ocr:augment-clear", true);
-    if is_window_visible(app, "main") {
-        let _ = app.emit_to("main", "ocr:augment-clear", true);
-    }
-}
-
-/// Compare two `players` rosters ignoring 1Hz `respawn_timer` countdown jitter on other players.
-pub(super) fn players_changed_structurally(
-    a: &[live::LiveClientPlayerState],
-    b: &[live::LiveClientPlayerState],
-) -> bool {
-    if a.len() != b.len() {
-        return true;
-    }
-    a.iter().zip(b.iter()).any(|(p1, p2)| {
-        p1.riot_id != p2.riot_id
-            || p1.champion_name != p2.champion_name
-            || p1.team != p2.team
-            || p1.level != p2.level
-            || p1.is_dead != p2.is_dead
-            || p1.kills != p2.kills
-            || p1.deaths != p2.deaths
-            || p1.assists != p2.assists
-            || p1.creep_score != p2.creep_score
-            || p1.item_ids != p2.item_ids
-    })
 }
 
 /// Alive key-milestone IPC emission policy:
 /// - Dead in fountain or economy hint active: responsive 1Hz countdown & gold updates.
-/// - Alive normal combat: emit ONLY on structural changes (items/tactics/advisories/augments/level),
-///   next-item goal target/affordability crossing (`gold_deficit == 0`), gold jump >= 150G, or 15s clock sync.
+/// - Alive normal combat: emit ONLY on local player / derived tactical changes
+///   (owned items, tactics, build advisories, augments, level, next-item goal target/affordability
+///   crossing, gold jump >= 150G, or 15s clock sync). Other players' live CS/KDA/level/starter-item
+///   churn never triggers redundant overlay or second-monitor repaints unless it actually changes
+///   `tactics` or `build_advisories`.
 pub(super) fn live_client_should_emit(prev: &LiveClientSnapshot, next: &LiveClientSnapshot) -> bool {
     if prev.connected != next.connected
         || prev.is_dead != next.is_dead
@@ -174,7 +156,6 @@ pub(super) fn live_client_should_emit(prev: &LiveClientSnapshot, next: &LiveClie
         || prev.current_round != next.current_round
         || prev.economy_hint != next.economy_hint
         || prev.stat_warnings != next.stat_warnings
-        || players_changed_structurally(&prev.players, &next.players)
     {
         return true;
     }

@@ -73,7 +73,7 @@ pub fn run() {
                 let st = Arc::clone(&runtime_for_setup);
                 let ah = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let dd_cat = sources::ddragon::load_or_fetch_catalog(&st.hex_http).await;
+                    let (dd_cat, _) = st.ensure_ddragon_loaded(Some(&ah)).await;
                     if !dd_cat.champions.is_empty() {
                         let ver = dd_cat.version.clone();
                         let mut icon_urls: Vec<String> = dd_cat
@@ -87,16 +87,29 @@ pub fn run() {
                                 icon_urls.push(it.icon_url.clone());
                             }
                         }
-                        let mut guard = st.ddragon.write().await;
-                        *guard = Arc::new(dd_cat);
-                        drop(guard);
-                        st.bump_catalog_version();
-                        let _ = ah.emit("ddragon:ready", &ver);
-
                         // Pre-warm base champion & item PNGs during lobby idle (pauses automatically on InProgress)
                         let ip_flag = Arc::clone(&st.in_progress_active);
                         tauri::async_runtime::spawn(async move {
                             sources::icon_cache::prewarm_icons_when_idle(icon_urls, ip_flag).await;
+                        });
+
+                        // Non-blocking background version check: hot-upgrades DDragon ONLY when Riot publishes a newer patch
+                        let st_bg = Arc::clone(&st);
+                        let ah_bg = ah.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(newer) =
+                                sources::ddragon::refresh_catalog_if_newer(&st_bg.hex_http, Some(&ver))
+                                    .await
+                            {
+                                if !newer.champions.is_empty() {
+                                    let new_ver = newer.version.clone();
+                                    let mut guard = st_bg.ddragon.write().await;
+                                    *guard = Arc::new(newer);
+                                    drop(guard);
+                                    st_bg.bump_catalog_version();
+                                    let _ = ah_bg.emit("ddragon:ready", &new_ver);
+                                }
+                            }
                         });
                     }
                 });
@@ -105,43 +118,27 @@ pub fn run() {
                 let st = Arc::clone(&runtime_for_setup);
                 let ah = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let (loaded_hex, he_ranks) = tokio::join!(
-                        sources::hex101::load_or_fetch_hex_data(&st.hex_http, false),
-                        sources::aramkit::load_or_fetch_high_elo_champion_rankings(&st.hex_http, false)
-                    );
-                    let existing = Arc::clone(&*st.hex_data.read().await);
-                    let hex_snap = commands::catalog::merge_hex_snapshot(&existing, loaded_hex, he_ranks);
-                    if !hex_snap.catalog.is_empty()
-                        || !hex_snap.augments.is_empty()
-                        || !hex_snap.high_elo_heroes.is_empty()
-                    {
+                    let (hex_snap, _) = st.ensure_hex_data_loaded(false, Some(&ah)).await;
+                    if !hex_snap.catalog.is_empty() {
                         let catalog_for_icons = hex_snap.catalog.clone();
-                        let mut guard = st.hex_data.write().await;
-                        *guard = Arc::new(hex_snap);
-                        drop(guard);
-                        st.bump_catalog_version();
-                        let _ = ah.emit("hexdata:ready", true);
-
-                        if !catalog_for_icons.is_empty() {
-                            // Build or load official large_Icon 32x32 template cache for Channel 2 OCR recovery
-                            // AND pre-warm any missing augment icon PNGs into the shared lkicon disk cache during lobby idle.
-                            let aug_icon_urls: Vec<String> = catalog_for_icons
-                                .values()
-                                .filter(|a| !a.icon_url.is_empty())
-                                .map(|a| a.icon_url.clone())
-                                .collect();
-                            let http_icons = st.hex_http.clone();
-                            let ah_icons = ah.clone();
-                            let ip_flag = Arc::clone(&st.in_progress_active);
-                            tauri::async_runtime::spawn(async move {
-                                ocr::icon_match::ensure_templates_ready(http_icons, catalog_for_icons).await;
-                                let _ = ah_icons.emit(
-                                    "ocr:engine-status",
-                                    ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
-                                );
-                                sources::icon_cache::prewarm_icons_when_idle(aug_icon_urls, ip_flag).await;
-                            });
-                        }
+                        // Build or load official large_Icon 32x32 template cache for Channel 2 OCR recovery
+                        // AND pre-warm any missing augment icon PNGs into the shared lkicon disk cache during lobby idle.
+                        let aug_icon_urls: Vec<String> = catalog_for_icons
+                            .values()
+                            .filter(|a| !a.icon_url.is_empty())
+                            .map(|a| a.icon_url.clone())
+                            .collect();
+                        let http_icons = st.hex_http.clone();
+                        let ah_icons = ah.clone();
+                        let ip_flag = Arc::clone(&st.in_progress_active);
+                        tauri::async_runtime::spawn(async move {
+                            ocr::icon_match::ensure_templates_ready(http_icons, catalog_for_icons).await;
+                            let _ = ah_icons.emit(
+                                "ocr:engine-status",
+                                ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
+                            );
+                            sources::icon_cache::prewarm_icons_when_idle(aug_icon_urls, ip_flag).await;
+                        });
                     }
                 });
             }
@@ -174,48 +171,23 @@ pub fn run() {
                 let st = Arc::clone(&runtime_for_setup);
                 let ah = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    // Wait up to 8s for DDragon + 101 catalog to be populated so Chinese names map cleanly to IDs
-                    for _ in 0..32 {
-                        let dd_ready = !st.ddragon.read().await.champions.is_empty();
-                        let hex_ready = !st.hex_data.read().await.catalog.is_empty();
-                        if dd_ready && hex_ready {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    let dd = Arc::clone(&*st.ddragon.read().await);
-                    let hex = Arc::clone(&*st.hex_data.read().await);
-                    let snap = sources::patch_notes::load_or_fetch_patch_notes(
-                        &st.sgp_http,
-                        &dd,
-                        &hex.catalog,
-                        false,
-                    )
-                    .await;
-                    if !snap.champions.is_empty() || !snap.augments.is_empty() {
-                        let mut guard = st.patch_notes.write().await;
-                        *guard = Arc::new(snap.clone());
-                        drop(guard);
-                        let _ = ah.emit("patchnotes:ready", &snap);
-                    }
+                    let _ = st.ensure_patch_notes_loaded(false, Some(&ah)).await;
                 });
             }
             {
                 let st = Arc::clone(&runtime_for_setup);
-                tauri::async_runtime::spawn(async move {
-                    let bd_stages =
-                        sources::aramkit::load_or_fetch_bigdata_stages(&st.hex_http, false).await;
-                    if !bd_stages.by_augment.is_empty() {
-                        let mut guard = st.big_data_stages.write().await;
-                        *guard = Arc::new(bd_stages);
-                    }
-                });
+                st.spawn_big_data_stages_refresh(false);
             }
             // Non-blocking initial Game.cfg window mode advisory for tray tooltip
             {
                 let ah = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Ok(check) = tokio::task::spawn_blocking(overlay::check_game_window_mode).await {
+                    if let Ok(check) = tokio::task::spawn_blocking(|| {
+                        let _prio = ocr::BgThreadPriorityGuard::enter();
+                        overlay::check_game_window_mode()
+                    })
+                    .await
+                    {
                         if check.found && !check.overlay_compatible {
                             if let Some(tray) = ah.tray_by_id("leaguekit-tray") {
                                 let _ = tray.set_tooltip(Some(concat!(
@@ -259,7 +231,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::system::get_connection_snapshot,
-            commands::system::probe_hotkey_conflicts,
             commands::system::get_hotkey_status,
             commands::system::relaunch_as_admin,
             commands::system::check_game_window_mode,
@@ -288,8 +259,6 @@ pub fn run() {
             commands::system::get_remote_changelog,
             commands::system::install_app_update,
             commands::live::trigger_augment_ocr,
-            commands::live::toggle_picked_augment,
-            commands::live::set_augment_round,
             commands::system::frontend_ready,
         ])
         .run(tauri::generate_context!())

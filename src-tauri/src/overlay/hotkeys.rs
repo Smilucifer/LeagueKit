@@ -7,7 +7,6 @@
 //! - Never hooks or intercepts `Esc` so the game's native Esc menu is never disrupted.
 //! - 250ms per-action deduplication guarantees each keypress fires strictly once.
 
-use crate::overlay::HotkeyProbeItem;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -351,9 +350,6 @@ mod platform {
             side: String,
             reply: std_mpsc::SyncSender<HotkeyBindStatus>,
         },
-        Probe {
-            reply: std_mpsc::SyncSender<Vec<HotkeyProbeItem>>,
-        },
         Shutdown,
     }
 
@@ -691,10 +687,6 @@ mod platform {
                                         }
                                         let _ = reply.send(st);
                                     }
-                                    WorkerCmd::Probe { reply } => {
-                                        let items = run_probe(bound_ocr, bound_side);
-                                        let _ = reply.send(items);
-                                    }
                                     WorkerCmd::Shutdown => {
                                         should_exit = true;
                                     }
@@ -755,16 +747,6 @@ mod platform {
             });
             rx.recv_timeout(Duration::from_millis(800))
                 .unwrap_or_else(|_| self.status())
-        }
-
-        pub fn probe_conflicts(&self) -> Vec<HotkeyProbeItem> {
-            if self.thread_id == 0 {
-                return crate::overlay::probe_hotkey_conflicts();
-            }
-            let (tx, rx) = std_mpsc::sync_channel(1);
-            self.push_cmd(WorkerCmd::Probe { reply: tx });
-            rx.recv_timeout(Duration::from_millis(800))
-                .unwrap_or_else(|_| crate::overlay::probe_hotkey_conflicts())
         }
 
         pub fn status(&self) -> HotkeyBindStatus {
@@ -843,13 +825,6 @@ mod platform {
             riot_elevated: is_riot_process_elevated(),
         }
     }
-
-    unsafe fn run_probe(
-        bound_ocr: Option<(u32, u32)>,
-        bound_side: Option<(u32, u32)>,
-    ) -> Vec<HotkeyProbeItem> {
-        super::super::probe_hotkey_conflicts_with_owned(bound_ocr, bound_side)
-    }
 }
 
 #[cfg(not(windows))]
@@ -899,9 +874,6 @@ mod platform {
             st
         }
 
-        pub fn probe_conflicts(&self) -> Vec<HotkeyProbeItem> {
-            Vec::new()
-        }
         pub fn status(&self) -> HotkeyBindStatus {
             self.status.lock().map(|g| g.clone()).unwrap_or_default()
         }

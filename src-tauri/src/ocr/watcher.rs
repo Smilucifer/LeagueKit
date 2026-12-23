@@ -21,6 +21,7 @@ pub struct AugmentWatchTracker {
 }
 
 impl AugmentWatchTracker {
+    #[cfg(test)]
     pub fn step(&mut self, slots: &[OcrAugmentSlot]) -> AugmentWatchAction {
         self.step_with_context(slots, false, false)
     }
@@ -215,13 +216,6 @@ impl AutoDetectWindowController {
         self.cooldown_until = Some(now + Duration::from_secs(3));
     }
 
-    /// Manual Esc dismissal: suppress re-popping for 8s without incrementing `rounds_completed`.
-    pub fn on_manual_dismiss(&mut self, now: Instant, is_dead_now: bool) {
-        self.was_dead = is_dead_now;
-        self.window_until = None;
-        self.cooldown_until = Some(now + Duration::from_secs(8));
-    }
-
     /// Evaluate whether a silent background OCR probe should run right now (0% combat polling, unlimited rounds).
     pub fn should_probe_now(
         &mut self,
@@ -283,4 +277,3 @@ impl AutoDetectWindowController {
         });
     }
 }
-

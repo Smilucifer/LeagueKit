@@ -84,57 +84,24 @@ pub async fn trigger_augment_ocr(
 ) -> Result<(), String> {
     let game_rect = overlay::find_riot_game_client_rect();
     if game_rect.is_none() {
-        // Emit explicit error directly without starting a 650ms self-erasing watcher
-        let ctx = state.0.capture_ocr_context(&app).await;
-        let ev = ocr::run_native_augment_ocr(
-            None,
-            &ctx.hex_data,
-            ctx.hero_id,
-            ctx.hero_build.as_deref(),
-            &ctx.owned_items,
-            ctx.tactics.as_ref(),
-            &ctx.special_rules,
-            ctx.current_round,
-            &ctx.big_data,
-            &ctx.ddragon,
-        );
-        let _ = app.emit("ocr:augment-result", &ev);
+        // Emit explicit error directly without capturing full OCR context or starting a watcher
+        let ev = OcrAugmentResultEvent {
+            timestamp_ms: crate::lcu::now_ms(),
+            elapsed_ms: 0,
+            source: "paddle-onnx".to_string(),
+            window_found: false,
+            hero_champion_id: 0,
+            card_count: 3,
+            slots: Vec::new(),
+            current_round: state.0.current_augment_round().await,
+            big_data_matches: 0,
+            enemy_summary: None,
+            self_archetype_label: None,
+            error: Some("未检测到正在运行的英雄联盟对局窗口 (RiotWindowClass)".to_string()),
+        };
+        let _ = app.emit_to("overlay-augments", "ocr:augment-result", &ev);
         return Ok(());
     }
     fsm::spawn_augment_ocr_watcher(app, Arc::clone(&state.0), game_rect, None);
     Ok(())
-}
-
-#[tauri::command]
-pub async fn toggle_picked_augment(
-    app: AppHandle,
-    state: State<'_, ManagedState>,
-    augment_id: u32,
-) -> Result<Vec<u32>, String> {
-    let updated = {
-        let mut picked = state.0.picked_augments.write().await;
-        if let Some(pos) = picked.iter().position(|&id| id == augment_id) {
-            picked.remove(pos);
-        } else {
-            picked.push(augment_id);
-        }
-        picked.clone()
-    };
-    state.0.refresh_live_client_advisories(&app).await;
-    Ok(updated)
-}
-
-#[tauri::command]
-pub async fn set_augment_round(
-    app: AppHandle,
-    state: State<'_, ManagedState>,
-    round: Option<u8>,
-) -> Result<u8, String> {
-    {
-        let mut guard = state.0.manual_round.write().await;
-        *guard = round.map(|r| r.clamp(1, 6));
-    }
-    let eff = state.0.current_augment_round().await;
-    state.0.refresh_live_client_advisories(&app).await;
-    Ok(eff)
 }

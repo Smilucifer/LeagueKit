@@ -358,6 +358,7 @@ impl PaddleRecEngine {
     }
 
     /// Recognize a batch of card crops concurrently across worker threads (typically 3-4 cards in ~30ms).
+    #[cfg(test)]
     pub fn recognize_bgra_batch(&self, imgs: &[BgraImage]) -> Vec<(String, f32)> {
         if imgs.len() <= 1 {
             return imgs

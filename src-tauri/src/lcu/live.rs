@@ -39,8 +39,6 @@ pub struct LivePlayerCard {
     pub tag_line: String,
     pub champion_id: i64,
     pub assigned_position: String,
-    pub spell1_id: i32,
-    pub spell2_id: i32,
     pub is_self: bool,
     pub is_loading: bool,
     pub premade_group: Option<u32>,
@@ -70,10 +68,6 @@ pub struct LiveGameSnapshot {
     #[serde(default)]
     pub offered_champion_ids: Vec<i64>,
     pub bench_champion_ids: Vec<i64>,
-    #[serde(default)]
-    pub my_bans: Vec<i64>,
-    #[serde(default)]
-    pub their_bans: Vec<i64>,
     pub blue_team: Vec<LivePlayerCard>,
     pub red_team: Vec<LivePlayerCard>,
     #[serde(default)]
@@ -94,8 +88,6 @@ impl Default for LiveGameSnapshot {
             local_champion_id: 0,
             offered_champion_ids: Vec::new(),
             bench_champion_ids: Vec::new(),
-            my_bans: Vec::new(),
-            their_bans: Vec::new(),
             blue_team: Vec::new(),
             red_team: Vec::new(),
             personal_champion_stats: HashMap::new(),
@@ -105,21 +97,13 @@ impl Default for LiveGameSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LiveClientPlayerState {
     pub riot_id: String,
-    pub game_name: String,
-    pub tag_line: String,
     pub champion_name: String,
     pub team: String, // "ORDER" | "CHAOS"
-    pub level: i32,
     pub is_dead: bool,
     pub respawn_timer: f64,
-    pub kills: i32,
-    pub deaths: i32,
-    pub assists: i32,
-    pub creep_score: i32,
     pub item_ids: Vec<u32>,
 }
 
@@ -133,8 +117,7 @@ pub struct NextItemGoal {
     pub gold_deficit: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct LiveChampionStats {
     pub current_health: f64,
     pub max_health: f64,
@@ -167,15 +150,19 @@ pub struct LiveStatWarning {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveClientSnapshot {
     pub connected: bool,
     pub game_time: f64,
+    #[serde(skip_serializing)]
     pub game_mode: String,
+    #[serde(skip_serializing)]
     pub active_riot_id: String,
+    #[serde(skip_serializing)]
     pub active_champion_name: String,
     pub active_champion_id: i64,
+    #[serde(skip_serializing)]
     pub active_level: i32,
     pub current_gold: f64,
     pub is_dead: bool,
@@ -192,16 +179,15 @@ pub struct LiveClientSnapshot {
     pub current_round: u8,
     #[serde(default)]
     pub death_audit_count: u32,
-    #[serde(default)]
-    pub last_death_audit_time: f64,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub live_stats: LiveChampionStats,
-    #[serde(default)]
+    #[serde(skip_serializing)]
     pub kill_streak: u32,
     #[serde(default)]
     pub economy_hint: Option<LiveEconomyHint>,
     #[serde(default)]
     pub stat_warnings: Vec<LiveStatWarning>,
+    #[serde(skip_serializing)]
     pub players: Vec<LiveClientPlayerState>,
     pub updated_at_ms: u64,
 }
@@ -237,8 +223,6 @@ fn empty_player_card(team_id: i32) -> LivePlayerCard {
         tag_line: String::new(),
         champion_id: 0,
         assigned_position: String::new(),
-        spell1_id: 0,
-        spell2_id: 0,
         is_self: false,
         is_loading: false,
         premade_group: None,
@@ -287,8 +271,6 @@ fn parse_champ_select_member(
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    let spell1_id = v.get("spell1Id").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-    let spell2_id = v.get("spell2Id").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
     let game_name = v
         .get("gameName")
         .and_then(|x| x.as_str())
@@ -309,8 +291,6 @@ fn parse_champ_select_member(
     card.tag_line = tag_line;
     card.champion_id = champion_id;
     card.assigned_position = assigned_position;
-    card.spell1_id = spell1_id;
-    card.spell2_id = spell2_id;
     card.is_self = is_self;
     card
 }
@@ -420,43 +400,6 @@ pub fn parse_champ_select_session(
         })
         .unwrap_or_default();
 
-    let mut my_bans: Vec<i64> = root
-        .get("bans")
-        .and_then(|b| b.get("myTeamBans"))
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).filter(|&id| id > 0).collect())
-        .unwrap_or_default();
-    let mut their_bans: Vec<i64> = root
-        .get("bans")
-        .and_then(|b| b.get("theirTeamBans"))
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).filter(|&id| id > 0).collect())
-        .unwrap_or_default();
-
-    // Also harvest completed ban actions in case bans arrays lag behind actions
-    let my_cells: HashSet<i64> = my_cards.iter().map(|c| c.cell_id).collect();
-    if let Some(action_groups) = root.get("actions").and_then(|v| v.as_array()) {
-        for group in action_groups {
-            if let Some(actions) = group.as_array() {
-                for act in actions {
-                    let kind = act.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    let completed = act.get("completed").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let cid = act.get("championId").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let actor = act.get("actorCellId").and_then(|v| v.as_i64()).unwrap_or(-1);
-                    if kind.eq_ignore_ascii_case("ban") && completed && cid > 0 {
-                        if my_cells.contains(&actor) {
-                            if !my_bans.contains(&cid) {
-                                my_bans.push(cid);
-                            }
-                        } else if !their_bans.contains(&cid) {
-                            their_bans.push(cid);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let (blue_team, red_team) = if my_team_id == 200 {
         (their_cards, my_cards)
     } else {
@@ -473,8 +416,6 @@ pub fn parse_champ_select_session(
         local_champion_id,
         offered_champion_ids,
         bench_champion_ids,
-        my_bans,
-        their_bans,
         blue_team,
         red_team,
         personal_champion_stats: HashMap::new(),
@@ -593,8 +534,6 @@ pub fn parse_gameflow_session(root: &Value, local_puuid: Option<&str>) -> LiveGa
         local_champion_id,
         offered_champion_ids: Vec::new(),
         bench_champion_ids: Vec::new(),
-        my_bans: Vec::new(),
-        their_bans: Vec::new(),
         blue_team,
         red_team,
         personal_champion_stats: HashMap::new(),
@@ -603,98 +542,171 @@ pub fn parse_gameflow_session(root: &Value, local_puuid: Option<&str>) -> LiveGa
     }
 }
 
-/// Pure parser for Riot Live Client Data API (`https://127.0.0.1:2999/liveclientdata/allgamedata`).
-pub fn parse_live_client_allgamedata(
-    root: &Value,
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAllGameData {
+    #[serde(rename = "activePlayer", default)]
+    active_player: Option<RawActivePlayer>,
+    #[serde(rename = "allPlayers", default, deserialize_with = "null_as_default")]
+    all_players: Vec<RawAllPlayer>,
+    #[serde(rename = "gameData", default)]
+    game_data: Option<RawGameData>,
+    #[serde(default)]
+    events: Option<RawEventsWrap>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawActivePlayer {
+    #[serde(rename = "riotId", default)]
+    riot_id: Option<String>,
+    #[serde(rename = "summonerName", default)]
+    summoner_name: Option<String>,
+    #[serde(rename = "riotIdGameName", default)]
+    riot_id_game_name: Option<String>,
+    #[serde(rename = "currentGold", default, deserialize_with = "null_as_default")]
+    current_gold: f64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    level: i32,
+    #[serde(rename = "championStats", default)]
+    champion_stats: Option<RawChampionStats>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawChampionStats {
+    #[serde(rename = "currentHealth", default, deserialize_with = "null_as_default")]
+    current_health: f64,
+    #[serde(rename = "maxHealth", default, deserialize_with = "null_as_default")]
+    max_health: f64,
+    #[serde(rename = "critChance", default, deserialize_with = "null_as_default")]
+    crit_chance: f64,
+    #[serde(rename = "abilityHaste", default, deserialize_with = "null_as_default")]
+    ability_haste: f64,
+    #[serde(rename = "armorPenetrationPercent", default, deserialize_with = "null_as_default")]
+    armor_penetration_percent: f64,
+    #[serde(rename = "bonusArmorPenetrationPercent", default, deserialize_with = "null_as_default")]
+    bonus_armor_penetration_percent: f64,
+    #[serde(rename = "physicalLethality", default, deserialize_with = "null_as_default")]
+    physical_lethality: f64,
+    #[serde(rename = "magicPenetrationFlat", default, deserialize_with = "null_as_default")]
+    magic_penetration_flat: f64,
+    #[serde(rename = "magicPenetrationPercent", default, deserialize_with = "null_as_default")]
+    magic_penetration_percent: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawAllPlayer {
+    #[serde(rename = "riotId", default)]
+    riot_id: Option<String>,
+    #[serde(rename = "summonerName", default)]
+    summoner_name: Option<String>,
+    #[serde(rename = "riotIdGameName", default)]
+    riot_id_game_name: Option<String>,
+    #[serde(rename = "championName", default, deserialize_with = "null_as_default")]
+    champion_name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
+    team: String,
+    #[serde(rename = "isDead", default, deserialize_with = "null_as_default")]
+    is_dead: bool,
+    #[serde(rename = "respawnTimer", default, deserialize_with = "null_as_default")]
+    respawn_timer: f64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    items: Vec<RawLiveItem>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawLiveItem {
+    #[serde(rename = "itemID", default, deserialize_with = "null_as_default")]
+    item_id: u32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGameData {
+    #[serde(rename = "gameTime", default, deserialize_with = "null_as_default")]
+    game_time: f64,
+    #[serde(rename = "gameMode", default, deserialize_with = "null_as_default")]
+    game_mode: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawEventsWrap {
+    #[serde(rename = "Events", default, deserialize_with = "null_as_default")]
+    events: Vec<RawGameEvent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGameEvent {
+    #[serde(rename = "EventName", default, deserialize_with = "null_as_default")]
+    event_name: String,
+    #[serde(rename = "KillerName", default, deserialize_with = "null_as_default")]
+    killer_name: String,
+    #[serde(rename = "VictimName", default, deserialize_with = "null_as_default")]
+    victim_name: String,
+}
+
+#[inline]
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Zero-DOM typed parser for Riot Live Client Data API (`https://127.0.0.1:2999/liveclientdata/allgamedata`).
+fn parse_live_client_raw(
+    root: RawAllGameData,
     ddragon: &DDragonCatalog,
     fallback_champ_id: i64,
-    hero_build: Option<&HexHeroBuildDetail>,
 ) -> LiveClientSnapshot {
-    let active = root.get("activePlayer");
-    let game_data = root.get("gameData");
-    let all_players: &[Value] = root
-        .get("allPlayers")
-        .and_then(|v| v.as_array())
-        .map(|v| v.as_slice())
-        .unwrap_or(&[]);
+    let active = root.active_player;
+    let game_data = root.game_data;
 
+    let active_summoner_name = active
+        .as_ref()
+        .and_then(|a| a.summoner_name.as_deref())
+        .unwrap_or("")
+        .to_string();
     let active_riot_id = active
-        .and_then(|a| a.get("riotId").and_then(|v| v.as_str()))
-        .or_else(|| active.and_then(|a| a.get("summonerName").and_then(|v| v.as_str())))
+        .as_ref()
+        .and_then(|a| a.riot_id.as_deref())
+        .or(if active_summoner_name.is_empty() {
+            None
+        } else {
+            Some(active_summoner_name.as_str())
+        })
         .unwrap_or("")
         .to_string();
     let active_game_name = active
-        .and_then(|a| a.get("riotIdGameName").and_then(|v| v.as_str()))
+        .as_ref()
+        .and_then(|a| a.riot_id_game_name.as_deref())
         .unwrap_or("")
         .to_string();
     let current_gold = active
-        .and_then(|a| a.get("currentGold").and_then(|v| v.as_f64()))
+        .as_ref()
+        .map(|a| finite_or_zero(a.current_gold))
         .unwrap_or(0.0);
-    let active_level = active
-        .and_then(|a| a.get("level").and_then(|v| v.as_i64()))
-        .unwrap_or(0) as i32;
+    let active_level = active.as_ref().map(|a| a.level).unwrap_or(0);
 
-    let mut players = Vec::with_capacity(all_players.len());
+    let mut players = Vec::with_capacity(root.all_players.len());
     let mut exact_me_idx: Option<usize> = None;
     let mut fallback_me_idx: Option<usize> = None;
 
-    for p in all_players {
-        let riot_id = p
-            .get("riotId")
-            .and_then(|v| v.as_str())
-            .or_else(|| p.get("summonerName").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
-        let game_name = p
-            .get("riotIdGameName")
-            .and_then(|v| v.as_str())
+    for p in root.all_players {
+        let riot_id = p.riot_id.or(p.summoner_name).unwrap_or_default();
+        let game_name_ref = p
+            .riot_id_game_name
+            .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| riot_id.split('#').next().unwrap_or("").to_string());
-        let tag_line = p
-            .get("riotIdTagLine")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let champion_name = p
-            .get("championName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let team = p
-            .get("team")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let level = p.get("level").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        let dead = p.get("isDead").and_then(|v| v.as_bool()).unwrap_or(false);
-        let respawn = p
-            .get("respawnTimer")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let scores = p.get("scores");
-        let kills = scores
-            .and_then(|s| s.get("kills").and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-        let deaths = scores
-            .and_then(|s| s.get("deaths").and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-        let assists = scores
-            .and_then(|s| s.get("assists").and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
-        let creep_score = scores
-            .and_then(|s| s.get("creepScore").and_then(|v| v.as_i64()))
-            .unwrap_or(0) as i32;
+            .unwrap_or_else(|| riot_id.split('#').next().unwrap_or(""));
         let item_ids: Vec<u32> = p
-            .get("items")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|it| it.get("itemID").and_then(|id| id.as_u64()).map(|id| id as u32))
-                    .filter(|&id| id > 0)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .items
+            .into_iter()
+            .map(|it| it.item_id)
+            .filter(|&id| id > 0)
+            .collect();
 
         let idx = players.len();
         if exact_me_idx.is_none()
@@ -704,24 +716,17 @@ pub fn parse_live_client_allgamedata(
             exact_me_idx = Some(idx);
         } else if fallback_me_idx.is_none()
             && !active_game_name.is_empty()
-            && game_name.eq_ignore_ascii_case(&active_game_name)
+            && game_name_ref.eq_ignore_ascii_case(&active_game_name)
         {
             fallback_me_idx = Some(idx);
         }
 
         players.push(LiveClientPlayerState {
             riot_id,
-            game_name,
-            tag_line,
-            champion_name,
-            team,
-            level,
-            is_dead: dead,
-            respawn_timer: respawn,
-            kills,
-            deaths,
-            assists,
-            creep_score,
+            champion_name: p.champion_name,
+            team: p.team,
+            is_dead: p.is_dead,
+            respawn_timer: finite_or_zero(p.respawn_timer),
             item_ids,
         });
     }
@@ -744,92 +749,64 @@ pub fn parse_live_client_allgamedata(
         ddragon.find_champion_id(&active_champion_name).unwrap_or(0)
     };
 
-    let archetype_decision = hero_build.and_then(|b| {
-        crate::sources::kiwi_guides::resolve_active_archetype(b, &owned_item_ids, &[], ddragon)
-    });
-    let active_archetype_key = archetype_decision.as_ref().map(|d| d.key.clone());
-    let archetype_switch_notice = archetype_decision.and_then(|d| d.notice);
-    let next_item_goal = compute_next_item_goal(
-        current_gold,
-        &owned_item_ids,
-        hero_build,
-        active_archetype_key.as_deref(),
-        &[],
-        ddragon,
-    );
-
-    let stats_obj = active.and_then(|a| a.get("championStats"));
-    let stat_f64 = |key: &str| -> f64 {
-        stats_obj
-            .and_then(|s| s.get(key))
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
-    };
-    let raw_crit = stat_f64("critChance");
-    let crit_chance = if raw_crit > 1.5 {
-        (raw_crit / 100.0).clamp(0.0, 2.0)
-    } else {
-        raw_crit.clamp(0.0, 2.0)
-    };
-    let live_stats = LiveChampionStats {
-        current_health: stat_f64("currentHealth"),
-        max_health: stat_f64("maxHealth"),
-        crit_chance,
-        ability_haste: stat_f64("abilityHaste"),
-        armor_pen_percent: stat_f64("armorPenetrationPercent"),
-        bonus_armor_pen_percent: stat_f64("bonusArmorPenetrationPercent"),
-        physical_lethality: stat_f64("physicalLethality"),
-        magic_pen_flat: stat_f64("magicPenetrationFlat"),
-        magic_pen_percent: stat_f64("magicPenetrationPercent"),
-    };
-
-    // Derive active player's current unbroken kill streak from official Live Client events
-    let active_summoner_name = active
-        .and_then(|a| a.get("summonerName").and_then(|v| v.as_str()))
-        .unwrap_or("");
-    let matches_me_name = |name: &str| -> bool {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return false;
+    let live_stats = if let Some(s) = active.and_then(|a| a.champion_stats) {
+        let raw_crit = finite_or_zero(s.crit_chance);
+        let crit_chance = if raw_crit > 1.5 {
+            (raw_crit / 100.0).clamp(0.0, 2.0)
+        } else {
+            raw_crit.clamp(0.0, 2.0)
+        };
+        LiveChampionStats {
+            current_health: finite_or_zero(s.current_health),
+            max_health: finite_or_zero(s.max_health),
+            crit_chance,
+            ability_haste: finite_or_zero(s.ability_haste),
+            armor_pen_percent: finite_or_zero(s.armor_penetration_percent),
+            bonus_armor_pen_percent: finite_or_zero(s.bonus_armor_penetration_percent),
+            physical_lethality: finite_or_zero(s.physical_lethality),
+            magic_pen_flat: finite_or_zero(s.magic_penetration_flat),
+            magic_pen_percent: finite_or_zero(s.magic_penetration_percent),
         }
-        (!active_game_name.is_empty() && trimmed.eq_ignore_ascii_case(&active_game_name))
-            || (!active_riot_id.is_empty() && trimmed.eq_ignore_ascii_case(&active_riot_id))
-            || (!active_summoner_name.is_empty()
-                && trimmed.eq_ignore_ascii_case(active_summoner_name))
+    } else {
+        LiveChampionStats::default()
     };
+
+    let game_time = game_data
+        .as_ref()
+        .map(|g| finite_or_zero(g.game_time))
+        .unwrap_or(0.0);
+    let game_mode = game_data.map(|g| g.game_mode).unwrap_or_default();
+
+    // Only scan events.Events when alive & economy hint could actually trigger (>= 3:00 & >= 2200G)
     let mut kill_streak = 0u32;
-    if let Some(events) = root
-        .get("events")
-        .and_then(|e| e.get("Events"))
-        .and_then(|v| v.as_array())
-    {
-        for ev in events {
-            let ev_name = ev.get("EventName").and_then(|v| v.as_str()).unwrap_or("");
-            if ev_name == "ChampionKill" {
-                let killer = ev.get("KillerName").and_then(|v| v.as_str()).unwrap_or("");
-                let victim = ev.get("VictimName").and_then(|v| v.as_str()).unwrap_or("");
-                if matches_me_name(victim) {
-                    kill_streak = 0;
-                } else if matches_me_name(killer) {
-                    kill_streak = kill_streak.saturating_add(1);
+    if !is_dead && game_time >= 180.0 && current_gold >= 2200.0 {
+        let matches_me_name = |name: &str| -> bool {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            (!active_game_name.is_empty() && trimmed.eq_ignore_ascii_case(&active_game_name))
+                || (!active_riot_id.is_empty() && trimmed.eq_ignore_ascii_case(&active_riot_id))
+                || (!active_summoner_name.is_empty()
+                    && trimmed.eq_ignore_ascii_case(&active_summoner_name))
+        };
+        if let Some(wrap) = root.events {
+            for ev in wrap.events {
+                if ev.event_name == "ChampionKill" {
+                    if matches_me_name(&ev.victim_name) {
+                        kill_streak = 0;
+                    } else if matches_me_name(&ev.killer_name) {
+                        kill_streak = kill_streak.saturating_add(1);
+                    }
                 }
             }
         }
     }
-    if is_dead {
-        kill_streak = 0;
-    }
 
     LiveClientSnapshot {
         connected: true,
-        game_time: game_data
-            .and_then(|g| g.get("gameTime").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0),
-        game_mode: game_data
-            .and_then(|g| g.get("gameMode").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string(),
+        game_time,
+        game_mode,
         active_riot_id,
         active_champion_name,
         active_champion_id: resolved_champ_id,
@@ -838,15 +815,14 @@ pub fn parse_live_client_allgamedata(
         is_dead,
         respawn_timer,
         owned_item_ids,
-        next_item_goal,
-        active_archetype_key,
-        archetype_switch_notice,
+        next_item_goal: None,
+        active_archetype_key: None,
+        archetype_switch_notice: None,
         tactics: None,
         build_advisories: Vec::new(),
         picked_augments: Vec::new(),
         current_round: 1,
         death_audit_count: 0,
-        last_death_audit_time: 0.0,
         live_stats,
         kill_streak,
         economy_hint: None,
@@ -854,6 +830,16 @@ pub fn parse_live_client_allgamedata(
         players,
         updated_at_ms: now_ms(),
     }
+}
+
+#[cfg(test)]
+pub fn parse_live_client_allgamedata(
+    root: &Value,
+    ddragon: &DDragonCatalog,
+    fallback_champ_id: i64,
+) -> LiveClientSnapshot {
+    let typed: RawAllGameData = serde_json::from_value(root.clone()).unwrap_or_default();
+    parse_live_client_raw(typed, ddragon, fallback_champ_id)
 }
 
 /// ARAM / KIWI-specific reset-to-buy window detector (only active while alive after 3:00).
@@ -1319,6 +1305,7 @@ pub async fn fetch_live_roster(
     phase: &GameflowPhase,
     queue_id: Option<i64>,
     local_puuid: Option<&str>,
+    known_names: &HashMap<String, (String, String)>,
 ) -> Option<LiveGameSnapshot> {
     let base = format!("https://127.0.0.1:{}", creds.port);
     let auth = auth_header(&creds.token);
@@ -1392,9 +1379,123 @@ pub async fn fetch_live_roster(
         _ => return None,
     };
 
+    // Backfill already-known summoner names from RAM before hitting LCU `/lol-summoner/v2/summoners/puuid`
+    for card in snap.blue_team.iter_mut().chain(snap.red_team.iter_mut()) {
+        if !card.puuid.is_empty() && card.game_name.is_empty() {
+            if let Some((gn, tl)) = known_names.get(&card.puuid) {
+                if !gn.is_empty() {
+                    card.game_name = gn.clone();
+                }
+                if card.tag_line.is_empty() && !tl.is_empty() {
+                    card.tag_line = tl.clone();
+                }
+            }
+        }
+    }
+
     hydrate_missing_summoner_names(lcu_http, creds, &mut snap.blue_team).await;
     hydrate_missing_summoner_names(lcu_http, creds, &mut snap.red_team).await;
     Some(snap)
+}
+
+/// Reuse already-hydrated player cards (history, scores, fun tags, notes, premade groups, familiar radar)
+/// from `prev` when `snap` is an incremental update in the same phase & queue (e.g. ChampSelect rerolls / swaps).
+/// Returns `true` when EVERY card with a non-empty PUUID was reused from RAM, allowing Phase 1 SQLite re-scoring
+/// to be skipped completely.
+pub fn reuse_cached_roster_cards(snap: &mut LiveGameSnapshot, prev: &LiveGameSnapshot) -> bool {
+    if prev.updated_at_ms == 0
+        || snap.phase != prev.phase
+        || snap.queue_filter != prev.queue_filter
+        || snap.local_puuid != prev.local_puuid
+    {
+        return false;
+    }
+    let mut prev_by_puuid: HashMap<&str, &LivePlayerCard> = HashMap::new();
+    for c in prev.blue_team.iter().chain(prev.red_team.iter()) {
+        if !c.puuid.is_empty() {
+            prev_by_puuid.insert(c.puuid.as_str(), c);
+        }
+    }
+    if prev_by_puuid.is_empty() {
+        return false;
+    }
+    let mut any_puuid = false;
+    let mut all_reused = true;
+    for card in snap.blue_team.iter_mut().chain(snap.red_team.iter_mut()) {
+        if card.puuid.is_empty() {
+            continue;
+        }
+        any_puuid = true;
+        if let Some(old) = prev_by_puuid.get(card.puuid.as_str()) {
+            if card.game_name.is_empty() && !old.game_name.is_empty() {
+                card.game_name = old.game_name.clone();
+            }
+            if card.tag_line.is_empty() && !old.tag_line.is_empty() {
+                card.tag_line = old.tag_line.clone();
+            }
+            card.is_loading = old.is_loading;
+            card.premade_group = old.premade_group;
+            card.cached_ranked_tier = old.cached_ranked_tier.clone();
+            card.player_note = old.player_note.clone();
+            card.recent_wins = old.recent_wins;
+            card.recent_losses = old.recent_losses;
+            card.total_stored = old.total_stored;
+            card.evaluation = old.evaluation.clone();
+            card.fun_tags = old.fun_tags.clone();
+            card.recent_matches = old.recent_matches.clone();
+            card.familiar = old.familiar.clone();
+        } else {
+            all_reused = false;
+        }
+    }
+    if any_puuid && all_reused {
+        snap.personal_champion_stats = prev.personal_champion_stats.clone();
+        snap.loading_players = snap
+            .blue_team
+            .iter()
+            .chain(snap.red_team.iter())
+            .any(|c| c.is_loading);
+        snap.updated_at_ms = now_ms();
+        true
+    } else {
+        false
+    }
+}
+
+/// Incrementally populate `personal_champion_stats` ONLY for ChampSelect hero IDs not yet cached in `snap`.
+pub fn backfill_missing_personal_champ_stats(
+    snap: &mut LiveGameSnapshot,
+    storage: &MatchStorage,
+    catalog: &DDragonCatalog,
+) {
+    if snap.phase != GameflowPhase::ChampSelect {
+        return;
+    }
+    let Some(ref local_puuid) = snap.local_puuid else {
+        return;
+    };
+    if local_puuid.trim().is_empty() {
+        return;
+    }
+    let mut missing: Vec<i64> = Vec::new();
+    let mut check = |cid: i64| {
+        if cid > 0 && !snap.personal_champion_stats.contains_key(&cid) && !missing.contains(&cid) {
+            missing.push(cid);
+        }
+    };
+    check(snap.local_champion_id);
+    for &cid in &snap.offered_champion_ids {
+        check(cid);
+    }
+    for &cid in &snap.bench_champion_ids {
+        check(cid);
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let q_ids = queue_ids_for_filter(&snap.queue_filter);
+    let extra = compute_personal_champion_stats(storage, local_puuid, &q_ids, &missing, catalog);
+    snap.personal_champion_stats.extend(extra);
 }
 
 /// Phase 1 (0ms): Immediately hydrate all players in the snapshot from local SQLite cache.
@@ -1479,7 +1580,8 @@ pub fn refresh_personal_memory_for_snapshot(
 }
 
 /// Phase 2 (throttled background): Sync up to 1 page (capped at 20 matches) per loading player
-/// from SGP/LCU with bounded concurrency & EcoQoS blocking SQLite batch commits.
+/// from SGP/LCU with dynamic concurrency (faster during loading screen before 3D Live Client
+/// connects, automatically stepping down to gentle EcoQoS concurrency once 3D gameplay starts).
 #[allow(clippy::too_many_arguments)]
 pub async fn enrich_snapshot_network(
     snap: &mut LiveGameSnapshot,
@@ -1491,17 +1593,29 @@ pub async fn enrich_snapshot_network(
     catalog: &std::sync::Arc<DDragonCatalog>,
     hex_data: &std::sync::Arc<HexDataSnapshot>,
     force_refresh: bool,
-    concurrency: usize,
+    loading_concurrency: usize,
+    in_game_concurrency: usize,
+    live_client_connected: Option<&std::sync::atomic::AtomicBool>,
+    skip_puuids: &HashSet<String>,
+    cancel_gen: Option<(&std::sync::atomic::AtomicU64, u64)>,
 ) {
     let qf = snap.queue_filter.clone();
     let puuids: Vec<String> = snap
         .blue_team
         .iter()
         .chain(snap.red_team.iter())
-        .filter(|c| !c.puuid.is_empty() && (force_refresh || c.is_loading))
+        .filter(|c| {
+            !c.puuid.is_empty()
+                && (force_refresh || (c.is_loading && !skip_puuids.contains(&c.puuid)))
+        })
         .map(|c| c.puuid.clone())
         .collect();
     if puuids.is_empty() {
+        for card in snap.blue_team.iter_mut().chain(snap.red_team.iter_mut()) {
+            if skip_puuids.contains(&card.puuid) {
+                card.is_loading = false;
+            }
+        }
         snap.loading_players = false;
         return;
     }
@@ -1515,8 +1629,24 @@ pub async fn enrich_snapshot_network(
         .map(|(host, tok, _)| (*host, tok.as_str()));
 
     let mut bundles: HashMap<String, LivePlayerScoredBundle> = HashMap::new();
-    let chunk_size = concurrency.clamp(1, 3);
-    for chunk in puuids.chunks(chunk_size) {
+    let mut cursor = 0usize;
+    while cursor < puuids.len() {
+        if let Some((gen_atom, expected)) = cancel_gen {
+            if gen_atom.load(std::sync::atomic::Ordering::SeqCst) != expected {
+                return;
+            }
+        }
+        let in_3d = live_client_connected
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+        let chunk_size = if in_3d {
+            in_game_concurrency
+        } else {
+            loading_concurrency
+        }
+        .clamp(1, 3);
+        let end = (cursor + chunk_size).min(puuids.len());
+        let chunk = &puuids[cursor..end];
+        cursor = end;
         let futs = chunk.iter().map(|puuid| {
             let p = puuid.clone();
             let q = qf.clone();
@@ -1673,19 +1803,13 @@ pub async fn poll_live_client_data(
     live_http: &Client,
     ddragon: &DDragonCatalog,
     fallback_champ_id: i64,
-    hero_build: Option<&HexHeroBuildDetail>,
 ) -> Option<LiveClientSnapshot> {
     let resp = live_http.get(LIVE_CLIENT_URL).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
-    Some(parse_live_client_allgamedata(
-        &val,
-        ddragon,
-        fallback_champ_id,
-        hero_build,
-    ))
+    let raw: RawAllGameData = resp.json().await.ok()?;
+    Some(parse_live_client_raw(raw, ddragon, fallback_champ_id))
 }
 
 #[cfg(test)]
@@ -1805,7 +1929,15 @@ mod tests {
             ]
         });
 
-        let snap = parse_live_client_allgamedata(&raw, &ddragon, 223, Some(&build));
+        let mut snap = parse_live_client_allgamedata(&raw, &ddragon, 223);
+        snap.next_item_goal = compute_next_item_goal(
+            snap.current_gold,
+            &snap.owned_item_ids,
+            Some(&build),
+            None,
+            &[],
+            &ddragon,
+        );
         assert!(snap.connected);
         assert!(snap.is_dead);
         assert!((snap.respawn_timer - 16.2).abs() < 1e-3);
@@ -2035,8 +2167,6 @@ mod tests {
             tag_line: String::new(),
             champion_id: 0,
             assigned_position: String::new(),
-            spell1_id: 0,
-            spell2_id: 0,
             is_self: false,
             is_loading: false,
             premade_group: premade,
@@ -2066,5 +2196,38 @@ mod tests {
         // Untouched red group must be shifted to 2 so blue & red never collide on group 1
         assert_eq!(red[0].premade_group, Some(2));
         assert_eq!(red[1].premade_group, Some(2));
+    }
+
+    #[test]
+    fn raw_all_game_data_tolerates_explicit_null_fields() {
+        let payload = r#"{
+            "activePlayer": {
+                "riotId": "Me#1",
+                "currentGold": null,
+                "level": null,
+                "championStats": {
+                    "currentHealth": null,
+                    "maxHealth": 1200.0,
+                    "critChance": null
+                }
+            },
+            "allPlayers": [
+                {
+                    "riotId": "Me#1",
+                    "championName": null,
+                    "team": "ORDER",
+                    "isDead": null,
+                    "respawnTimer": null,
+                    "items": [{"itemID": null}, {"itemID": 3031}]
+                }
+            ],
+            "gameData": {"gameTime": null, "gameMode": null},
+            "events": {"Events": [{"EventName": "ChampionKill", "KillerName": null, "VictimName": null}]}
+        }"#;
+        let parsed: RawAllGameData = serde_json::from_str(payload).expect("should tolerate explicit nulls");
+        assert_eq!(parsed.all_players.len(), 1);
+        assert_eq!(parsed.all_players[0].items.len(), 2);
+        assert_eq!(parsed.all_players[0].items[0].item_id, 0);
+        assert_eq!(parsed.all_players[0].items[1].item_id, 3031);
     }
 }

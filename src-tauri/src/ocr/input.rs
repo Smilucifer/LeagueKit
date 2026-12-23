@@ -112,14 +112,6 @@ pub fn detect_card_body_click_detail(_game_rect: ScreenRect, _card_count: usize)
     None
 }
 
-pub fn detect_card_body_click_n(game_rect: ScreenRect, card_count: usize) -> Option<usize> {
-    detect_card_body_click_detail(game_rect, card_count).map(|(slot, _)| slot)
-}
-
-pub fn detect_card_body_click(game_rect: ScreenRect) -> Option<usize> {
-    detect_card_body_click_n(game_rect, 3)
-}
-
 /// Read-only Win32 cursor position mapped to augment card column inside the centered 16:9 safe box.
 #[cfg(windows)]
 pub fn detect_cursor_card_slot_n(game_rect: ScreenRect, card_count: usize) -> Option<usize> {
@@ -146,8 +138,4 @@ pub fn detect_cursor_card_slot_n(game_rect: ScreenRect, card_count: usize) -> Op
 #[cfg(not(windows))]
 pub fn detect_cursor_card_slot_n(_game_rect: ScreenRect, _card_count: usize) -> Option<usize> {
     None
-}
-
-pub fn detect_cursor_card_slot(game_rect: ScreenRect) -> Option<usize> {
-    detect_cursor_card_slot_n(game_rect, 3)
 }

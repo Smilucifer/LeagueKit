@@ -397,13 +397,22 @@ pub async fn ensure_templates_ready(
         return;
     }
 
-    let mut grids = tokio::task::spawn_blocking(load_disk_cache)
-        .await
-        .unwrap_or_default();
+    let catalog_for_init = catalog.clone();
+    let (mut grids, initial_idx) = tokio::task::spawn_blocking(move || {
+        let _prio = super::BgThreadPriorityGuard::enter();
+        let g = load_disk_cache();
+        let idx = if !g.is_empty() {
+            Some(IconTemplateIndex::build_from_grids(&catalog_for_init, &g))
+        } else {
+            None
+        };
+        (g, idx)
+    })
+    .await
+    .unwrap_or_default();
 
     // Immediately publish cached templates so runtime has 0ms wait on subsequent launches
-    if !grids.is_empty() {
-        let idx = IconTemplateIndex::build_from_grids(&catalog, &grids);
+    if let Some(idx) = initial_idx {
         if let Ok(mut g) = global_store().write() {
             *g = Arc::new(idx);
         }
@@ -488,7 +497,11 @@ pub async fn ensure_templates_ready(
             *g = Arc::new(idx);
         }
         let grids_save = grids;
-        let _ = tokio::task::spawn_blocking(move || save_disk_cache(&grids_save)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _prio = super::BgThreadPriorityGuard::enter();
+            save_disk_cache(&grids_save);
+        })
+        .await;
         tracing::info!(
             "Official augment icon templates updated (+{added} icons, {count} augments indexed)"
         );
