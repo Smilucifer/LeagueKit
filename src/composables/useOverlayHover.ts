@@ -2,45 +2,115 @@ import { onMounted, onUnmounted, ref } from "vue";
 import { safeListen } from "@/lib/tauri";
 import type { OverlayCursorEvent } from "@/types/ipc";
 
+interface CachedTipBox {
+  tipId: string;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
 /**
  * Click-through hover hit-tester for `WS_EX_TRANSPARENT` overlay windows.
  *
  * Subscribes to backend read-only Win32 cursor coordinates (`overlay:cursor`) and maps
- * `(nx, ny)` against all mounted `[data-patch-tip-id]` elements with a generous pixel halo
- * so hovering small buff/nerf/adjust triangles opens rich detail cards without ever
- * blocking mouse clicks to the League client underneath.
+ * `(nx, ny)` against cached `[data-patch-tip-id]` bounding rects refreshed ONLY when the DOM
+ * or viewport resizes (via MutationObserver + ResizeObserver), avoiding per-tick `querySelectorAll`
+ * and forced synchronous layout (`getBoundingClientRect`) over active LoL frames.
  */
 export function useOverlayHover(haloPx = 8) {
   const hoveredTipId = ref<string | null>(null);
   let unlisten: (() => void) | null = null;
+  let observer: MutationObserver | null = null;
+  let resizeObserver: ResizeObserver | null = null;
   let disposed = false;
+  let dirty = true;
+  let rafScheduled = false;
+  let cachedBoxes: CachedTipBox[] = [];
+
+  function rebuildBoxes() {
+    dirty = false;
+    rafScheduled = false;
+    const nodes = document.querySelectorAll<HTMLElement>("[data-patch-tip-id]");
+    if (nodes.length === 0) {
+      cachedBoxes = [];
+      return;
+    }
+    const next: CachedTipBox[] = [];
+    for (const el of nodes) {
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      const tipId = el.dataset.patchTipId;
+      if (!tipId) continue;
+      next.push({
+        tipId,
+        left: r.left - haloPx,
+        right: r.right + haloPx,
+        top: r.top - haloPx,
+        bottom: r.bottom + haloPx,
+      });
+    }
+    cachedBoxes = next;
+  }
+
+  function markDirty() {
+    dirty = true;
+    if (!rafScheduled && !disposed) {
+      rafScheduled = true;
+      requestAnimationFrame(() => {
+        if (!disposed && dirty) {
+          rebuildBoxes();
+        } else {
+          rafScheduled = false;
+        }
+      });
+    }
+  }
 
   function hitTest(ev: OverlayCursorEvent) {
     if (!ev.inside || ev.nx < 0 || ev.ny < 0) {
-      hoveredTipId.value = null;
+      if (hoveredTipId.value !== null) {
+        hoveredTipId.value = null;
+      }
+      return;
+    }
+    if (dirty) {
+      rebuildBoxes();
+    }
+    if (cachedBoxes.length === 0) {
+      if (hoveredTipId.value !== null) {
+        hoveredTipId.value = null;
+      }
       return;
     }
     const cx = ev.nx * window.innerWidth;
     const cy = ev.ny * window.innerHeight;
-    const nodes = document.querySelectorAll<HTMLElement>("[data-patch-tip-id]");
     let matched: string | null = null;
-    for (const el of nodes) {
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (
-        cx >= r.left - haloPx &&
-        cx <= r.right + haloPx &&
-        cy >= r.top - haloPx &&
-        cy <= r.bottom + haloPx
-      ) {
-        matched = el.dataset.patchTipId ?? null;
+    for (const box of cachedBoxes) {
+      if (cx >= box.left && cx <= box.right && cy >= box.top && cy <= box.bottom) {
+        matched = box.tipId;
         break;
       }
     }
-    hoveredTipId.value = matched;
+    if (hoveredTipId.value !== matched) {
+      hoveredTipId.value = matched;
+    }
   }
 
   onMounted(async () => {
+    markDirty();
+    observer = new MutationObserver(markDirty);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-patch-tip-id"],
+    });
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(markDirty);
+      resizeObserver.observe(document.documentElement);
+    }
+
     const fn = await safeListen<OverlayCursorEvent>("overlay:cursor", hitTest);
     if (disposed) {
       fn();
@@ -51,6 +121,10 @@ export function useOverlayHover(haloPx = 8) {
 
   onUnmounted(() => {
     disposed = true;
+    observer?.disconnect();
+    observer = null;
+    resizeObserver?.disconnect();
+    resizeObserver = null;
     if (unlisten) {
       unlisten();
       unlisten = null;

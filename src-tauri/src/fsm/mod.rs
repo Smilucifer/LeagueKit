@@ -70,6 +70,7 @@ pub struct AppRuntimeState {
     pub hero_builds: RwLock<HashMap<i64, HexHeroBuildDetail>>,
     pub live_game: RwLock<LiveGameSnapshot>,
     pub live_client: RwLock<LiveClientSnapshot>,
+    pub last_emitted_live_client: RwLock<LiveClientSnapshot>,
     pub last_ocr_result: RwLock<Option<OcrAugmentResultEvent>>,
     pub picked_augments: RwLock<Vec<u32>>,
     pub manual_round: RwLock<Option<u8>>,
@@ -132,6 +133,7 @@ impl AppRuntimeState {
             hero_builds: RwLock::new(HashMap::new()),
             live_game: RwLock::new(LiveGameSnapshot::default()),
             live_client: RwLock::new(LiveClientSnapshot::default()),
+            last_emitted_live_client: RwLock::new(LiveClientSnapshot::default()),
             last_ocr_result: RwLock::new(None),
             picked_augments: RwLock::new(Vec::new()),
             manual_round: RwLock::new(None),
@@ -186,7 +188,7 @@ impl AppRuntimeState {
         if !force_refresh {
             if let Some(cached) = self.hero_builds.read().await.get(&champion_id).cloned() {
                 if has_payload(&cached) {
-                    let _ = app.emit("live:hero-build", &cached);
+                    emit_hero_build_targeted(app, &cached);
                     return cached;
                 }
             }
@@ -206,7 +208,7 @@ impl AppRuntimeState {
                 let mut guard = self.hero_builds.write().await;
                 guard.insert(champion_id, fetched.clone());
             }
-            let _ = app.emit("live:hero-build", &fetched);
+            emit_hero_build_targeted(app, &fetched);
         }
         fetched
     }
@@ -341,7 +343,11 @@ impl AppRuntimeState {
             let mut guard = self.live_client.write().await;
             *guard = lc.clone();
         }
-        let _ = app.emit("live:client", &lc);
+        {
+            let mut emitted_guard = self.last_emitted_live_client.write().await;
+            *emitted_guard = lc.clone();
+        }
+        emit_live_client_targeted(app, &lc);
     }
 
     /// Return per-match cached personal augment `(games, wins)` map without re-reading SQLite mid-match.
@@ -491,12 +497,16 @@ pub async fn clear_live_state(app: &AppHandle, state: &AppRuntimeState) {
         let mut cache = state.personal_aug_cache.write().await;
         *cache = None;
     }
+    {
+        let mut emitted = state.last_emitted_live_client.write().await;
+        *emitted = empty_client.clone();
+    }
     state.death_audit_count.store(0, Ordering::Relaxed);
     state.last_death_audit_bits.store(0, Ordering::Relaxed);
-    let _ = app.emit("live:snapshot", &empty_game);
-    let _ = app.emit("live:client", &empty_client);
-    let _ = app.emit("live:hero-build", Option::<HexHeroBuildDetail>::None);
-    let _ = app.emit("ocr:augment-clear", true);
+    emit_live_snapshot_targeted(app, &empty_game);
+    emit_live_client_targeted(app, &empty_client);
+    emit_hero_build_targeted(app, &Option::<HexHeroBuildDetail>::None);
+    emit_ocr_clear_targeted(app);
 }
 
 /// Preserve OCR-detected pre-pick Champion Cards AND their computed personal win-rate stats
@@ -598,7 +608,7 @@ pub fn spawn_live_roster_refresh(
             preserve_champ_select_ocr_cards(&mut snap, &guard);
             *guard = snap.clone();
         }
-        let _ = app.emit("live:snapshot", &snap);
+        emit_live_snapshot_targeted(&app, &snap);
 
         // Pre-warm personal augment history RAM cache during KIWI ChampSelect (under EcoQoS)
         // so Round 1 augment detection in InProgress t=0..15s does 0 SQLite scans!
@@ -670,7 +680,7 @@ pub fn spawn_live_roster_refresh(
                 preserve_champ_select_ocr_cards(&mut snap, &guard);
                 *guard = snap.clone();
             }
-            let _ = app.emit("live:snapshot", &snap);
+            emit_live_snapshot_targeted(&app, &snap);
         }
     });
 }
@@ -868,7 +878,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                 let mut guard = state.last_ocr_result.write().await;
                 *guard = Some(first_ev.clone());
             }
-            let _ = app.emit("ocr:augment-result", &first_ev);
+            emit_ocr_result_targeted(&app, &first_ev);
             scan_idx = 1;
             sleep_sampling_clicks(400, initial_game_rect, current_card_count, &mut last_card_click).await;
         }
@@ -1000,7 +1010,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                     let mut guard = state.last_ocr_result.write().await;
                     *guard = Some(event.clone());
                 }
-                let _ = app.emit("ocr:augment-result", &event);
+                emit_ocr_result_targeted(&app, &event);
 
                 if !watch_tracker.has_seen_modal {
                     sleep_sampling_clicks(650, rect, current_card_count, &mut last_card_click).await;
@@ -1015,7 +1025,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                             let mut guard = state.last_ocr_result.write().await;
                             *guard = Some(event.clone());
                         }
-                        let _ = app.emit("ocr:augment-result", &event);
+                        emit_ocr_result_targeted(&app, &event);
                     }
                     ocr::AugmentWatchAction::KeepWatchingSilent => {}
                     ocr::AugmentWatchAction::DismissOverlay => {
@@ -1105,7 +1115,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                 *guard = None;
             }
             overlay::hide_overlay(&app, "overlay-augments");
-            let _ = app.emit("ocr:augment-clear", true);
+            emit_ocr_clear_targeted(&app);
         }
     });
 }
@@ -1232,9 +1242,10 @@ pub async fn cancel_preview_and_hide_all(app: &AppHandle, state: &AppRuntimeStat
     // Restore saved layout to all overlay webviews in case unsaved preview config was broadcasted
     let saved_cfg = state.layout.read().await.clone();
     let _ = app.emit("overlay:layout", &saved_cfg);
-    let _ = app.emit("ocr:augment-clear", true);
+    emit_ocr_clear_targeted(app);
     let phase = state.connection.read().await.phase.clone();
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "main",
         "overlay:state",
         OverlayStateEvent {
             preview_active: false,
@@ -1246,6 +1257,142 @@ pub async fn cancel_preview_and_hide_all(app: &AppHandle, state: &AppRuntimeStat
             augments_active: false,
         },
     );
+}
+
+fn is_window_visible(app: &AppHandle, label: &str) -> bool {
+    app.get_webview_window(label)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+/// Emit `live:client` strictly to visible consuming surfaces (`overlay-build`, `overlay-death`,
+/// and `main` ONLY when visible and not occluded behind foreground `RiotWindowClass`).
+fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot) {
+    if !lc.connected {
+        for label in ["main", "overlay-build", "overlay-death"] {
+            let _ = app.emit_to(label, "live:client", lc);
+        }
+        return;
+    }
+    if is_window_visible(app, "overlay-build") {
+        let _ = app.emit_to("overlay-build", "live:client", lc);
+    }
+    if is_window_visible(app, "overlay-death") || lc.is_dead || lc.economy_hint.is_some() {
+        let _ = app.emit_to("overlay-death", "live:client", lc);
+    }
+    if is_window_visible(app, "main") && !ocr::is_riot_game_foreground() {
+        let _ = app.emit_to("main", "live:client", lc);
+    }
+}
+
+/// Emit `live:snapshot` strictly to surfaces that consume roster/draft state.
+fn emit_live_snapshot_targeted(app: &AppHandle, snap: &LiveGameSnapshot) {
+    if snap.phase == GameflowPhase::None || snap.phase == GameflowPhase::Disconnected {
+        for label in ["main", "overlay-draft", "overlay-players", "overlay-build"] {
+            let _ = app.emit_to(label, "live:snapshot", snap);
+        }
+        return;
+    }
+    if is_window_visible(app, "main") {
+        let _ = app.emit_to("main", "live:snapshot", snap);
+    }
+    if snap.phase == GameflowPhase::ChampSelect || is_window_visible(app, "overlay-draft") {
+        let _ = app.emit_to("overlay-draft", "live:snapshot", snap);
+    }
+    if is_window_visible(app, "overlay-players") {
+        let _ = app.emit_to("overlay-players", "live:snapshot", snap);
+    }
+    if is_window_visible(app, "overlay-build") {
+        let _ = app.emit_to("overlay-build", "live:snapshot", snap);
+    }
+}
+
+/// Emit `live:hero-build` strictly to surfaces that render hero build guides.
+fn emit_hero_build_targeted<T: Serialize + Clone>(app: &AppHandle, payload: &T) {
+    for label in ["overlay-build", "overlay-draft", "main"] {
+        let _ = app.emit_to(label, "live:hero-build", payload);
+    }
+}
+
+fn emit_ocr_result_targeted(app: &AppHandle, ev: &OcrAugmentResultEvent) {
+    let _ = app.emit_to("overlay-augments", "ocr:augment-result", ev);
+    if is_window_visible(app, "main") && !ocr::is_riot_game_foreground() {
+        let _ = app.emit_to("main", "ocr:augment-result", ev);
+    }
+}
+
+fn emit_ocr_clear_targeted(app: &AppHandle) {
+    let _ = app.emit_to("overlay-augments", "ocr:augment-clear", true);
+    if is_window_visible(app, "main") {
+        let _ = app.emit_to("main", "ocr:augment-clear", true);
+    }
+}
+
+/// Compare two `players` rosters ignoring 1Hz `respawn_timer` countdown jitter on other players.
+fn players_changed_structurally(
+    a: &[live::LiveClientPlayerState],
+    b: &[live::LiveClientPlayerState],
+) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    a.iter().zip(b.iter()).any(|(p1, p2)| {
+        p1.riot_id != p2.riot_id
+            || p1.champion_name != p2.champion_name
+            || p1.team != p2.team
+            || p1.level != p2.level
+            || p1.is_dead != p2.is_dead
+            || p1.kills != p2.kills
+            || p1.deaths != p2.deaths
+            || p1.assists != p2.assists
+            || p1.creep_score != p2.creep_score
+            || p1.item_ids != p2.item_ids
+    })
+}
+
+/// Alive key-milestone IPC emission policy:
+/// - Dead in fountain or economy hint active: responsive 1Hz countdown & gold updates.
+/// - Alive normal combat: emit ONLY on structural changes (items/tactics/advisories/augments/level),
+///   next-item goal target/affordability crossing (`gold_deficit == 0`), gold jump >= 150G, or 15s clock sync.
+fn live_client_should_emit(prev: &LiveClientSnapshot, next: &LiveClientSnapshot) -> bool {
+    if prev.connected != next.connected
+        || prev.is_dead != next.is_dead
+        || prev.owned_item_ids != next.owned_item_ids
+        || prev.active_level != next.active_level
+        || prev.tactics != next.tactics
+        || prev.build_advisories != next.build_advisories
+        || prev.picked_augments != next.picked_augments
+        || prev.active_archetype_key != next.active_archetype_key
+        || prev.archetype_switch_notice != next.archetype_switch_notice
+        || prev.death_audit_count != next.death_audit_count
+        || prev.current_round != next.current_round
+        || prev.economy_hint != next.economy_hint
+        || prev.stat_warnings != next.stat_warnings
+        || players_changed_structurally(&prev.players, &next.players)
+    {
+        return true;
+    }
+
+    // Check next_item_goal target change OR affordability threshold crossing (gold_deficit == 0)
+    let goal_milestone = match (&prev.next_item_goal, &next.next_item_goal) {
+        (None, None) => false,
+        (Some(g1), Some(g2)) => {
+            g1.item_id != g2.item_id || (g1.gold_deficit == 0) != (g2.gold_deficit == 0)
+        }
+        _ => true,
+    };
+    if goal_milestone {
+        return true;
+    }
+
+    if next.is_dead || prev.is_dead || next.economy_hint.is_some() {
+        return (prev.respawn_timer - next.respawn_timer).abs() >= 0.4
+            || (prev.current_gold - next.current_gold).abs() >= 10.0;
+    }
+
+    // Alive & normal combat: zero 1Hz passive-gold repaint churn over borderless LoL!
+    (prev.current_gold - next.current_gold).abs() >= 150.0
+        || (next.game_time - prev.game_time).abs() >= 15.0
 }
 
 #[derive(Default)]
@@ -1562,6 +1709,9 @@ pub fn spawn_fsm_loop(
         let draft_ocr_inflight = Arc::new(AtomicBool::new(false));
         let mut last_cursor_by_surface: HashMap<&'static str, overlay::OverlayCursorEvent> =
             HashMap::new();
+        let mut last_cursor_sample_at: Option<Instant> = None;
+        let mut main_paused_for_game = false;
+        let mut prev_visible_surfaces: Vec<String> = Vec::new();
 
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
 
@@ -1841,7 +1991,7 @@ pub fn spawn_fsm_loop(
                     *guard = effective_snap.clone();
                 }
                 last_emitted_snap = effective_snap.clone();
-                let _ = app.emit("lcu:state", &effective_snap);
+                let _ = app.emit_to("main", "lcu:state", &effective_snap);
             }
 
             // 3.5 Drive live roster sync & 1s Live Client Data polling on phase transitions
@@ -1967,33 +2117,25 @@ pub fn spawn_fsm_loop(
                                 )
                                 .await;
 
-                            let changed = {
-                                let prev = state_lc.live_client.read().await;
-                                prev.connected != next_lc.connected
-                                    || prev.is_dead != next_lc.is_dead
-                                    || (prev.respawn_timer - next_lc.respawn_timer).abs() >= 0.4
-                                    || (prev.current_gold - next_lc.current_gold).abs() >= 5.0
-                                    || prev.owned_item_ids != next_lc.owned_item_ids
-                                    || prev.active_level != next_lc.active_level
-                                    || prev.players != next_lc.players
-                                    || prev.tactics != next_lc.tactics
-                                    || prev.build_advisories != next_lc.build_advisories
-                                    || prev.picked_augments != next_lc.picked_augments
-                                    || prev.active_archetype_key != next_lc.active_archetype_key
-                                    || prev.archetype_switch_notice != next_lc.archetype_switch_notice
-                                    || prev.next_item_goal != next_lc.next_item_goal
-                                    || prev.death_audit_count != next_lc.death_audit_count
-                                    || prev.current_round != next_lc.current_round
-                                    || prev.economy_hint != next_lc.economy_hint
-                                    || prev.stat_warnings != next_lc.stat_warnings
-                                    || (next_lc.game_time - prev.game_time).abs() >= 2.0
-                            };
-                            if changed && state_lc.session_gen.load(Ordering::SeqCst) == my_session_gen {
+                            if state_lc.session_gen.load(Ordering::SeqCst) == my_session_gen {
+                                // Always keep Rust-side `live_client` 1s-fresh for AutoDetectWindowController (`game_time`)
+                                // while gating WebView2 IPC emission on alive key-milestone changes!
                                 {
                                     let mut guard = state_lc.live_client.write().await;
                                     *guard = next_lc.clone();
                                 }
-                                let _ = app_lc.emit("live:client", &next_lc);
+                                let should_emit = {
+                                    let last_emitted = state_lc.last_emitted_live_client.read().await;
+                                    live_client_should_emit(&last_emitted, &next_lc)
+                                };
+                                if should_emit {
+                                    {
+                                        let mut emitted_guard =
+                                            state_lc.last_emitted_live_client.write().await;
+                                        *emitted_guard = next_lc.clone();
+                                    }
+                                    emit_live_client_targeted(&app_lc, &next_lc);
+                                }
                             }
                         }
                         flag.store(false, Ordering::Release);
@@ -2044,7 +2186,7 @@ pub fn spawn_fsm_loop(
                 };
                 if last_overlay_event.as_ref() != Some(&ev) {
                     last_overlay_event = Some(ev.clone());
-                    let _ = app.emit("overlay:state", &ev);
+                    let _ = app.emit_to("main", "overlay:state", &ev);
                 }
                 continue;
             }
@@ -2353,7 +2495,7 @@ pub fn spawn_fsm_loop(
                                                                 }
                                                             };
                                                             if let Some(to_emit) = final_snap {
-                                                                let _ = app_c.emit("live:snapshot", &to_emit);
+                                                                emit_live_snapshot_targeted(&app_c, &to_emit);
                                                             }
                                                         }
                                                     }
@@ -2391,25 +2533,110 @@ pub fn spawn_fsm_loop(
                 }
             }
 
-            // Sample read-only cursor coordinates ONLY for visible hover-enabled click-through overlays
-            for hover_label in ["overlay-draft", "overlay-augments"] {
-                if visible_surfaces.iter().any(|s| s == hover_label) {
-                    if let Some(cur) = overlay::sample_cursor_in_overlay(&app, hover_label) {
-                        if last_cursor_by_surface.get(hover_label) != Some(&cur) {
-                            last_cursor_by_surface.insert(hover_label, cur);
-                            let _ = app.emit_to(hover_label, "overlay:cursor", cur);
+            // Catch-up push for newly visible overlays so hidden-window IPC gating never shows stale data
+            for surf in &visible_surfaces {
+                if !prev_visible_surfaces.iter().any(|p| p == surf) {
+                    match surf.as_str() {
+                        "overlay-build" => {
+                            let lc = state.live_client.read().await.clone();
+                            let _ = app.emit_to("overlay-build", "live:client", &lc);
+                            let lg = state.live_game.read().await.clone();
+                            let _ = app.emit_to("overlay-build", "live:snapshot", &lg);
+                            let cid = if lc.active_champion_id > 0 {
+                                lc.active_champion_id
+                            } else {
+                                lg.local_champion_id
+                            };
+                            if cid > 0 {
+                                if let Some(b) = state.hero_builds.read().await.get(&cid).cloned() {
+                                    let _ = app.emit_to("overlay-build", "live:hero-build", &b);
+                                }
+                            }
                         }
+                        "overlay-death" => {
+                            let lc = state.live_client.read().await.clone();
+                            let _ = app.emit_to("overlay-death", "live:client", &lc);
+                        }
+                        "overlay-players" => {
+                            let lg = state.live_game.read().await.clone();
+                            let _ = app.emit_to("overlay-players", "live:snapshot", &lg);
+                        }
+                        "overlay-draft" => {
+                            let lg = state.live_game.read().await.clone();
+                            let _ = app.emit_to("overlay-draft", "live:snapshot", &lg);
+                        }
+                        _ => {}
                     }
-                } else if last_cursor_by_surface.remove(hover_label).is_some() {
-                    let _ = app.emit_to(
-                        hover_label,
-                        "overlay:cursor",
-                        overlay::OverlayCursorEvent {
-                            inside: false,
-                            nx: -1.0,
-                            ny: -1.0,
-                        },
-                    );
+                }
+            }
+            prev_visible_surfaces = visible_surfaces.clone();
+
+            // Catch-up push to `main` when the player Alt-Tabs back from foreground LoL
+            if effective_snap.phase == GameflowPhase::InProgress {
+                let game_fg = ocr::is_riot_game_foreground();
+                let main_vis = is_window_visible(&app, "main");
+                if game_fg || !main_vis {
+                    main_paused_for_game = true;
+                } else if main_paused_for_game {
+                    main_paused_for_game = false;
+                    let lc = state.live_client.read().await.clone();
+                    let lg = state.live_game.read().await.clone();
+                    let _ = app.emit_to("main", "live:client", &lc);
+                    let _ = app.emit_to("main", "live:snapshot", &lg);
+                }
+            } else {
+                main_paused_for_game = false;
+            }
+
+            // Sample read-only cursor coordinates at <= 150ms ONLY for visible hover-enabled overlays
+            // (and skip `overlay-augments` completely when none of the current slots have a patch note!)
+            let cursor_due = last_cursor_sample_at
+                .map(|t| now.duration_since(t) >= Duration::from_millis(150))
+                .unwrap_or(true);
+            if cursor_due {
+                last_cursor_sample_at = Some(now);
+                let aug_has_patch_tip = if visible_surfaces.iter().any(|s| s == "overlay-augments") {
+                    let pn = Arc::clone(&*state.patch_notes.read().await);
+                    if pn.augments.is_empty() {
+                        false
+                    } else {
+                        let ocr_guard = state.last_ocr_result.read().await;
+                        ocr_guard
+                            .as_ref()
+                            .map(|ev| {
+                                ev.slots.iter().any(|s| {
+                                    s.augment_id
+                                        .map(|id| pn.augments.contains_key(&id))
+                                        .unwrap_or(false)
+                                })
+                            })
+                            .unwrap_or(false)
+                    }
+                } else {
+                    false
+                };
+
+                for hover_label in ["overlay-draft", "overlay-augments"] {
+                    let active = visible_surfaces.iter().any(|s| s == hover_label)
+                        && (hover_label != "overlay-augments" || aug_has_patch_tip);
+                    if active {
+                        if let Some(cur) = overlay::sample_cursor_in_overlay(&app, hover_label) {
+                            if last_cursor_by_surface.get(hover_label) != Some(&cur) {
+                                last_cursor_by_surface.insert(hover_label, cur);
+                                let _ = app.emit_to(hover_label, "overlay:cursor", cur);
+                            }
+                        }
+                    } else if last_cursor_by_surface.remove(hover_label).is_some() {
+                        let _ = app.emit_to(
+                            hover_label,
+                            "overlay:cursor",
+                            overlay::OverlayCursorEvent {
+                                inside: false,
+                                nx: -1.0,
+                                ny: -1.0,
+                            },
+                        );
+                    }
                 }
             }
 
@@ -2424,7 +2651,7 @@ pub fn spawn_fsm_loop(
             };
             if last_overlay_event.as_ref() != Some(&ev) {
                 last_overlay_event = Some(ev.clone());
-                let _ = app.emit("overlay:state", &ev);
+                let _ = app.emit_to("main", "overlay:state", &ev);
             }
         }
     });
@@ -2595,5 +2822,61 @@ mod tests {
         };
         assert!(!preserve_champ_select_ocr_cards(&mut picked, &prev));
         assert!(picked.offered_champion_ids.is_empty());
+    }
+
+    #[test]
+    fn live_client_should_emit_suppresses_alive_passive_gold_and_other_respawn_jitter() {
+        let base = LiveClientSnapshot {
+            connected: true,
+            game_time: 100.0,
+            current_gold: 1200.0,
+            is_dead: false,
+            respawn_timer: 0.0,
+            next_item_goal: Some(live::NextItemGoal {
+                item_id: 3089,
+                item_name: "灭世者的死亡之帽".into(),
+                icon_url: String::new(),
+                total_cost: 3600,
+                gold_deficit: 400,
+            }),
+            players: vec![live::LiveClientPlayerState {
+                riot_id: "Enemy#1".into(),
+                game_name: "Enemy".into(),
+                tag_line: "1".into(),
+                champion_name: "Lux".into(),
+                team: "CHAOS".into(),
+                level: 6,
+                is_dead: true,
+                respawn_timer: 14.0,
+                kills: 0,
+                deaths: 1,
+                assists: 0,
+                creep_score: 10,
+                item_ids: vec![3020],
+            }],
+            ..Default::default()
+        };
+
+        let mut tick1 = base.clone();
+        tick1.game_time = 101.0;
+        tick1.current_gold = 1206.5;
+        tick1.players[0].respawn_timer = 13.0;
+        tick1.next_item_goal.as_mut().unwrap().gold_deficit = 393;
+        assert!(!live_client_should_emit(&base, &tick1));
+
+        let mut affordable = tick1.clone();
+        affordable.next_item_goal.as_mut().unwrap().gold_deficit = 0;
+        assert!(live_client_should_emit(&base, &affordable));
+
+        let mut burst = tick1.clone();
+        burst.current_gold = 1355.0;
+        assert!(live_client_should_emit(&base, &burst));
+
+        let mut dead_prev = base.clone();
+        dead_prev.is_dead = true;
+        dead_prev.respawn_timer = 12.0;
+        let mut dead_next = dead_prev.clone();
+        dead_next.respawn_timer = 11.0;
+        assert!(live_client_should_emit(&dead_prev, &dead_next));
     }
 }

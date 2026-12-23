@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, markRaw, ref, shallowRef } from "vue";
 import { safeInvoke, safeListen } from "@/lib/tauri";
+import { cachedIconUrl } from "@/lib/iconCache";
 import type {
   EntityPatchNote,
   HexHeroBuildDetail,
@@ -8,6 +9,7 @@ import type {
   LiveGameSnapshot,
   OcrAugmentResultEvent,
   PatchNotesSnapshot,
+  SurfaceName,
 } from "@/types/ipc";
 
 const EMPTY_PATCH_NOTES: PatchNotesSnapshot = {
@@ -93,76 +95,143 @@ export const useLiveStore = defineStore("live", () => {
     }
   }
 
-  async function bootstrap() {
+  function rewriteClientIcons(snap: LiveClientSnapshot): LiveClientSnapshot {
+    if (snap.nextItemGoal?.iconUrl) {
+      snap.nextItemGoal.iconUrl = cachedIconUrl(snap.nextItemGoal.iconUrl);
+    }
+    return snap;
+  }
+
+  function rewriteOcrIcons(ev: OcrAugmentResultEvent): OcrAugmentResultEvent {
+    for (const slot of ev.slots) {
+      if (slot.iconUrl) {
+        slot.iconUrl = cachedIconUrl(slot.iconUrl);
+      }
+    }
+    return ev;
+  }
+
+  async function bootstrap(surface: SurfaceName = "main") {
     if (initialized) return;
     initialized = true;
+
+    // Surface-scoped IPC subscriptions: each WebView2 binds ONLY the events & catalogs it renders
+    const needGame =
+      surface === "main" ||
+      surface === "overlay-draft" ||
+      surface === "overlay-players" ||
+      surface === "overlay-build";
+    const needClient =
+      surface === "main" ||
+      surface === "overlay-build" ||
+      surface === "overlay-death" ||
+      surface === "overlay-augments";
+    const needBuild =
+      surface === "main" || surface === "overlay-build" || surface === "overlay-draft";
+    const needOcr = surface === "main" || surface === "overlay-augments";
+    const needPatchNotes =
+      surface === "main" || surface === "overlay-draft" || surface === "overlay-augments";
+
     try {
-      const fns = await Promise.all([
-        safeListen<LiveGameSnapshot>("live:snapshot", (snap) => {
-          game.value = markRaw(snap);
-          syncHeroBuildWithSnapshot(snap);
-        }),
-        safeListen<LiveClientSnapshot>("live:client", (snap) => {
-          if (snap.updatedAtMs === 0 || snap.updatedAtMs >= client.value.updatedAtMs) {
-            client.value = markRaw(snap);
-          }
-        }),
-        safeListen<HexHeroBuildDetail | null>("live:hero-build", (detail) => {
-          heroBuild.value = detail ? markRaw(detail) : null;
-        }),
-        safeListen<OcrAugmentResultEvent>("ocr:augment-result", (ev) => {
-          ocrResult.value = markRaw(ev);
-        }),
-        safeListen<boolean>("ocr:augment-clear", () => {
-          ocrClearedAtMs = Date.now();
-          ocrResult.value = null;
-        }),
-        safeListen<PatchNotesSnapshot>("patchnotes:ready", (snap) => {
-          if (snap && snap.patchVersion) {
-            patchNotes.value = markRaw(snap);
-          }
-        }),
-      ]);
+      const listenTasks: Array<Promise<(() => void) | undefined>> = [];
+      if (needGame) {
+        listenTasks.push(
+          safeListen<LiveGameSnapshot>("live:snapshot", (snap) => {
+            game.value = markRaw(snap);
+            if (needBuild) {
+              syncHeroBuildWithSnapshot(snap);
+            }
+          })
+        );
+      }
+      if (needClient) {
+        listenTasks.push(
+          safeListen<LiveClientSnapshot>("live:client", (snap) => {
+            if (snap.updatedAtMs === 0 || snap.updatedAtMs >= client.value.updatedAtMs) {
+              client.value = markRaw(rewriteClientIcons(snap));
+            }
+          })
+        );
+      }
+      if (needBuild) {
+        listenTasks.push(
+          safeListen<HexHeroBuildDetail | null>("live:hero-build", (detail) => {
+            heroBuild.value = detail ? markRaw(detail) : null;
+          })
+        );
+      }
+      if (needOcr) {
+        listenTasks.push(
+          safeListen<OcrAugmentResultEvent>("ocr:augment-result", (ev) => {
+            ocrResult.value = markRaw(rewriteOcrIcons(ev));
+          }),
+          safeListen<boolean>("ocr:augment-clear", () => {
+            ocrClearedAtMs = Date.now();
+            ocrResult.value = null;
+          })
+        );
+      }
+      if (needPatchNotes) {
+        listenTasks.push(
+          safeListen<PatchNotesSnapshot>("patchnotes:ready", (snap) => {
+            if (snap && snap.patchVersion) {
+              patchNotes.value = markRaw(snap);
+            }
+          })
+        );
+      }
+
+      const fns = await Promise.all(listenTasks);
       unlisteners = fns.filter((fn): fn is () => void => typeof fn === "function");
 
       const [g, c, ocr, pn] = await Promise.all([
-        safeInvoke<LiveGameSnapshot>("get_live_game_snapshot"),
-        safeInvoke<LiveClientSnapshot>("get_live_client_snapshot"),
-        safeInvoke<OcrAugmentResultEvent | null>("get_last_ocr_result"),
-        safeInvoke<PatchNotesSnapshot>("get_patch_notes", { forceRefresh: false }),
+        needGame ? safeInvoke<LiveGameSnapshot>("get_live_game_snapshot") : Promise.resolve(null),
+        needClient
+          ? safeInvoke<LiveClientSnapshot>("get_live_client_snapshot")
+          : Promise.resolve(null),
+        needOcr
+          ? safeInvoke<OcrAugmentResultEvent | null>("get_last_ocr_result")
+          : Promise.resolve(null),
+        needPatchNotes
+          ? safeInvoke<PatchNotesSnapshot>("get_patch_notes", { forceRefresh: false })
+          : Promise.resolve(null),
       ]);
       if (pn && pn.patchVersion) {
         patchNotes.value = markRaw(pn);
       }
       if (g && g.updatedAtMs >= game.value.updatedAtMs) {
         game.value = markRaw(g);
-        syncHeroBuildWithSnapshot(g);
+        if (needBuild) {
+          syncHeroBuildWithSnapshot(g);
+        }
       }
       if (c && c.updatedAtMs >= client.value.updatedAtMs) {
-        client.value = markRaw(c);
+        client.value = markRaw(rewriteClientIcons(c));
       }
       if (
         ocr &&
         ocrClearedAtMs === 0 &&
         (!ocrResult.value || ocr.timestampMs >= ocrResult.value.timestampMs)
       ) {
-        ocrResult.value = markRaw(ocr);
+        ocrResult.value = markRaw(rewriteOcrIcons(ocr));
       }
       // Fetch hero build asynchronously WITHOUT blocking initial client/ocr paint
-      const targetChamp = game.value.localChampionId || client.value.activeChampionId;
-      if (
-        targetChamp > 0 &&
-        (game.value.phase === "ChampSelect" || game.value.phase === "InProgress")
-      ) {
-        void safeInvoke<HexHeroBuildDetail>("get_hero_build_detail", {
-          championId: targetChamp,
-          forceRefresh: false,
-        }).then((b) => {
-          const curChamp = game.value.localChampionId || client.value.activeChampionId;
-          if (b && b.championId === curChamp) {
-            heroBuild.value = markRaw(b);
-          }
-        });
+      if (needBuild) {
+        const targetChamp = game.value.localChampionId || client.value.activeChampionId;
+        if (
+          targetChamp > 0 &&
+          (game.value.phase === "ChampSelect" || game.value.phase === "InProgress")
+        ) {
+          void safeInvoke<HexHeroBuildDetail>("get_hero_build_detail", {
+            championId: targetChamp,
+            forceRefresh: false,
+          }).then((b) => {
+            const curChamp = game.value.localChampionId || client.value.activeChampionId;
+            if (b && b.championId === curChamp) {
+              heroBuild.value = markRaw(b);
+            }
+          });
+        }
       }
     } catch {
       initialized = false;

@@ -457,8 +457,11 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
 </script>
 
 <template>
-  <!-- 100% transparent root canvas anchored 1:1 over RCLIENT — ZERO obstruction of cards, bench, controls, or LeagueAkari -->
-  <div class="pointer-events-none relative h-full w-full overflow-hidden bg-transparent select-none">
+  <!-- 100% transparent root canvas anchored 1:1 over RCLIENT; unmounted outside ChampSelect -> zero hidden DOM/img -->
+  <div
+    v-if="liveStore.game.phase === 'ChampSelect'"
+    class="pointer-events-none relative h-full w-full overflow-hidden bg-transparent select-none"
+  >
     <!-- ======================================================================= -->
     <!-- MODE A: 海克斯大乱斗 (KIWI) & 极地大乱斗 (ARAM) — Zero-Obstruction HexBox -->
     <!-- ======================================================================= -->
@@ -626,6 +629,9 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               v-if="localChampView.iconUrl"
               :src="localChampView.iconUrl"
               :alt="localChampView.name"
+              decoding="async"
+              width="32"
+              height="32"
               class="h-8 w-8 shrink-0 rounded-lg border border-[#38d9e8]/55 object-cover"
             />
             <div class="min-w-0 leading-tight">
@@ -677,6 +683,9 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
                   :key="sp.id"
                   :src="sp.iconUrl"
                   alt=""
+                  decoding="async"
+                  width="18"
+                  height="18"
                   class="h-[18px] w-[18px] rounded border border-white/25 object-cover"
                 />
               </div>
@@ -696,6 +705,9 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
                   v-if="itemIcon(iid)"
                   :src="itemIcon(iid)"
                   alt=""
+                  decoding="async"
+                  width="24"
+                  height="24"
                   class="h-6 w-6 rounded border border-white/15 object-cover"
                 />
               </template>
@@ -720,7 +732,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               :key="aug.augmentId"
               class="inline-flex items-center gap-1 rounded bg-white/[0.07] px-1.5 py-0.5 text-[11.5px] font-medium text-[#fde68a]"
             >
-              <img v-if="aug.iconUrl" :src="aug.iconUrl" alt="" class="h-4 w-4 rounded object-cover" />
+              <img v-if="aug.iconUrl" :src="aug.iconUrl" alt="" decoding="async" width="16" height="16" class="h-4 w-4 rounded object-cover" />
               {{ aug.name }}
             </span>
           </div>
@@ -831,6 +843,9 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               v-if="e.championId > 0 && champIcon(e.championId)"
               :src="champIcon(e.championId)"
               :alt="champName(e.championId)"
+              decoding="async"
+              width="16"
+              height="16"
               class="h-4 w-4 rounded border border-[#fb7185]/45 object-cover"
             />
           </template>

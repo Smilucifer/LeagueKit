@@ -101,7 +101,7 @@ async fn save_overlay_layout(
         .hotkeys
         .rebind(&config.ocr_hotkey, &config.toggle_side_hotkey);
     let _ = app.emit("overlay:layout", &config);
-    let _ = app.emit("hotkeys:status", &bind_status);
+    let _ = app.emit_to("main", "hotkeys:status", &bind_status);
     state.0.refresh_live_client_advisories(&app).await;
     Ok(config)
 }
@@ -146,7 +146,8 @@ async fn preview_overlays(
         *guard = Some(Instant::now() + Duration::from_secs(secs));
     }
     let phase = state.0.connection.read().await.phase.clone();
-    let _ = app.emit(
+    let _ = app.emit_to(
+        "main",
         "overlay:state",
         fsm::OverlayStateEvent {
             preview_active: true,
@@ -829,6 +830,33 @@ pub fn run() {
     let mut hotkey_rx_opt = Some(hotkey_rx);
 
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("lkicon", |_ctx, req, responder| {
+            let uri = req.uri().to_string();
+            tauri::async_runtime::spawn(async move {
+                let resp = match sources::icon_cache::extract_target_url(&uri) {
+                    Some(target) => match sources::icon_cache::load_or_fetch_icon(&target).await {
+                        Ok((bytes, mime)) => tauri::http::Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "public, max-age=604800, immutable")
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(bytes)
+                            .unwrap_or_default(),
+                        Err((status, msg)) => tauri::http::Response::builder()
+                            .status(status)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(msg.into_bytes())
+                            .unwrap_or_default(),
+                    },
+                    None => tauri::http::Response::builder()
+                        .status(400)
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(b"missing u query param".to_vec())
+                        .unwrap_or_default(),
+                };
+                responder.respond(resp);
+            });
+        })
         .manage(ManagedState(runtime))
         .setup(move |app| {
             overlay::configure_all_overlays(app.handle());

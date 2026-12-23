@@ -33,10 +33,11 @@ function shortTier(card: LivePlayerCard): { text: string; cls: string } {
 </script>
 
 <template>
-  <!-- Default TOP-LEFT compact 10-player overview card -->
+  <!-- Default TOP-LEFT compact 10-player overview card (unmounted when disabled/empty -> zero hidden DOM/img) -->
   <div
-    class="flex h-full w-full flex-col justify-between rounded-xl border border-[#38d9e8]/40 bg-[#090e17]/94 p-2 shadow-2xl"
-    :style="{ opacity: Math.min(1, layout.opacity + 0.06) }"
+    v-if="layout.players.enabled && hasPlayers"
+    class="flex h-full w-full flex-col justify-between rounded-xl border border-[#38d9e8]/40 bg-[#090e17]/94 p-2"
+    :style="layout.opacity + 0.06 < 0.99 ? { opacity: Math.min(1, layout.opacity + 0.06) } : undefined"
   >
     <div class="flex items-center justify-between border-b border-white/10 pb-1">
       <span class="rounded border border-[#38d9e8]/45 bg-[#38d9e8]/16 px-1.5 py-0.5 text-[11px] font-bold leading-none text-[#38d9e8]">
@@ -76,6 +77,9 @@ function shortTier(card: LivePlayerCard): { text: string; cls: string } {
               v-if="champIcon(p.championId)"
               :src="champIcon(p.championId)"
               alt=""
+              decoding="async"
+              width="16"
+              height="16"
               class="h-4 w-4 shrink-0 rounded object-cover"
             />
             <span class="truncate font-medium text-white">

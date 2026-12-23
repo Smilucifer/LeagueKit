@@ -133,7 +133,7 @@ function cardSurfaceCls(slot: OcrAugmentSlot): string {
     return "border-dashed border-white/16 bg-[#101622]/[0.95]";
   }
   if (slot.isBestPick) {
-    return "border-[#f5c97a] bg-gradient-to-b from-[#261d0f] via-[#151621] to-[#0f131d] ring-1 ring-[#fde68a]/45 shadow-[inset_0_1px_0_rgba(254,240,138,0.28),0_0_20px_rgba(245,201,122,0.22)]";
+    return "border-[#f5c97a] bg-gradient-to-b from-[#261d0f] via-[#151621] to-[#0f131d] ring-1 ring-[#fde68a]/45 shadow-[inset_0_1px_0_rgba(254,240,138,0.28)]";
   }
   if (slot.verdict === "late_trap") {
     return "border-[#f43f5e]/75 bg-gradient-to-b from-[#241017] via-[#151119] to-[#0f1118] shadow-[inset_0_1px_0_rgba(251,113,133,0.20)]";
@@ -249,8 +249,8 @@ function goldTooltip(slot: OcrAugmentSlot): string {
        lower 47.37% is 100% invisible click-through headroom so hover tooltips below badges never clip. -->
   <div class="pointer-events-none flex h-full w-full flex-col bg-transparent select-none">
     <div
-      class="hex-hud-shell flex h-[52.63%] w-full shrink-0 flex-col justify-between overflow-visible rounded-2xl border border-[#d4a853]/45 bg-[#0c111b]/[0.96] px-2.5 pt-1.5 pb-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_14px_38px_rgba(0,0,0,0.84)]"
-      :style="{ opacity: safeOpacity }"
+      class="hex-hud-shell flex h-[52.63%] w-full shrink-0 flex-col justify-between overflow-visible rounded-2xl border border-[#d4a853]/45 bg-[#0c111b]/[0.96] px-2.5 pt-1.5 pb-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]"
+      :style="safeOpacity < 0.975 ? { opacity: safeOpacity } : undefined"
     >
     <!-- Top Tactical Status Ribbon (Zero Esc hint) -->
     <div class="flex h-[22px] shrink-0 items-center justify-between gap-2 border-b border-white/[0.09] pb-1.5">
@@ -355,6 +355,9 @@ function goldTooltip(slot: OcrAugmentSlot): string {
                     v-if="slot.iconUrl"
                     :src="slot.iconUrl"
                     :alt="slot.name || ''"
+                    decoding="async"
+                    width="36"
+                    height="36"
                     class="h-full w-full object-cover"
                   />
                   <svg

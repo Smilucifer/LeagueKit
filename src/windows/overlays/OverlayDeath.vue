@@ -34,9 +34,10 @@ const containerBorderCls = computed(() => {
 
 <template>
   <div
-    class="flex h-full w-full items-center justify-between gap-2 rounded-xl border px-3 text-[12px] shadow-xl"
+    v-if="isDeadMode || ecoHint"
+    class="flex h-full w-full items-center justify-between gap-2 rounded-xl border px-3 text-[12px]"
     :class="containerBorderCls"
-    :style="{ opacity: layout.opacity }"
+    :style="layout.opacity < 0.98 ? { opacity: layout.opacity } : undefined"
   >
     <!-- Alive ARAM/KIWI Reset-to-Buy or High-Bounty Warning Mode -->
     <template v-if="ecoHint">
@@ -64,6 +65,9 @@ const containerBorderCls = computed(() => {
           v-if="goal?.iconUrl"
           :src="goal.iconUrl"
           :alt="goal.itemName"
+          decoding="async"
+          width="20"
+          height="20"
           class="h-5 w-5 shrink-0 rounded border border-white/20 object-cover"
         />
         <span
@@ -92,6 +96,9 @@ const containerBorderCls = computed(() => {
           v-if="goal.iconUrl"
           :src="goal.iconUrl"
           :alt="goal.itemName"
+          decoding="async"
+          width="20"
+          height="20"
           class="h-5 w-5 shrink-0 rounded border border-white/20 object-cover"
         />
         <span v-if="goal.goldDeficit === 0" class="truncate font-semibold text-[#6ee7b7]">

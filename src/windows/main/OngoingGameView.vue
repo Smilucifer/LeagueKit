@@ -196,7 +196,7 @@ interface BoundPlayerSlot {
   live: LiveClientPlayerState | null;
 }
 
-function paddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
+function buildPaddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
   const out: (BoundPlayerSlot | null)[] = list.slice(0, 5).map((card) => ({
     card,
     live: liveStatsFor(card),
@@ -204,6 +204,11 @@ function paddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
   while (out.length < 5) out.push(null);
   return out;
 }
+
+const teamRows = computed(() => [
+  { ...topTeam.value, slots: buildPaddedSlots(topTeam.value.players) },
+  { ...bottomTeam.value, slots: buildPaddedSlots(bottomTeam.value.players) },
+]);
 </script>
 
 <template>
@@ -364,7 +369,7 @@ function paddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
 
     <!-- Two 5-Card Team Rows (Top = My Team, Bottom = Enemy Team) -->
     <section
-      v-for="(team, tIdx) in [topTeam, bottomTeam]"
+      v-for="(team, tIdx) in teamRows"
       :key="tIdx"
       class="mac-card p-3.5"
     >
@@ -401,7 +406,7 @@ function paddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
       </div>
 
       <div class="grid grid-cols-5 gap-2.5">
-        <template v-for="(slot, idx) in paddedSlots(team.players)" :key="`${tIdx}-${idx}`">
+        <template v-for="(slot, idx) in team.slots" :key="`${tIdx}-${idx}`">
           <!-- Empty Slot -->
           <div
             v-if="!slot"

@@ -1,6 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, markRaw, nextTick, ref, shallowRef, triggerRef } from "vue";
 import { safeInvoke, safeListen } from "@/lib/tauri";
+import { cachedIconUrl } from "@/lib/iconCache";
 import type {
   AugmentCatalogItem,
   ChampionMeta,
@@ -208,6 +209,12 @@ export const useMatchesStore = defineStore("matches", () => {
   async function loadDDragonMeta() {
     const meta = await safeInvoke<DDragonCatalog>("get_ddragon_meta");
     if (meta && Object.keys(meta.champions).length > 0) {
+      for (const c of Object.values(meta.champions)) {
+        if (c.iconUrl) c.iconUrl = cachedIconUrl(c.iconUrl);
+      }
+      for (const it of Object.values(meta.items)) {
+        if (it.iconUrl) it.iconUrl = cachedIconUrl(it.iconUrl);
+      }
       ddragon.value = markRaw(meta);
       ddragonLoaded.value = true;
     }
@@ -232,6 +239,13 @@ export const useMatchesStore = defineStore("matches", () => {
       await ensureDDragon();
       const snap = await safeInvoke<HexDataSnapshot>("get_hex_data", { forceRefresh });
       if (snap) {
+        for (const aug of Object.values(snap.catalog)) {
+          if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
+          if (aug.smallIconUrl) aug.smallIconUrl = cachedIconUrl(aug.smallIconUrl);
+        }
+        for (const aug of snap.augments) {
+          if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
+        }
         hexData.value = markRaw(snap);
         if (snap.augments.length > 0 || Object.keys(snap.catalog).length > 0) {
           hexLoaded.value = true;
@@ -272,7 +286,12 @@ export const useMatchesStore = defineStore("matches", () => {
 
   function itemMeta(id: number): ItemMeta | null {
     if (!id) return null;
-    return ddragon.value.items[String(id)] ?? null;
+    const direct = ddragon.value.items[String(id)];
+    if (direct) return direct;
+    if (id >= 10000) {
+      return ddragon.value.items[String(id % 10000)] ?? null;
+    }
+    return null;
   }
 
   function augmentMeta(id: number): AugmentCatalogItem | null {
@@ -282,14 +301,18 @@ export const useMatchesStore = defineStore("matches", () => {
 
   function profileIconUrl(iconId: number): string {
     const ver = ddragon.value.version || "16.23.1";
-    return "https://ddragon.leagueoflegends.com/cdn/" + ver + "/img/profileicon/" + iconId + ".png";
+    return cachedIconUrl(
+      "https://ddragon.leagueoflegends.com/cdn/" + ver + "/img/profileicon/" + iconId + ".png"
+    );
   }
 
   function summonerSpellIconUrl(spellId: number): string | null {
     const key = SPELL_ID_MAP[spellId];
     if (!key) return null;
     const ver = ddragon.value.version || "16.23.1";
-    return "https://ddragon.leagueoflegends.com/cdn/" + ver + "/img/spell/" + key + ".png";
+    return cachedIconUrl(
+      "https://ddragon.leagueoflegends.com/cdn/" + ver + "/img/spell/" + key + ".png"
+    );
   }
 
   function patchTabFromBrief(puuid: string, brief: Partial<SummonerBrief>) {

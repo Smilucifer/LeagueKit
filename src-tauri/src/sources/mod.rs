@@ -1,6 +1,7 @@
 pub mod aramkit;
 pub mod ddragon;
 pub mod hex101;
+pub mod icon_cache;
 pub mod kiwi_guides;
 pub mod patch_notes;
 
@@ -13,6 +14,10 @@ static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Avoids Windows sharing violations when concurrent tasks refresh the same cache key, and never
 /// leaves a truncated target file if the process terminates mid-write.
 pub(crate) fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_bytes(path, content.as_bytes())
+}
+
+pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

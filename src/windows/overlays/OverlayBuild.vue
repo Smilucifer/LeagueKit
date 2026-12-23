@@ -18,6 +18,13 @@ const STARTER_BASE_IDS = new Set<number>([
   1054, 1055, 1056, 1082, 1083, 2003, 2031, 2051, 2055, 3112, 3177, 3184, 3802,
 ]);
 
+const ENCHANTER_BASES = new Set<number>([
+  6617, 2526, 6616, 3504, 6621, 3107, 3222, 6620, 4005, 2065, 3109, 3190, 4011,
+]);
+const ON_HIT_BASES = new Set<number>([3153, 3124, 3091, 3302, 6672, 3115]);
+const LETHALITY_BASES = new Set<number>([3142, 6696, 3814, 6701, 6697, 6695, 6694, 3179, 6698]);
+const BRUISER_SPECIAL_BASES = new Set<number>([6333, 3156, 6692]);
+
 const URGENCY_RANK: Record<string, number> = {
   high: 0,
   medium: 1,
@@ -471,12 +478,6 @@ const situationalPoolIds = computed<number[]>(() => {
 
   const arch = activeArchetype.value;
   const isPivoted = isPivotedArchetype.value;
-  const ENCHANTER_BASES = new Set<number>([
-    6617, 2526, 6616, 3504, 6621, 3107, 3222, 6620, 4005, 2065, 3109, 3190, 4011,
-  ]);
-  const ON_HIT_BASES = new Set<number>([3153, 3124, 3091, 3302, 6672, 3115]);
-  const LETHALITY_BASES = new Set<number>([3142, 6696, 3814, 6701, 6697, 6695, 6694, 3179, 6698]);
-  const BRUISER_SPECIAL_BASES = new Set<number>([6333, 3156, 6692]);
   const archHasAny = (archKey: string, preds: string[]): boolean => {
     const k = archKey.trim().toLowerCase();
     const tokens = k.split(/[_\-\s/]+/);
@@ -593,9 +594,9 @@ const formattedCurrentGold = computed(() =>
 <template>
   <!-- Near-opaque Obsidian Hextech Right-Side Build HUD -->
   <div
-    class="hex-hud-shell flex h-full w-full flex-col overflow-hidden rounded-2xl border bg-[#0c111b]/[0.96] shadow-[inset_0_1px_0_rgba(255,255,255,0.09),0_14px_38px_rgba(0,0,0,0.84)]"
+    class="hex-hud-shell flex h-full w-full flex-col overflow-hidden rounded-2xl border bg-[#0c111b]/[0.96] shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]"
     :class="isDead ? 'border-[#f59e0b]/65' : 'border-[#d4a853]/45'"
-    :style="{ opacity: safeOpacity }"
+    :style="safeOpacity < 0.975 ? { opacity: safeOpacity } : undefined"
   >
     <!-- Top 2px Hextech Status Light Bar -->
     <div
@@ -622,6 +623,9 @@ const formattedCurrentGold = computed(() =>
             <img
               :src="champMeta.iconUrl"
               :alt="champTitle"
+              decoding="async"
+              width="20"
+              height="20"
               class="h-full w-full object-cover"
             />
           </div>
@@ -652,6 +656,9 @@ const formattedCurrentGold = computed(() =>
                 v-if="aug.iconUrl"
                 :src="aug.iconUrl"
                 :alt="aug.name"
+                decoding="async"
+                width="18"
+                height="18"
                 class="h-full w-full object-cover"
               />
               <svg
@@ -826,6 +833,9 @@ const formattedCurrentGold = computed(() =>
                     v-if="itemIcon(iid)"
                     :src="itemIcon(iid)"
                     :alt="itemName(iid)"
+                    decoding="async"
+                    width="24"
+                    height="24"
                     class="h-6 w-6 rounded border object-cover"
                     :class="
                       isItemOwned(iid)
@@ -919,6 +929,9 @@ const formattedCurrentGold = computed(() =>
                     v-if="itemIcon(iid)"
                     :src="itemIcon(iid)"
                     :alt="itemName(iid)"
+                    decoding="async"
+                    width="24"
+                    height="24"
                     class="h-6 w-6 rounded border object-cover"
                     :class="
                       isItemOwned(iid)
@@ -1016,6 +1029,9 @@ const formattedCurrentGold = computed(() =>
                     v-if="itemIcon(entry.id)"
                     :src="itemIcon(entry.id)"
                     :alt="itemName(entry.id)"
+                    decoding="async"
+                    width="20"
+                    height="20"
                     class="h-5 w-5 rounded border object-cover"
                     :class="
                       isItemOwned(entry.id)
@@ -1053,6 +1069,9 @@ const formattedCurrentGold = computed(() =>
                     v-if="itemIcon(iid)"
                     :src="itemIcon(iid)"
                     :alt="itemName(iid)"
+                    decoding="async"
+                    width="20"
+                    height="20"
                     class="h-5 w-5 rounded border object-cover"
                     :class="
                       isItemOwned(iid)
@@ -1215,6 +1234,9 @@ const formattedCurrentGold = computed(() =>
                         v-if="itemIcon(iid)"
                         :src="itemIcon(iid)"
                         :alt="itemName(iid)"
+                        decoding="async"
+                        width="26"
+                        height="26"
                         class="h-[26px] w-[26px] rounded border object-cover"
                         :class="
                           isItemOwned(iid)
@@ -1294,6 +1316,9 @@ const formattedCurrentGold = computed(() =>
                     v-if="itemIcon(iid)"
                     :src="itemIcon(iid)"
                     :alt="itemName(iid)"
+                    decoding="async"
+                    width="26"
+                    height="26"
                     class="h-[26px] w-[26px] rounded border object-cover"
                     :class="
                       isItemOwned(iid)
@@ -1347,6 +1372,9 @@ const formattedCurrentGold = computed(() =>
             v-if="nextGoal.iconUrl || itemIcon(nextGoal.itemId)"
             :src="nextGoal.iconUrl || itemIcon(nextGoal.itemId)"
             :alt="nextGoal.itemName"
+            decoding="async"
+            width="16"
+            height="16"
             class="h-4 w-4 shrink-0 rounded border object-cover"
             :class="nextGoal.goldDeficit <= 0 ? 'border-[#34d399]' : 'border-white/20'"
           />

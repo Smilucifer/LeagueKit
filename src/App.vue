@@ -17,7 +17,7 @@ const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
 
 onMounted(() => {
-  void liveStore.bootstrap();
+  void liveStore.bootstrap(props.surface);
   if (props.surface === "main") {
     void store.bootstrap();
     void matchesStore.ensureAutoSyncListener();

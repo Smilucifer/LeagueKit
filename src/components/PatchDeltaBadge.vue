@@ -87,8 +87,8 @@ function scopeBadgeCls(scope: string): string {
     @mouseleave="localHover = false"
   >
     <span
-      class="inline-flex items-center justify-center transition-transform duration-150"
-      :class="[badgeCls, isOpen ? 'scale-110' : '']"
+      class="inline-flex items-center justify-center"
+      :class="badgeCls"
     >
       <!-- Buff: Green Up Triangle -->
       <svg

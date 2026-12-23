@@ -405,10 +405,15 @@ pub fn configure_all_overlays(app: &AppHandle) {
 }
 
 /// Hide one overlay immediately by moving it off-screen to (-32000, -32000) without destroying its HWND.
+/// For the full-viewport `overlay-draft` surface, also shrink it to 16×16 while hidden so Chromium
+/// releases its 1080p/1440p transparent compositor surface from VRAM during `InProgress`.
 pub fn hide_overlay(app: &AppHandle, label: &str) {
     if let Some(win) = app.get_webview_window(label) {
         let _ = win.set_position(PhysicalPosition::new(OFF_SCREEN_COORD, OFF_SCREEN_COORD));
         let _ = win.hide();
+        if label == "overlay-draft" {
+            let _ = win.set_size(PhysicalSize::new(16, 16));
+        }
     }
 }
 
