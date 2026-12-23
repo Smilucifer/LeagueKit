@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
 import { safeInvoke } from "@/lib/tauri";
+import { cachedIconUrl } from "@/lib/iconCache";
 import { hexRarityBadgeClass, hexValueTierClass } from "@/lib/scoreTheme";
 import type { HexAugmentRankRow, HexHeroRankRow, PersonalAugmentAudit } from "@/types/ipc";
 import { Sparkles, Search, RefreshCw, ArrowUpDown, Trophy, Flame, Info, ChevronLeft, ChevronRight, BarChart3 } from "lucide-vue-next";
@@ -44,6 +45,11 @@ async function loadPersonalAudit() {
       minGames: 5,
     });
     if (res) {
+      const rewrite = <T extends { iconUrl: string }>(rows: T[]) =>
+        rows.map((r) => (r.iconUrl ? { ...r, iconUrl: cachedIconUrl(r.iconUrl) } : r));
+      res.topBest = rewrite(res.topBest);
+      res.topTraps = rewrite(res.topTraps);
+      res.allQualified = rewrite(res.allQualified);
       personalAudit.value = res;
     }
   } finally {

@@ -231,13 +231,31 @@ pub async fn prewarm_icons_when_idle(urls: Vec<String>, in_progress_active: Arc<
     );
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let mut join_set = tokio::task::JoinSet::new();
+    let mut warmed = 0usize;
 
     for url in missing {
-        // Pause cleanly whenever the player is actively in a match
-        while in_progress_active.load(Ordering::Acquire) {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+        // Drain already-completed tasks eagerly so JoinSet stays O(concurrency) instead of O(N)
+        while let Some(res) = join_set.try_join_next() {
+            if matches!(res, Ok(true)) {
+                warmed += 1;
+            }
         }
-        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+        // Pause cleanly whenever the player is actively in a match; re-check after acquiring
+        // a semaphore permit so URLs are paused instead of silently dropped on match-entry boundary.
+        let permit = loop {
+            while in_progress_active.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            let Ok(p) = Arc::clone(&sem).acquire_owned().await else {
+                break None;
+            };
+            if in_progress_active.load(Ordering::Acquire) {
+                drop(p);
+                continue;
+            }
+            break Some(p);
+        };
+        let Some(permit) = permit else {
             break;
         };
         let ip_flag = Arc::clone(&in_progress_active);
@@ -267,7 +285,6 @@ pub async fn prewarm_icons_when_idle(urls: Vec<String>, in_progress_active: Arc<
         });
     }
 
-    let mut warmed = 0usize;
     while let Some(res) = join_set.join_next().await {
         if matches!(res, Ok(true)) {
             warmed += 1;
