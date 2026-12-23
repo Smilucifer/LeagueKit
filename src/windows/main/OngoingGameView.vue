@@ -250,7 +250,7 @@ function paddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
           @click="liveStore.triggerOcrNow()"
         >
           <Sparkles class="h-3.5 w-3.5" />
-          立即识别强化 ({{ appStore.layout.ocrHotkey }})
+          {{ appStore.layout.ocrHotkey ? `立即识别强化 (${appStore.layout.ocrHotkey})` : "立即识别强化" }}
         </button>
         <button
           type="button"

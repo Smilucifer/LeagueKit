@@ -35,7 +35,7 @@ pub struct HotkeyBindStatus {
 impl Default for HotkeyBindStatus {
     fn default() -> Self {
         Self {
-            ocr_combo: "F8".to_string(),
+            ocr_combo: String::new(),
             ocr_bound: false,
             ocr_error: 0,
             side_combo: "F6".to_string(),
@@ -48,7 +48,7 @@ impl Default for HotkeyBindStatus {
     }
 }
 
-/// Parse a hotkey combo string (e.g. "F8", "Alt+`", "F7", "F6", "Alt+S", "Ctrl+Shift+F9")
+/// Parse a hotkey combo string (e.g. "F8", "Alt+`", "F7", "F6", "Alt+S", "Ctrl+Shift+F9", "Numpad1")
 /// into Win32 (modifiers, virtual_key). Always sets MOD_NOREPEAT (0x4000).
 pub fn parse_hotkey_combo(raw: &str) -> Option<(u32, u32)> {
     const MOD_ALT: u32 = 0x0001;
@@ -89,8 +89,44 @@ pub fn parse_hotkey_combo(raw: &str) -> Option<(u32, u32)> {
         "F11" => 0x7A,
         "F12" => 0x7B,
         "`" | "BACKTICK" | "OEM_3" | "TILDE" => 0xC0,
+        "-" | "MINUS" => 0xBD,
+        "=" | "EQUAL" => 0xBB,
+        "[" | "BRACKETLEFT" => 0xDB,
+        "]" | "BRACKETRIGHT" => 0xDD,
+        "\\" | "BACKSLASH" => 0xDC,
+        ";" | "SEMICOLON" => 0xBA,
+        "'" | "QUOTE" => 0xDE,
+        "," | "COMMA" => 0xBC,
+        "." | "PERIOD" => 0xBE,
+        "/" | "SLASH" => 0xBF,
         "SPACE" => 0x20,
+        "TAB" => 0x09,
+        "INSERT" => 0x2D,
+        "DELETE" | "DEL" => 0x2E,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        "UP" | "ARROWUP" => 0x26,
+        "DOWN" | "ARROWDOWN" => 0x28,
+        "LEFT" | "ARROWLEFT" => 0x25,
+        "RIGHT" | "ARROWRIGHT" => 0x27,
         "ESC" | "ESCAPE" => 0x1B,
+        "NUMPAD0" => 0x60,
+        "NUMPAD1" => 0x61,
+        "NUMPAD2" => 0x62,
+        "NUMPAD3" => 0x63,
+        "NUMPAD4" => 0x64,
+        "NUMPAD5" => 0x65,
+        "NUMPAD6" => 0x66,
+        "NUMPAD7" => 0x67,
+        "NUMPAD8" => 0x68,
+        "NUMPAD9" => 0x69,
+        "NUMPADMULTIPLY" => 0x6A,
+        "NUMPADADD" => 0x6B,
+        "NUMPADSUBTRACT" => 0x6D,
+        "NUMPADDECIMAL" => 0x6E,
+        "NUMPADDIVIDE" => 0x6F,
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
             if b.is_ascii_uppercase() || b.is_ascii_digit() {
@@ -102,6 +138,15 @@ pub fn parse_hotkey_combo(raw: &str) -> Option<(u32, u32)> {
         _ => return None,
     };
 
+    Some((mods, vk))
+}
+
+/// Parse a hotkey combo for active global binding; rejects bare Esc so the game's Esc menu is never hooked.
+pub fn parse_bindable_hotkey_combo(raw: &str) -> Option<(u32, u32)> {
+    let (mods, vk) = parse_hotkey_combo(raw)?;
+    if vk == 0x1B && (mods & 0x0007) == 0 {
+        return None;
+    }
     Some((mods, vk))
 }
 
@@ -493,8 +538,11 @@ mod platform {
                     let (sink_hwnd, sink_cls, raw_input_active) = create_raw_input_sink_window();
                     let mut bound_ocr: Option<(u32, u32)> = None;
                     let mut bound_side: Option<(u32, u32)> = None;
-                    let mut target_ocr: Option<(u32, u32)> = parse_hotkey_combo(&ocr_init);
-                    let mut target_side: Option<(u32, u32)> = parse_hotkey_combo(&side_init);
+                    let mut target_ocr: Option<(u32, u32)> = parse_bindable_hotkey_combo(&ocr_init);
+                    let mut target_side: Option<(u32, u32)> = parse_bindable_hotkey_combo(&side_init);
+                    if target_ocr.is_some() && target_ocr == target_side {
+                        target_ocr = None;
+                    }
                     let mut prev_ocr_down = false;
                     let mut prev_side_down = false;
                     let mut dedup = ActionDedup::default();
@@ -578,8 +626,11 @@ mod platform {
                             for cmd in pending {
                                 match cmd {
                                     WorkerCmd::Rebind { ocr, side, reply } => {
-                                        target_ocr = parse_hotkey_combo(&ocr);
-                                        target_side = parse_hotkey_combo(&side);
+                                        target_side = parse_bindable_hotkey_combo(&side);
+                                        target_ocr = parse_bindable_hotkey_combo(&ocr);
+                                        if target_ocr.is_some() && target_ocr == target_side {
+                                            target_ocr = None;
+                                        }
                                         prev_ocr_down = false;
                                         prev_side_down = false;
                                         let st = apply_bindings(
@@ -702,18 +753,11 @@ mod platform {
             *bound_side = None;
         }
 
-        let (ocr_bound, ocr_error) = if let Some((mods, vk)) = parse_hotkey_combo(ocr_combo) {
-            if RegisterHotKey(std::ptr::null_mut(), ID_OCR, mods, vk) != 0 {
-                *bound_ocr = Some((mods, vk));
-                (true, 0)
-            } else {
-                (false, GetLastError())
-            }
-        } else {
-            (false, 87)
-        };
-
-        let (side_bound, side_error) = if let Some((mods, vk)) = parse_hotkey_combo(side_combo) {
+        // Bind side toggle first (primary hotkey); allow empty string as intentionally unbound (error = 0)
+        let side_trimmed = side_combo.trim();
+        let (side_bound, side_error) = if side_trimmed.is_empty() {
+            (false, 0)
+        } else if let Some((mods, vk)) = parse_bindable_hotkey_combo(side_trimmed) {
             if RegisterHotKey(std::ptr::null_mut(), ID_SIDE, mods, vk) != 0 {
                 *bound_side = Some((mods, vk));
                 (true, 0)
@@ -724,11 +768,28 @@ mod platform {
             (false, 87)
         };
 
+        // Bind optional OCR fallback hotkey (1B: empty by default -> intentionally unbound, error = 0)
+        let ocr_trimmed = ocr_combo.trim();
+        let (ocr_bound, ocr_error) = if ocr_trimmed.is_empty() {
+            (false, 0)
+        } else if let Some((mods, vk)) = parse_bindable_hotkey_combo(ocr_trimmed) {
+            if *bound_side == Some((mods, vk)) {
+                (false, 1409)
+            } else if RegisterHotKey(std::ptr::null_mut(), ID_OCR, mods, vk) != 0 {
+                *bound_ocr = Some((mods, vk));
+                (true, 0)
+            } else {
+                (false, GetLastError())
+            }
+        } else {
+            (false, 87)
+        };
+
         HotkeyBindStatus {
-            ocr_combo: ocr_combo.to_string(),
+            ocr_combo: ocr_trimmed.to_string(),
             ocr_bound,
             ocr_error,
-            side_combo: side_combo.to_string(),
+            side_combo: side_trimmed.to_string(),
             side_bound,
             side_error,
             raw_input_active,
@@ -816,7 +877,15 @@ mod tests {
         assert_eq!(parse_hotkey_combo("Alt+S"), Some((0x4001, b'S' as u32)));
         assert_eq!(parse_hotkey_combo("Ctrl+Shift+F9"), Some((0x4006, 0x78)));
         assert_eq!(parse_hotkey_combo("Esc"), Some((0x4000, 0x1B)));
+        assert_eq!(parse_hotkey_combo("Numpad5"), Some((0x4000, 0x65)));
+        assert_eq!(parse_hotkey_combo("Ctrl+["), Some((0x4002, 0xDB)));
+        assert_eq!(parse_hotkey_combo("Alt+PageDown"), Some((0x4001, 0x22)));
         assert_eq!(parse_hotkey_combo(""), None);
         assert_eq!(parse_hotkey_combo("InvalidKey"), None);
+        // Bindable parser rejects bare Esc and empty string, but allows modifier+Esc if ever desired
+        assert_eq!(parse_bindable_hotkey_combo("Esc"), None);
+        assert_eq!(parse_bindable_hotkey_combo(""), None);
+        assert_eq!(parse_bindable_hotkey_combo("F6"), Some((0x4000, 0x75)));
+        assert_eq!(parse_bindable_hotkey_combo("Alt+["), Some((0x4001, 0xDB)));
     }
 }

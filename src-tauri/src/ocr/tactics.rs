@@ -769,6 +769,151 @@ pub fn destiny_weapon_plan(
     }
 }
 
+/// Metadata for a built-in tactical build rule group exposed in Settings (Morph A unified catalog).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TacticalRuleGroupMeta {
+    pub id: String,
+    pub category: String,
+    pub title: String,
+    pub detail: String,
+    pub gate_badge: String,
+    pub rule_count: usize,
+}
+
+/// Authoritative catalog of built-in KIWI tactical build rule groups (single source of truth).
+pub fn builtin_tactical_rule_catalog() -> Vec<TacticalRuleGroupMeta> {
+    vec![
+        TacticalRuleGroupMeta {
+            id: "destiny_weapon".to_string(),
+            category: "首件".to_string(),
+            title: "命运之武器 → 6定位首件必锁".to_string(),
+            detail: "首件传说装永久绑定不可售出，按当前定位/敌方护盾自动锁定最优首件并顶进买装目标".to_string(),
+            gate_badge: "6定位动态".to_string(),
+            rule_count: 1,
+        },
+        TacticalRuleGroupMeta {
+            id: "mech_armor_crash".to_string(),
+            category: "机制".to_string(),
+            title: "装甲冲击 → 多锁子甲开局".to_string(),
+            detail: "1~2 轮早抓先连买 2~3 件锁子甲 (800G) 拉满护甲收益，第 3 轮后自动降级防后期陷阱".to_string(),
+            gate_badge: "1~2轮门控".to_string(),
+            rule_count: 1,
+        },
+        TacticalRuleGroupMeta {
+            id: "mech_onhit_terminus".to_string(),
+            category: "机制".to_string(),
+            title: "攻击附法伤 / 飞弹 → 推荐界弓".to_string(),
+            detail: "抓到暴击飞弹/点亮他们/注魔/嗡嗡怪兽等强化时推荐界弓 (3000G)；已加定位门控，纯 AP 丢子/软辅/坦克不误推".to_string(),
+            gate_badge: "定位门控".to_string(),
+            rule_count: 1,
+        },
+        TacticalRuleGroupMeta {
+            id: "upgrade_items".to_string(),
+            category: "升级".to_string(),
+            title: "升级必出 · 无尽 / 风暴狂涌 / 中娅 / 耀光等".to_string(),
+            detail: "覆盖风暴狂涌、无尽、死舞、收集者、中娅、耀光、献祭、贪欲、焚天、花晓之剑共 10 项升级强化，买齐前置顶提示".to_string(),
+            gate_badge: "进度追踪".to_string(),
+            rule_count: 10,
+        },
+        TacticalRuleGroupMeta {
+            id: "quest_mechanics".to_string(),
+            category: "任务".to_string(),
+            title: "任务必合 · 沃格勒特帽 / 艾卡西亚 / 终极九头蛇 / 尊我为王等".to_string(),
+            detail: "按双件/三件齐备实时追踪合成进度（0/2→2/2），覆盖金铲铲留空位与尊我为王传送门机制".to_string(),
+            gate_badge: "多件追踪".to_string(),
+            rule_count: 5,
+        },
+        TacticalRuleGroupMeta {
+            id: "stat_conversions".to_string(),
+            category: "反转".to_string(),
+            title: "属性反转 · 物理转魔法 / 魔法转物理 / 大腕 / 尤里卡等".to_string(),
+            detail: "锁定真实输出画像并反向推荐高倍率转化核心装（含攻速转急速/暴伤、法力转法强、生命转穿甲、攻击转攻速）".to_string(),
+            gate_badge: "画像锁定".to_string(),
+            rule_count: 8,
+        },
+        TacticalRuleGroupMeta {
+            id: "augment_synergies".to_string(),
+            category: "联动".to_string(),
+            title: "通用协同 · 珠光暴击 / 歌利亚叠血 / 灼烧 / 双刀流 / 治盾 / 移速".to_string(),
+            detail: "自动识别强化词条家族，按当前输出画像匹配暴击、心之钢、灼烧、攻速特效、治盾或移速装".to_string(),
+            gate_badge: "自动联动".to_string(),
+            rule_count: 6,
+        },
+        TacticalRuleGroupMeta {
+            id: "enemy_counters".to_string(),
+            category: "对抗".to_string(),
+            title: "实时对抗 · 敌方叠抗 / 高回复 / 多护盾 / 暴击与强控".to_string(),
+            detail: "根据敌方实时已出装备与阵容构成，自动提示百分比穿甲、重伤、巨蛇之牙、兰顿/魔抗/韧性装".to_string(),
+            gate_badge: "实时审计".to_string(),
+            rule_count: 4,
+        },
+    ]
+}
+
+/// Map any emitted `BuildAdvisory.id` to its parent `TacticalRuleGroupMeta.id`.
+pub fn advisory_rule_group_id(adv_id: &str) -> &'static str {
+    if adv_id == "aug:destiny_weapon" {
+        "destiny_weapon"
+    } else if adv_id == "rule:armor_crash_chain_vest" {
+        "mech_armor_crash"
+    } else if adv_id == "rule:onhit_magic_terminus" {
+        "mech_onhit_terminus"
+    } else if adv_id.starts_with("aug:upg_") {
+        "upgrade_items"
+    } else if adv_id.starts_with("aug:quest_") {
+        "quest_mechanics"
+    } else if adv_id.starts_with("aug:conv_") || adv_id == "aug:ap_to_haste" {
+        "stat_conversions"
+    } else if adv_id.starts_with("aug:") {
+        "augment_synergies"
+    } else if adv_id.starts_with("pen:")
+        || adv_id.starts_with("shred:")
+        || adv_id.starts_with("gw:")
+        || adv_id.starts_with("shield:")
+        || adv_id.starts_with("def:")
+    {
+        "enemy_counters"
+    } else {
+        "augment_synergies"
+    }
+}
+
+/// Filter computed build advisories by user-disabled tactical rule group IDs.
+pub fn filter_advisories_by_disabled_groups(
+    advisories: Vec<BuildAdvisory>,
+    disabled_groups: &[String],
+) -> Vec<BuildAdvisory> {
+    if disabled_groups.is_empty() {
+        return advisories;
+    }
+    advisories
+        .into_iter()
+        .filter(|a| {
+            let g = advisory_rule_group_id(&a.id);
+            !disabled_groups.iter().any(|d| d == g)
+        })
+        .collect()
+}
+
+/// Role-gate for special build rules (e.g. Terminus requires on-hit/AS uptime; never push onto pure AP casters or pure tanks).
+pub fn special_rule_fits_tactics(rule: &SpecialBuildRule, tactics: Option<&LiveTeamTactics>) -> bool {
+    if rule.id == "onhit_magic_terminus" {
+        if let Some(t) = tactics {
+            let is_pure_ap_caster = matches!(
+                t.self_archetype,
+                KiwiArchetype::PokeMage | KiwiArchetype::Enchanter
+            ) && t.self_damage_profile == DamageProfile::Ap;
+            let is_pure_tank = t.self_archetype == KiwiArchetype::Tank
+                && t.self_damage_profile == DamageProfile::Tank;
+            if is_pure_ap_caster || is_pure_tank {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Check whether a `SpecialBuildRule` matches an augment by name keywords or tooltip semantics.
 pub fn rule_matches_augment(rule: &SpecialBuildRule, meta: &AugmentCatalogItem) -> bool {
     if !rule.enabled {
@@ -847,9 +992,11 @@ pub fn evaluate_augment_with_tactics_with_hero(
     let tip = &meta.tooltip;
     let combined = format!("{} {}", meta.name, tip);
 
-    // Check special build rules first (e.g. 装甲冲击 -> 多锁子甲, 攻击附带法伤 -> 界弓),
+    // Check special build rules first (e.g. 装甲冲击 -> 多锁子甲, 攻击附带法伤 -> 界弓 with role gate),
     // and provide role-aware first-item lock hint for 命运之武器 (3081).
-    let matched_rule = special_rules.iter().find(|r| rule_matches_augment(r, meta));
+    let matched_rule = special_rules
+        .iter()
+        .find(|r| rule_matches_augment(r, meta) && special_rule_fits_tactics(r, tactics));
     let special_build_hint = matched_rule.map(|r| r.advice.clone()).or_else(|| {
         if is_destiny_weapon_augment(meta.id, &meta.name, tip) {
             let arch = tactics
@@ -1379,8 +1526,11 @@ pub fn compute_build_advisories_with_audit(
     let owned_base: HashSet<u32> = owned_item_ids.iter().map(|&id| id % 10000).collect();
     let mut covered_aug_ids: HashSet<u32> = HashSet::new();
 
-    // 1. User-configured Special Augment Build Rules
-    for rule in special_rules.iter().filter(|r| r.enabled) {
+    // 1. Unified Mechanical Special Augment Build Rules (e.g. Armor Crash -> Chain Vests, On-Hit Magic -> Terminus)
+    for rule in special_rules
+        .iter()
+        .filter(|r| r.enabled && special_rule_fits_tactics(r, tactics))
+    {
         let mut matched_aug: Option<(u32, String)> = None;
         for &aid in picked_augments {
             if let Some(meta) = hex_data.catalog.get(&aid) {
@@ -1392,7 +1542,7 @@ pub fn compute_build_advisories_with_audit(
         }
         if let Some((aid, aug_name)) = matched_aug {
             covered_aug_ids.insert(aid);
-            let satisfied = if rule.recommended_item_ids == vec![1031] {
+            let (satisfied, title) = if rule.recommended_item_ids == vec![1031] {
                 let cv_count = owned_item_ids
                     .iter()
                     .filter(|&&id| id % 10000 == 1031)
@@ -1406,17 +1556,26 @@ pub fn compute_build_advisories_with_audit(
                             .unwrap_or(false)
                     })
                     .count();
-                cv_count + armor_completed >= 2
+                let total_armor = cv_count + armor_completed;
+                let done = total_armor >= 2;
+                let lbl = if done {
+                    format!("符文联动 · {aug_name} (已齐备)")
+                } else {
+                    format!("符文联动 · {aug_name} ({}/2)", total_armor.min(2))
+                };
+                (done, lbl)
             } else {
-                rule.recommended_item_ids
+                let done = rule
+                    .recommended_item_ids
                     .iter()
-                    .any(|&rid| owned_base.contains(&(rid % 10000)))
+                    .any(|&rid| owned_base.contains(&(rid % 10000)));
+                (done, format!("符文联动 · {aug_name}"))
             };
 
             advisories.push(BuildAdvisory {
                 id: format!("rule:{}", rule.id),
                 kind: "special".to_string(),
-                title: format!("符文联动 · {aug_name}"),
+                title,
                 detail: rule.advice.clone(),
                 item_ids: rule.recommended_item_ids.clone(),
                 priority_before_core: rule.priority_before_core && !satisfied,
@@ -1670,46 +1829,79 @@ pub fn compute_build_advisories_with_audit(
 
         if let Some((fam, title, items, detail, prio)) = exact_alter {
             if emitted_families.insert(fam) {
-                let satisfied = if items.is_empty() {
-                    false
+                let (satisfied, display_title) = if items.is_empty() {
+                    (false, title.to_string())
                 } else if aid == 1156 {
                     // Wooglet's quest requires BOTH Deathcap (3089) AND Zhonya's (3157),
                     // or already combined into Wooglet's Witchcap (3090 / name match).
-                    owned_base.contains(&3090)
+                    let done = owned_base.contains(&3090)
                         || (owned_base.contains(&3089) && owned_base.contains(&3157))
                         || owned_item_ids.iter().any(|&id| {
                             ddragon
                                 .get_item(id)
                                 .map(|m| m.name.contains("沃格勒特"))
                                 .unwrap_or(false)
-                        })
+                        });
+                    let have = [3089u32, 3157]
+                        .iter()
+                        .filter(|id| owned_base.contains(id))
+                        .count();
+                    let t = if done {
+                        format!("{title} (已合成)")
+                    } else {
+                        format!("{title} ({have}/2)")
+                    };
+                    (done, t)
                 } else if aid == 2141 {
                     // Ultimate Hydra quest requires all 3 Hydras or already transformed reward
-                    items.iter().all(|&rid| owned_base.contains(&(rid % 10000)))
+                    let done = items.iter().all(|&rid| owned_base.contains(&(rid % 10000)))
                         || owned_item_ids.iter().any(|&id| {
                             ddragon
                                 .get_item(id)
                                 .map(|m| m.name.contains("终极九头蛇"))
                                 .unwrap_or(false)
-                        })
+                        });
+                    let have = items
+                        .iter()
+                        .filter(|&&rid| owned_base.contains(&(rid % 10000)))
+                        .count();
+                    let t = if done {
+                        format!("{title} (已合成)")
+                    } else {
+                        format!("{title} ({have}/{})", items.len())
+                    };
+                    (done, t)
                 } else if aid == 1361 {
                     // Fall of Icathia quest requires BOTH Sunfire (3068) AND Hollow Radiance (6664),
                     // or already combined into Void Immolation (223069 / name match).
-                    owned_base.contains(&3069)
+                    let done = owned_base.contains(&3069)
                         || (owned_base.contains(&3068) && owned_base.contains(&6664))
                         || owned_item_ids.iter().any(|&id| {
                             ddragon
                                 .get_item(id)
                                 .map(|m| m.name.contains("虚空献祭"))
                                 .unwrap_or(false)
-                        })
+                        });
+                    let have = [3068u32, 6664]
+                        .iter()
+                        .filter(|id| owned_base.contains(id))
+                        .count();
+                    let t = if done {
+                        format!("{title} (已合成)")
+                    } else {
+                        format!("{title} ({have}/2)")
+                    };
+                    (done, t)
                 } else {
-                    items.iter().any(|&rid| owned_base.contains(&(rid % 10000)))
+                    (
+                        items.iter().any(|&rid| owned_base.contains(&(rid % 10000))),
+                        title.to_string(),
+                    )
                 };
                 advisories.push(BuildAdvisory {
                     id: format!("aug:{fam}"),
                     kind: "augment_synergy".to_string(),
-                    title: title.to_string(),
+                    title: display_title,
                     detail,
                     item_ids: items,
                     priority_before_core: prio && !satisfied,
@@ -3010,5 +3202,111 @@ mod tests {
         assert!(is_live_item_overridden_label("卡特琳娜·转肉坦"));
         assert!(is_live_item_overridden_label("墨菲特·AP爆发(刺)"));
         assert!(!is_live_item_overridden_label("卡尔玛·软辅功能"));
+    }
+
+    #[test]
+    fn terminus_role_gate_blocks_pure_ap_and_group_filter_mutes_selected_rules() {
+        let rules = default_special_build_rules();
+        let terminus_rule = rules
+            .iter()
+            .find(|r| r.id == "onhit_magic_terminus")
+            .expect("onhit_magic_terminus rule exists");
+
+        let make_tactics = |arch: KiwiArchetype, prof: DamageProfile| LiveTeamTactics {
+            ally_summary: String::new(),
+            enemy_summary: String::new(),
+            enemy_damage_hint: String::new(),
+            self_archetype: arch,
+            self_damage_profile: prof,
+            self_archetype_label: String::new(),
+            enemy_tanks: 0,
+            enemy_bruisers: 0,
+            enemy_squishies: 0,
+            enemy_poke: 0,
+            enemy_enchanters: 0,
+            enemy_ap_count: 0,
+            enemy_ad_count: 0,
+            enemy_stacked_armor: 0,
+            enemy_stacked_mr: 0,
+            ally_frontline_count: 0,
+            enemy_sustain_count: 0,
+            enemy_hp_stackers: 0,
+            enemy_shield_count: 0,
+            enemy_crit_count: 0,
+            enemy_cc_count: 0,
+            enemy_armor_names: Vec::new(),
+            enemy_mr_names: Vec::new(),
+            enemy_sustain_names: Vec::new(),
+            enemy_shield_names: Vec::new(),
+            enemy_crit_names: Vec::new(),
+            threat_tags: Vec::new(),
+        };
+
+        let ap_poke = make_tactics(KiwiArchetype::PokeMage, DamageProfile::Ap);
+        let enchanter = make_tactics(KiwiArchetype::Enchanter, DamageProfile::Ap);
+        let pure_tank = make_tactics(KiwiArchetype::Tank, DamageProfile::Tank);
+        let adc = make_tactics(KiwiArchetype::Marksman, DamageProfile::Ad);
+        let bruiser = make_tactics(KiwiArchetype::Bruiser, DamageProfile::Hybrid);
+
+        assert!(!special_rule_fits_tactics(terminus_rule, Some(&ap_poke)));
+        assert!(!special_rule_fits_tactics(terminus_rule, Some(&enchanter)));
+        assert!(!special_rule_fits_tactics(terminus_rule, Some(&pure_tank)));
+        assert!(special_rule_fits_tactics(terminus_rule, Some(&adc)));
+        assert!(special_rule_fits_tactics(terminus_rule, Some(&bruiser)));
+
+        // Group filter & quest progress formatting
+        let mut hex = HexDataSnapshot::default();
+        hex.catalog.insert(
+            1156,
+            AugmentCatalogItem {
+                id: 1156,
+                name: "沃格勒特的巫师帽".to_string(),
+                name_en: String::new(),
+                level: String::new(),
+                level_zh: String::new(),
+                tooltip: String::new(),
+                icon_url: String::new(),
+                small_icon_url: String::new(),
+            },
+        );
+        hex.catalog.insert(
+            3049,
+            AugmentCatalogItem {
+                id: 3049,
+                name: "装甲冲击".to_string(),
+                name_en: String::new(),
+                level: String::new(),
+                level_zh: String::new(),
+                tooltip: String::new(),
+                icon_url: String::new(),
+                small_icon_url: String::new(),
+            },
+        );
+        let dd = DDragonCatalog::default();
+        let advs = compute_build_advisories_with_audit(
+            Some(&ap_poke),
+            &[3089, 1031],
+            &[1156, 3049],
+            &rules,
+            &hex,
+            &dd,
+            240.0,
+            false,
+        );
+        let wooglet = advs.iter().find(|a| a.id == "aug:quest_wooglet").unwrap();
+        assert!(wooglet.title.contains("(1/2)"), "got {}", wooglet.title);
+        let armor = advs
+            .iter()
+            .find(|a| a.id == "rule:armor_crash_chain_vest")
+            .unwrap();
+        assert!(armor.title.contains("(1/2)"), "got {}", armor.title);
+
+        let muted = filter_advisories_by_disabled_groups(
+            advs,
+            &["mech_armor_crash".to_string()],
+        );
+        assert!(muted.iter().all(|a| a.id != "rule:armor_crash_chain_vest"));
+        assert!(muted.iter().any(|a| a.id == "aug:quest_wooglet"));
+        assert_eq!(builtin_tactical_rule_catalog().len(), 8);
     }
 }

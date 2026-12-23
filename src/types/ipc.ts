@@ -150,6 +150,15 @@ export interface OverlayBox {
   enabled: boolean;
 }
 
+export interface TacticalRuleGroupMeta {
+  id: string;
+  category: string;
+  title: string;
+  detail: string;
+  gateBadge: string;
+  ruleCount: number;
+}
+
 export interface SpecialBuildRule {
   id: string;
   enabled: boolean;
@@ -168,6 +177,8 @@ export interface OverlayLayoutConfig {
   toggleSideHotkey: string;
   autoDetectAugments: boolean;
   draftRatingSource?: "highElo" | "hex101" | string;
+  buildDock?: "right" | "left" | string;
+  disabledTacticalRuleGroups?: string[];
   specialBuildRules: SpecialBuildRule[];
   augments: OverlayBox;
   death: OverlayBox;

@@ -79,6 +79,11 @@ async fn get_overlay_layout(
 }
 
 #[tauri::command]
+fn get_tactical_rule_catalog() -> Vec<ocr::tactics::TacticalRuleGroupMeta> {
+    ocr::tactics::builtin_tactical_rule_catalog()
+}
+
+#[tauri::command]
 async fn save_overlay_layout(
     app: AppHandle,
     state: State<'_, ManagedState>,
@@ -1001,6 +1006,7 @@ pub fn run() {
             relaunch_as_admin,
             check_game_window_mode,
             get_overlay_layout,
+            get_tactical_rule_catalog,
             save_overlay_layout,
             preview_overlays,
             hide_all_overlays,

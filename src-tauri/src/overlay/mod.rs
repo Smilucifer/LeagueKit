@@ -83,6 +83,10 @@ fn default_draft_rating_source() -> String {
     "highElo".to_string()
 }
 
+fn default_build_dock() -> String {
+    "right".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverlayLayoutConfig {
@@ -96,6 +100,12 @@ pub struct OverlayLayoutConfig {
     /// Hero rating source on ChampSelect overlay: "highElo" (global aramkit high-elo) | "hex101" (CN 101 all-elo)
     #[serde(default = "default_draft_rating_source")]
     pub draft_rating_source: String,
+    /// Horizontal dock side for in-game build overlay: "right" (default) | "left" (for left-side minimap users)
+    #[serde(default = "default_build_dock")]
+    pub build_dock: String,
+    /// Built-in tactical build rule group IDs explicitly muted by the user (Morph A: unified engine catalog)
+    #[serde(default)]
+    pub disabled_tactical_rule_groups: Vec<String>,
     #[serde(default = "default_special_build_rules")]
     pub special_build_rules: Vec<SpecialBuildRule>,
     pub augments: OverlayBox,
@@ -108,12 +118,14 @@ pub struct OverlayLayoutConfig {
 impl Default for OverlayLayoutConfig {
     fn default() -> Self {
         Self {
-            layout_schema_version: 5,
+            layout_schema_version: 6,
             opacity: 0.94,
-            ocr_hotkey: "F8".to_string(),
+            ocr_hotkey: String::new(),
             toggle_side_hotkey: "F6".to_string(),
             auto_detect_augments: true,
             draft_rating_source: default_draft_rating_source(),
+            build_dock: default_build_dock(),
+            disabled_tactical_rule_groups: Vec::new(),
             special_build_rules: default_special_build_rules(),
             augments: OverlayBox {
                 // Horizontally centered ~1132x145 on 1920x1080 (0.205 + 0.59/2 = 0.500),
@@ -156,6 +168,28 @@ impl Default for OverlayLayoutConfig {
                 enabled: true,
             },
         }
+    }
+}
+
+impl OverlayLayoutConfig {
+    /// Return authoritative built-in special build rules with enabled states synced from `disabled_tactical_rule_groups`.
+    pub fn effective_special_build_rules(&self) -> Vec<SpecialBuildRule> {
+        let mut rules = default_special_build_rules();
+        for rule in &mut rules {
+            let group_id = match rule.id.as_str() {
+                "armor_crash_chain_vest" => "mech_armor_crash",
+                "onhit_magic_terminus" => "mech_onhit_terminus",
+                _ => continue,
+            };
+            if self
+                .disabled_tactical_rule_groups
+                .iter()
+                .any(|d| d == group_id)
+            {
+                rule.enabled = false;
+            }
+        }
+        rules
     }
 }
 
@@ -226,14 +260,59 @@ fn sanitize_box(b: &mut OverlayBox) {
 
 pub fn sanitize_layout_config(cfg: &mut OverlayLayoutConfig) {
     if !cfg.opacity.is_finite() {
-        cfg.opacity = 0.86;
+        cfg.opacity = 0.94;
     }
-    cfg.opacity = cfg.opacity.clamp(0.35, 1.0);
+    cfg.opacity = cfg.opacity.clamp(0.55, 1.0);
+    cfg.ocr_hotkey = cfg.ocr_hotkey.trim().to_string();
+    cfg.toggle_side_hotkey = cfg.toggle_side_hotkey.trim().to_string();
+    cfg.build_dock = if cfg.build_dock.eq_ignore_ascii_case("left") {
+        "left".to_string()
+    } else {
+        "right".to_string()
+    };
+
+    // Deduplicate and clean disabled tactical rule group IDs
+    let mut seen = std::collections::HashSet::new();
+    cfg.disabled_tactical_rule_groups.retain(|id| {
+        let trimmed = id.trim();
+        !trimmed.is_empty() && seen.insert(trimmed.to_string())
+    });
+
+    // Authoritative auto-calibrated overlay boxes (preserve each surface's enabled flag)
+    let def = OverlayLayoutConfig::default();
+    let aug_en = cfg.augments.enabled;
+    let death_en = cfg.death.enabled;
+    let build_en = cfg.build.enabled;
+    let players_en = cfg.players.enabled;
+    let draft_en = cfg.draft.enabled;
+
+    cfg.augments = OverlayBox { enabled: aug_en, ..def.augments };
+    cfg.death = OverlayBox { enabled: death_en, ..def.death };
+    cfg.draft = OverlayBox { enabled: draft_en, ..def.draft };
+    if cfg.build_dock == "left" {
+        cfg.build = OverlayBox {
+            x: 0.012,
+            enabled: build_en,
+            ..def.build
+        };
+        cfg.players = OverlayBox {
+            x: 0.793,
+            enabled: players_en,
+            ..def.players
+        };
+    } else {
+        cfg.build = OverlayBox { enabled: build_en, ..def.build };
+        cfg.players = OverlayBox { enabled: players_en, ..def.players };
+    }
+
     sanitize_box(&mut cfg.augments);
     sanitize_box(&mut cfg.death);
     sanitize_box(&mut cfg.build);
     sanitize_box(&mut cfg.players);
     sanitize_box(&mut cfg.draft);
+
+    // Keep legacy special_build_rules in sync with unified built-in rule disable flags
+    cfg.special_build_rules = cfg.effective_special_build_rules();
 }
 
 pub fn load_layout_config() -> OverlayLayoutConfig {
@@ -250,71 +329,50 @@ pub fn load_layout_config() -> OverlayLayoutConfig {
         },
         Err(_) => OverlayLayoutConfig::default(),
     };
-    sanitize_layout_config(&mut cfg);
 
     let def = OverlayLayoutConfig::default();
     let mut migrated = false;
 
-    // Guard legacy unversioned geometry resets to schema < 2 so user-customized boxes are never wiped on restart
-    if cfg.layout_schema_version < 2 {
-        // Auto-migrate legacy cramped/off-center augments box (h <= 0.105) to HexBox-legible size
-        if cfg.augments.h <= 0.105 {
-            cfg.augments.x = def.augments.x;
-            cfg.augments.y = def.augments.y;
-            cfg.augments.w = def.augments.w;
-            cfg.augments.h = def.augments.h;
-            migrated = true;
-        }
-        // Auto-migrate legacy bottom-right players box to top-left default
-        if cfg.players.x >= 0.70 && cfg.players.y >= 0.55 {
-            cfg.players.x = def.players.x;
-            cfg.players.y = def.players.y;
-            cfg.players.w = def.players.w;
-            cfg.players.h = def.players.h;
-            migrated = true;
-        }
-        // Auto-migrate legacy oversized build box to compact right card
-        if cfg.build.w >= 0.21 && cfg.build.h >= 0.40 {
-            cfg.build.x = def.build.x;
-            cfg.build.y = def.build.y;
-            cfg.build.w = def.build.w;
-            cfg.build.h = def.build.h;
-            migrated = true;
-        }
-        // Auto-migrate legacy giant opaque-center draft slab (0.04, 0.10, 0.92, 0.80) to full transparent canvas
-        if (cfg.draft.x - 0.04).abs() < 0.01 && (cfg.draft.w - 0.92).abs() < 0.02 {
-            cfg.draft.x = def.draft.x;
-            cfg.draft.y = def.draft.y;
-            cfg.draft.w = def.draft.w;
-            cfg.draft.h = def.draft.h;
-            migrated = true;
-        }
-    }
-    // One-time schema v3 migration: disable in-game 10-player overlay by default (keep right-side build only)
+    // Preserve legacy user intents BEFORE v6 auto-geometry normalization
     if cfg.layout_schema_version < 3 {
         cfg.players.enabled = false;
-        cfg.layout_schema_version = 3;
         migrated = true;
     }
-    // One-time schema v4 migration: raise augments overlay cleanly above native cards/coins & lift washed-out opacity
-    if cfg.layout_schema_version < 4 {
-        cfg.augments.y = def.augments.y;
-        cfg.augments.h = def.augments.h;
-        if cfg.opacity < 0.80 {
-            cfg.opacity = def.opacity;
+    if cfg.layout_schema_version < 4 && cfg.opacity < 0.80 {
+        cfg.opacity = def.opacity;
+        migrated = true;
+    }
+    if cfg.layout_schema_version < 6 {
+        // 1B migration: clear legacy default F8 so OCR runs silently without occupying a global hotkey
+        if cfg.ocr_hotkey.trim().eq_ignore_ascii_case("F8") {
+            cfg.ocr_hotkey.clear();
         }
-        cfg.layout_schema_version = 4;
+        // Preserve left-docked build panel preference if the user previously dragged it left
+        if cfg.build.x < 0.40 {
+            cfg.build_dock = "left".to_string();
+        } else {
+            cfg.build_dock = "right".to_string();
+        }
+        // Carry over disabled state of legacy built-in rules into Morph A group mute list
+        for r in &cfg.special_build_rules {
+            if !r.enabled {
+                let group = match r.id.as_str() {
+                    "armor_crash_chain_vest" => Some("mech_armor_crash"),
+                    "onhit_magic_terminus" => Some("mech_onhit_terminus"),
+                    _ => None,
+                };
+                if let Some(g) = group {
+                    if !cfg.disabled_tactical_rule_groups.iter().any(|x| x == g) {
+                        cfg.disabled_tactical_rule_groups.push(g.to_string());
+                    }
+                }
+            }
+        }
+        cfg.layout_schema_version = 6;
         migrated = true;
     }
-    // One-time schema v5 migration: expand right-side build card geometry while preserving user's enabled toggle
-    if cfg.layout_schema_version < 5 {
-        cfg.build.x = def.build.x;
-        cfg.build.y = def.build.y;
-        cfg.build.w = def.build.w;
-        cfg.build.h = def.build.h;
-        cfg.layout_schema_version = 5;
-        migrated = true;
-    }
+
+    sanitize_layout_config(&mut cfg);
     if migrated {
         let _ = save_layout_config(&cfg);
     }

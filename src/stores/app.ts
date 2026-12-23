@@ -11,6 +11,7 @@ import type {
   OcrEngineStatus,
   OverlayLayoutConfig,
   OverlayStateEvent,
+  TacticalRuleGroupMeta,
   UpdateCheckResult,
   UpdateProgressEvent,
   WindowModeCheck,
@@ -18,13 +19,82 @@ import type {
 
 export type MainTab = "match-history" | "ongoing-game" | "hex-data" | "settings";
 
+export const FALLBACK_TACTICAL_RULE_CATALOG: TacticalRuleGroupMeta[] = [
+  {
+    id: "destiny_weapon",
+    category: "首件",
+    title: "命运之武器 → 6定位首件必锁",
+    detail: "首件传说装永久绑定不可售出，按当前定位/敌方护盾自动锁定最优首件并顶进买装目标",
+    gateBadge: "6定位动态",
+    ruleCount: 1,
+  },
+  {
+    id: "mech_armor_crash",
+    category: "机制",
+    title: "装甲冲击 → 多锁子甲开局",
+    detail: "1~2 轮早抓先连买 2~3 件锁子甲 (800G) 拉满护甲收益，第 3 轮后自动降级防后期陷阱",
+    gateBadge: "1~2轮门控",
+    ruleCount: 1,
+  },
+  {
+    id: "mech_onhit_terminus",
+    category: "机制",
+    title: "攻击附法伤 / 飞弹 → 推荐界弓",
+    detail: "抓到暴击飞弹/点亮他们/注魔/嗡嗡怪兽等强化时推荐界弓 (3000G)；已加定位门控，纯 AP 丢子/软辅/坦克不误推",
+    gateBadge: "定位门控",
+    ruleCount: 1,
+  },
+  {
+    id: "upgrade_items",
+    category: "升级",
+    title: "升级必出 · 无尽 / 风暴狂涌 / 中娅 / 耀光等",
+    detail: "覆盖风暴狂涌、无尽、死舞、收集者、中娅、耀光、献祭、贪欲、焚天、花晓之剑共 10 项升级强化，买齐前置顶提示",
+    gateBadge: "进度追踪",
+    ruleCount: 10,
+  },
+  {
+    id: "quest_mechanics",
+    category: "任务",
+    title: "任务必合 · 沃格勒特帽 / 艾卡西亚 / 终极九头蛇 / 尊我为王等",
+    detail: "按双件/三件齐备实时追踪合成进度（0/2→2/2），覆盖金铲铲留空位与尊我为王传送门机制",
+    gateBadge: "多件追踪",
+    ruleCount: 5,
+  },
+  {
+    id: "stat_conversions",
+    category: "反转",
+    title: "属性反转 · 物理转魔法 / 魔法转物理 / 大腕 / 尤里卡等",
+    detail: "锁定真实输出画像并反向推荐高倍率转化核心装（含攻速转急速/暴伤、法力转法强、生命转穿甲、攻击转攻速）",
+    gateBadge: "画像锁定",
+    ruleCount: 8,
+  },
+  {
+    id: "augment_synergies",
+    category: "联动",
+    title: "通用协同 · 珠光暴击 / 歌利亚叠血 / 灼烧 / 双刀流 / 治盾 / 移速",
+    detail: "自动识别强化词条家族，按当前输出画像匹配暴击、心之钢、灼烧、攻速特效、治盾或移速装",
+    gateBadge: "自动联动",
+    ruleCount: 6,
+  },
+  {
+    id: "enemy_counters",
+    category: "对抗",
+    title: "实时对抗 · 敌方叠抗 / 高回复 / 多护盾 / 暴击与强控",
+    detail: "根据敌方实时已出装备与阵容构成，自动提示百分比穿甲、重伤、巨蛇之牙、兰顿/魔抗/韧性装",
+    gateBadge: "实时审计",
+    ruleCount: 4,
+  },
+];
+
 export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
-  layoutSchemaVersion: 5,
+  layoutSchemaVersion: 6,
   opacity: 0.94,
-  ocrHotkey: "F8",
+  ocrHotkey: "",
   toggleSideHotkey: "F6",
   autoDetectAugments: true,
   draftRatingSource: "highElo",
+  buildDock: "right",
+  disabledTacticalRuleGroups: [],
   specialBuildRules: [
     {
       id: "armor_crash_chain_vest",
@@ -78,6 +148,7 @@ export const useAppStore = defineStore("app", () => {
   const hotkeysLoading = ref(false);
   const hotkeyStatus = ref<HotkeyBindStatus | null>(null);
   const ocrEngineStatus = ref<OcrEngineStatus | null>(null);
+  const tacticalRuleCatalog = ref<TacticalRuleGroupMeta[]>(FALLBACK_TACTICAL_RULE_CATALOG);
   const updateInfo = ref<UpdateCheckResult | null>(null);
   const updateChecking = ref(false);
   const updateInstalling = ref(false);
@@ -130,6 +201,8 @@ export const useAppStore = defineStore("app", () => {
     if (a.toggleSideHotkey !== b.toggleSideHotkey) return false;
     if (a.autoDetectAugments !== b.autoDetectAugments) return false;
     if ((a.draftRatingSource ?? "highElo") !== (b.draftRatingSource ?? "highElo")) return false;
+    if ((a.buildDock ?? "right") !== (b.buildDock ?? "right")) return false;
+    if (!arrEq(a.disabledTacticalRuleGroups ?? [], b.disabledTacticalRuleGroups ?? [])) return false;
     if (
       !boxEqual(a.augments, b.augments) ||
       !boxEqual(a.death, b.death) ||
@@ -138,23 +211,6 @@ export const useAppStore = defineStore("app", () => {
       !boxEqual(a.draft, b.draft)
     ) {
       return false;
-    }
-    if (a.specialBuildRules.length !== b.specialBuildRules.length) return false;
-    for (let i = 0; i < a.specialBuildRules.length; i += 1) {
-      const ra = a.specialBuildRules[i];
-      const rb = b.specialBuildRules[i];
-      if (
-        ra.id !== rb.id ||
-        ra.enabled !== rb.enabled ||
-        ra.title !== rb.title ||
-        ra.advice !== rb.advice ||
-        ra.priorityBeforeCore !== rb.priorityBeforeCore ||
-        !arrEq(ra.augmentKeywords, rb.augmentKeywords) ||
-        !arrEq(ra.tooltipAllKeywords, rb.tooltipAllKeywords) ||
-        !arrEq(ra.recommendedItemIds, rb.recommendedItemIds)
-      ) {
-        return false;
-      }
     }
     return true;
   }
@@ -182,6 +238,12 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  async function refreshHotkeyStatus(): Promise<HotkeyBindStatus | null> {
+    const status = await safeInvoke<HotkeyBindStatus>("get_hotkey_status");
+    if (status) hotkeyStatus.value = status;
+    return status;
+  }
+
   async function checkWindowMode() {
     const res = await safeInvoke<WindowModeCheck>("check_game_window_mode");
     if (res) windowMode.value = res;
@@ -192,9 +254,18 @@ export const useAppStore = defineStore("app", () => {
     if (res) ocrEngineStatus.value = res;
   }
 
+  async function loadTacticalRuleCatalog() {
+    const list = await safeInvoke<TacticalRuleGroupMeta[]>("get_tactical_rule_catalog");
+    if (list && list.length > 0) {
+      tacticalRuleCatalog.value = list;
+    }
+  }
+
   async function loadLayout() {
     const cfg = await safeInvoke<OverlayLayoutConfig>("get_overlay_layout");
     if (cfg) {
+      if (!cfg.disabledTacticalRuleGroups) cfg.disabledTacticalRuleGroups = [];
+      if (!cfg.buildDock) cfg.buildDock = "right";
       layout.value = cloneLayout(cfg);
       savedLayout.value = cloneLayout(cfg);
     }
@@ -219,17 +290,28 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  async function saveLayout(overrideConfig?: OverlayLayoutConfig): Promise<boolean> {
+  async function saveLayout(
+    overrideConfig?: OverlayLayoutConfig,
+    noticeText = "已自动保存并同步浮层"
+  ): Promise<boolean> {
     try {
       const candidate = overrideConfig ?? layout.value;
+      if (!inTauri.value) {
+        layout.value = cloneLayout(candidate);
+        savedLayout.value = cloneLayout(candidate);
+        flashNotice(noticeText, 2000, "success");
+        return true;
+      }
       const saved = await safeInvoke<OverlayLayoutConfig>("save_overlay_layout", {
         config: candidate,
       });
       if (saved) {
+        if (!saved.disabledTacticalRuleGroups) saved.disabledTacticalRuleGroups = [];
+        if (!saved.buildDock) saved.buildDock = "right";
         layout.value = cloneLayout(saved);
         savedLayout.value = cloneLayout(saved);
-        void probeHotkeys();
-        flashNotice("布局与热键配置已保存并立即生效", 2600, "success");
+        void refreshHotkeyStatus();
+        flashNotice(noticeText, 2200, "success");
         return true;
       }
       flashNotice("保存失败：未能写入本地配置", 4000, "error");
@@ -360,7 +442,8 @@ export const useAppStore = defineStore("app", () => {
     await Promise.all([
       refreshConnection(),
       loadLayout(),
-      probeHotkeys(),
+      loadTacticalRuleCatalog(),
+      refreshHotkeyStatus(),
       checkWindowMode(),
       refreshOcrEngineStatus(),
     ]);
@@ -378,6 +461,7 @@ export const useAppStore = defineStore("app", () => {
     hotkeysLoading,
     hotkeyStatus,
     ocrEngineStatus,
+    tacticalRuleCatalog,
     updateInfo,
     updateChecking,
     updateInstalling,
@@ -393,7 +477,9 @@ export const useAppStore = defineStore("app", () => {
     bootstrap,
     refreshConnection,
     probeHotkeys,
+    refreshHotkeyStatus,
     checkWindowMode,
+    refreshOcrEngineStatus,
     checkForUpdates,
     openUpdateModal,
     installUpdate,

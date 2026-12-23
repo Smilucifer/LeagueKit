@@ -345,11 +345,11 @@ async function onSearchSubmit() {
             v-if="store.inTauri && store.hotkeyStatus?.riotElevated && !store.hotkeyStatus?.selfElevated"
             type="button"
             class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full border border-[#f5c97a]/55 bg-[#f5c97a]/15 px-2.5 text-[11px] font-semibold text-[#fde68a] transition-colors hover:bg-[#f5c97a]/25"
-            title="检测到 WeGame / 英雄联盟以管理员权限运行；Windows UIPI 会拦截普通权限软件的局内 F6/F8 热键，点击以管理员重启即可生效"
+            title="检测到 WeGame / 英雄联盟以管理员权限运行；Windows UIPI 会拦截普通权限软件的局内全局热键，点击以管理员重启即可生效"
             @click="store.relaunchAsAdmin"
           >
             <ShieldAlert class="h-3.5 w-3.5" />
-            管理员重启解锁 F6/F8
+            管理员重启解锁热键
           </button>
 
           <span
@@ -371,7 +371,7 @@ async function onSearchSubmit() {
           <span
             class="num rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 py-1 text-[10.5px] text-[#a8b2c3]"
           >
-            OCR <b class="ml-0.5 text-[#7dd3fc]">{{ store.layout.ocrHotkey }}</b>
+            侧栏 <b class="ml-0.5 text-[#7dd3fc]">{{ store.layout.toggleSideHotkey || "F6" }}</b>
           </span>
 
           <button

@@ -23,7 +23,7 @@ onMounted(async () => {
     const mm = String(dt.getMinutes()).padStart(2, "0");
     const ss = String(dt.getSeconds()).padStart(2, "0");
     lastTriggerText.value = ev.preview
-      ? `预览响应 ${layout.value.ocrHotkey} (${hh}:${mm}:${ss})`
+      ? `预览响应 ${layout.value.ocrHotkey || "自动识别"} (${hh}:${mm}:${ss})`
       : `OCR 识别中 (${hh}:${mm}:${ss})…`;
   });
   if (disposed) {

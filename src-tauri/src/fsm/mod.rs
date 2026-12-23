@@ -228,7 +228,13 @@ impl AppRuntimeState {
     ) {
         let ddragon = Arc::clone(&*self.ddragon.read().await);
         let hex_data = Arc::clone(&*self.hex_data.read().await);
-        let rules = self.layout.read().await.special_build_rules.clone();
+        let (rules, disabled_groups) = {
+            let layout = self.layout.read().await;
+            (
+                layout.effective_special_build_rules(),
+                layout.disabled_tactical_rule_groups.clone(),
+            )
+        };
         let picked = self.picked_augments.read().await.clone();
         let manual = *self.manual_round.read().await;
         let completed = self.auto_detect.read().await.rounds_completed;
@@ -274,7 +280,7 @@ impl AppRuntimeState {
             }
             ocr::tactics::apply_stat_conversion_augments_to_tactics(t, &picked);
         }
-        let advisories = ocr::tactics::compute_build_advisories_with_audit(
+        let raw_advisories = ocr::tactics::compute_build_advisories_with_audit(
             tactics.as_ref(),
             &lc.owned_item_ids,
             &picked,
@@ -284,6 +290,8 @@ impl AppRuntimeState {
             lc.game_time,
             lc.is_dead,
         );
+        let advisories =
+            ocr::tactics::filter_advisories_by_disabled_groups(raw_advisories, &disabled_groups);
         let active_archetype_key = archetype_decision.as_ref().map(|d| d.key.clone());
         let archetype_switch_notice = archetype_decision.and_then(|d| d.notice);
         lc.next_item_goal = live::compute_next_item_goal(
@@ -378,7 +386,7 @@ impl AppRuntimeState {
         let big_data = Arc::clone(&*self.big_data_stages.read().await);
         let live_client = self.live_client.read().await.clone();
         let live_game_champ = self.live_game.read().await.local_champion_id;
-        let special_rules = self.layout.read().await.special_build_rules.clone();
+        let special_rules = self.layout.read().await.effective_special_build_rules();
         let picked_augments = self.picked_augments.read().await.clone();
         let current_round = self.current_augment_round().await;
 
