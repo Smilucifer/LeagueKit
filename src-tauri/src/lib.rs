@@ -6,6 +6,7 @@ pub mod scoring;
 pub mod single_instance;
 pub mod sources;
 pub mod storage;
+pub mod tactics;
 pub mod updater;
 
 use fsm::AppRuntimeState;

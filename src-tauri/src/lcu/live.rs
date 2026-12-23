@@ -14,7 +14,7 @@ use crate::lcu::matches::{
     sync_and_score_live_player, LivePlayerScoredBundle, LiveRecentMatch, SgpTagCursor,
 };
 use crate::lcu::{auth_header, now_ms, GameflowPhase, LcuCredentials};
-use crate::ocr::tactics::{BuildAdvisory, LiveTeamTactics};
+use crate::tactics::{BuildAdvisory, LiveTeamTactics};
 use crate::scoring::tags::PlayerFunTag;
 use crate::scoring::AggregatedPlayerEval;
 use crate::sources::ddragon::DDragonCatalog;

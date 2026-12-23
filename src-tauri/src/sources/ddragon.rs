@@ -85,6 +85,15 @@ pub struct FrontendDDragonCatalog {
     pub items: HashMap<u32, FrontendItemMeta>,
 }
 
+/// Normalize Arena/KIWI/Ornn item variant IDs (e.g. `223089 -> 3089`).
+pub fn base_item_id(id: u32) -> u32 {
+    if id >= 10000 {
+        id % 10000
+    } else {
+        id
+    }
+}
+
 impl DDragonCatalog {
     pub fn from_parts(
         version: String,

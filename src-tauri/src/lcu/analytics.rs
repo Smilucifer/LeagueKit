@@ -6,14 +6,13 @@
 //! Zero extra network requests, zero fabrication, strictly grounded in SQLite + DDragon.
 
 use crate::lcu::matches::{queue_ids_for_filter, ScoredMatchItem};
-use crate::scoring::score_match_participants;
+use crate::scoring::{score_match_participants, REMAKE_DURATION_SEC};
 use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::HexDataSnapshot;
 use crate::storage::{MatchStorage, NormalizedMatch, NormalizedParticipant};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const REMAKE_DURATION_SEC: u32 = 300;
 const GRIEVOUS_BASE_IDS: [u32; 8] = [3123, 3033, 3165, 3916, 3075, 3076, 6609, 3011];
 const SERPENT_FANG_BASE_ID: u32 = 6695;
 const HEARTSTEEL_BASE_ID: u32 = 3084;

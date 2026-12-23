@@ -224,7 +224,7 @@ const ARCH_LETHALITY_CORE_IDS: &[u32] = &[
     6698, // 亵渎九头蛇
 ];
 
-fn arch_matches_any(arch_key: &str, preds: &[&str]) -> bool {
+pub(crate) fn arch_matches_any(arch_key: &str, preds: &[&str]) -> bool {
     let k = arch_key.trim().to_ascii_lowercase();
     preds.iter().any(|&p| {
         k == p

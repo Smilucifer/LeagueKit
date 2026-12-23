@@ -21,6 +21,8 @@ use crate::sources::ddragon::DDragonCatalog;
 use serde::{Deserialize, Serialize};
 
 pub const AGGREGATION_WINDOW: usize = 30;
+/// Single source of truth for remake/early-surrender duration cutoff (seconds).
+pub const REMAKE_DURATION_SEC: u32 = 300;
 /// Shared completed enchanter support base item IDs (used by independent SR & ARAM engines).
 pub(crate) const ENCHANTER_ITEM_BASES: &[u32] = &[
     6617, 6620, 4005, 2065, 3107, 3504, 6616, 6621, 3222, 3011, 2526, 2530, 4011, 4016,

@@ -1395,12 +1395,7 @@ pub fn compute_build_advisories(
 }
 
 fn arch_key_has_any(arch_key: &str, preds: &[&str]) -> bool {
-    let k = arch_key.trim().to_ascii_lowercase();
-    preds.iter().any(|&p| {
-        k == p
-            || k.split(['_', '-', ' ', '/'])
-                .any(|tok| tok == p)
-    })
+    crate::sources::kiwi_guides::arch_matches_any(arch_key, preds)
 }
 
 /// Returns `true` if `self_archetype_label` was already overridden by live off-meta items

@@ -9,7 +9,7 @@
 pub mod dxgi_capture;
 pub mod icon_match;
 pub mod paddle;
-pub mod tactics;
+pub use crate::tactics;
 
 use crate::lcu::now_ms;
 use crate::ocr::tactics::LiveTeamTactics;
