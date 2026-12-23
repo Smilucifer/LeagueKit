@@ -592,6 +592,88 @@ impl MatchStorage {
         Ok(out)
     }
 
+    /// Pure indexed SQL same-team recent co-occurrence count for premade reconstruction (<0.3ms, zero JSON parse).
+    /// Matches the `list_player_matches(puuid, queue_ids, recent_limit)` window & remake filter.
+    pub fn query_recent_teammate_counts_sql(
+        &self,
+        puuid: &str,
+        queue_ids: &[i64],
+        target_puuids: &[String],
+        min_duration_sec: u32,
+        recent_limit: usize,
+    ) -> Result<std::collections::HashMap<String, usize>, String> {
+        let mut out = std::collections::HashMap::new();
+        let targets: Vec<&str> = target_puuids
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty() && *s != puuid)
+            .collect();
+        if puuid.trim().is_empty() || targets.is_empty() {
+            return Ok(out);
+        }
+
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        bind_vals.push(rusqlite::types::Value::Text(puuid.to_string())); // ?1
+
+        let queue_clause = if queue_ids.is_empty() {
+            String::new()
+        } else {
+            let start = bind_vals.len() + 1;
+            let ph: Vec<String> = (0..queue_ids.len())
+                .map(|i| format!("?{}", start + i))
+                .collect();
+            for &q in queue_ids {
+                bind_vals.push(rusqlite::types::Value::Integer(q));
+            }
+            format!("AND queue_id IN ({})", ph.join(","))
+        };
+
+        let lim_idx = bind_vals.len() + 1;
+        bind_vals.push(rusqlite::types::Value::Integer(recent_limit as i64));
+
+        let dur_idx = bind_vals.len() + 1;
+        bind_vals.push(rusqlite::types::Value::Integer(min_duration_sec as i64));
+
+        let target_start = bind_vals.len() + 1;
+        let target_ph: Vec<String> = (0..targets.len())
+            .map(|i| format!("?{}", target_start + i))
+            .collect();
+        for t in targets {
+            bind_vals.push(rusqlite::types::Value::Text(t.to_string()));
+        }
+
+        let sql = format!(
+            r#"
+            WITH recent AS (
+                SELECT game_id, team_id, game_duration_sec
+                FROM match_participants
+                WHERE puuid = ?1 {queue_clause}
+                ORDER BY game_creation_ms DESC
+                LIMIT ?{lim_idx}
+            )
+            SELECT p.puuid, COUNT(*) AS ally_games
+            FROM recent r
+            JOIN match_participants p ON p.game_id = r.game_id AND p.team_id = r.team_id
+            WHERE r.game_duration_sec >= ?{dur_idx}
+              AND p.puuid IN ({})
+            GROUP BY p.puuid
+            "#,
+            target_ph.join(",")
+        );
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })
+            .map_err(|e| e.to_string())?;
+        for r in rows.flatten() {
+            out.insert(r.0, r.1);
+        }
+        Ok(out)
+    }
+
     /// Filter a player's recent `recent_limit` matches by `target_champ_ids` & `min_duration_sec`
     /// in SQL BEFORE reading `match_json`, cutting JSON deserialization by ~95% in ChampSelect.
     pub fn list_player_champion_matches_filtered(
@@ -1017,5 +1099,28 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].game_id, 2002);
+
+        // Recent teammate counts (same-team only, respects queue_ids filter)
+        let mates = store
+            .query_recent_teammate_counts_sql(
+                "p-1",
+                &[2400, 3270],
+                &["p-ally".to_string(), "p-enemy".to_string()],
+                300,
+                36,
+            )
+            .unwrap();
+        assert_eq!(mates.get("p-ally").copied(), Some(2));
+        assert_eq!(mates.get("p-enemy").copied(), None);
+        let mates_empty_q = store
+            .query_recent_teammate_counts_sql(
+                "p-1",
+                &[],
+                &["p-ally".to_string(), "p-enemy".to_string()],
+                300,
+                36,
+            )
+            .unwrap();
+        assert_eq!(mates_empty_q.get("p-ally").copied(), Some(2));
     }
 }

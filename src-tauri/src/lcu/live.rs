@@ -1558,6 +1558,55 @@ pub async fn enrich_snapshot_network(
     let blue_touched = snap.blue_team.iter().any(|c| bundles.contains_key(&c.puuid));
     let red_touched = snap.red_team.iter().any(|c| bundles.contains_key(&c.puuid));
 
+    // Backfill cached (non-bundle) teammates on touched teams from SQLite so Phase 2
+    // recomputation never wipes premade links among already-cached players (e.g. local duo).
+    let mut missing_queries: Vec<(String, Vec<String>)> = Vec::new();
+    if blue_touched {
+        let blue_puuids: Vec<String> = snap
+            .blue_team
+            .iter()
+            .filter(|c| !c.puuid.is_empty())
+            .map(|c| c.puuid.clone())
+            .collect();
+        for p in &blue_puuids {
+            if !mate_maps.contains_key(p) {
+                missing_queries.push((p.clone(), blue_puuids.clone()));
+            }
+        }
+    }
+    if red_touched {
+        let red_puuids: Vec<String> = snap
+            .red_team
+            .iter()
+            .filter(|c| !c.puuid.is_empty())
+            .map(|c| c.puuid.clone())
+            .collect();
+        for p in &red_puuids {
+            if !mate_maps.contains_key(p) {
+                missing_queries.push((p.clone(), red_puuids.clone()));
+            }
+        }
+    }
+    if !missing_queries.is_empty() {
+        let st = std::sync::Arc::clone(storage);
+        let q_ids = queue_ids_for_filter(&qf);
+        let backfilled = tokio::task::spawn_blocking(move || {
+            let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+            let mut extra: HashMap<String, HashMap<String, usize>> = HashMap::new();
+            for (p, team_puuids) in missing_queries {
+                if let Ok(m) = st.query_recent_teammate_counts_sql(&p, &q_ids, &team_puuids, 300, 36) {
+                    extra.insert(p, m);
+                }
+            }
+            extra
+        })
+        .await
+        .unwrap_or_default();
+        for (p, m) in backfilled {
+            mate_maps.entry(p).or_insert(m);
+        }
+    }
+
     for card in snap.blue_team.iter_mut().chain(snap.red_team.iter_mut()) {
         if let Some(b) = bundles.remove(&card.puuid) {
             apply_bundle(card, b, false);
@@ -1566,27 +1615,58 @@ pub async fn enrich_snapshot_network(
         }
     }
 
+    recompute_touched_premade_groups(
+        &mut snap.blue_team,
+        &mut snap.red_team,
+        &mate_maps,
+        blue_touched,
+        red_touched,
+    );
+    snap.loading_players = false;
+    snap.updated_at_ms = now_ms();
+}
+
+fn recompute_touched_premade_groups(
+    blue_team: &mut [LivePlayerCard],
+    red_team: &mut [LivePlayerCard],
+    mate_maps: &HashMap<String, HashMap<String, usize>>,
+    blue_touched: bool,
+    red_touched: bool,
+) {
     if blue_touched {
-        for c in &mut snap.blue_team {
+        for c in blue_team.iter_mut() {
             c.premade_group = None;
         }
-        let _ = assign_premade_groups(&mut snap.blue_team, &mate_maps, 1);
+        let next_gid = assign_premade_groups(blue_team, mate_maps, 1);
+        // If red was untouched, renumber any existing red premade IDs cleanly after blue's range
+        // so both teams never share the same group number (e.g. both displaying "黑1").
+        if !red_touched {
+            let mut remap: HashMap<u32, u32> = HashMap::new();
+            let mut cur = next_gid;
+            for c in red_team.iter_mut() {
+                if let Some(old_gid) = c.premade_group {
+                    let mapped = *remap.entry(old_gid).or_insert_with(|| {
+                        let g = cur;
+                        cur += 1;
+                        g
+                    });
+                    c.premade_group = Some(mapped);
+                }
+            }
+        }
     }
     if red_touched {
-        for c in &mut snap.red_team {
+        for c in red_team.iter_mut() {
             c.premade_group = None;
         }
-        let next_gid = snap
-            .blue_team
+        let next_gid = blue_team
             .iter()
             .filter_map(|c| c.premade_group)
             .max()
             .unwrap_or(0)
             + 1;
-        assign_premade_groups(&mut snap.red_team, &mate_maps, next_gid);
+        assign_premade_groups(red_team, mate_maps, next_gid);
     }
-    snap.loading_players = false;
-    snap.updated_at_ms = now_ms();
 }
 
 pub async fn poll_live_client_data(
@@ -1943,5 +2023,48 @@ mod tests {
             &dd,
         );
         assert!(g_ap_done.is_none());
+    }
+
+    #[test]
+    fn recompute_touched_premade_groups_preserves_cached_duos_and_disjoint_team_ids() {
+        let mk = |puuid: &str, premade: Option<u32>| LivePlayerCard {
+            team_id: 100,
+            cell_id: 0,
+            puuid: puuid.into(),
+            game_name: String::new(),
+            tag_line: String::new(),
+            champion_id: 0,
+            assigned_position: String::new(),
+            spell1_id: 0,
+            spell2_id: 0,
+            is_self: false,
+            is_loading: false,
+            premade_group: premade,
+            cached_ranked_tier: None,
+            player_note: None,
+            recent_wins: 0,
+            recent_losses: 0,
+            total_stored: 0,
+            evaluation: None,
+            fun_tags: Vec::new(),
+            recent_matches: Vec::new(),
+            familiar: None,
+        };
+        // Blue had cached duo (b1, b2) plus newly-synced solo (b3); Red already had premade group 1.
+        let mut blue = vec![mk("b1", Some(1)), mk("b2", Some(1)), mk("b3", None)];
+        let mut red = vec![mk("r1", Some(1)), mk("r2", Some(1))];
+        let mut mate_maps: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        // Backfilled cached b1<->b2 SQLite count = 5
+        mate_maps.insert("b1".into(), HashMap::from([("b2".into(), 5)]));
+        mate_maps.insert("b3".into(), HashMap::new());
+
+        recompute_touched_premade_groups(&mut blue, &mut red, &mate_maps, true, false);
+
+        assert_eq!(blue[0].premade_group, Some(1));
+        assert_eq!(blue[1].premade_group, Some(1));
+        assert_eq!(blue[2].premade_group, None);
+        // Untouched red group must be shifted to 2 so blue & red never collide on group 1
+        assert_eq!(red[0].premade_group, Some(2));
+        assert_eq!(red[1].premade_group, Some(2));
     }
 }
