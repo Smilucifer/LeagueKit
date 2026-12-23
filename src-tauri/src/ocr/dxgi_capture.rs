@@ -23,7 +23,10 @@ mod imp {
         D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+        DXGI_SAMPLE_DESC,
+    };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
         DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND,
@@ -100,6 +103,13 @@ mod imp {
                         let Ok(desc) = output.GetDesc() else {
                             continue;
                         };
+                        // Skip 90/180/270-degree rotated outputs where DesktopCoordinates dimensions
+                        // diverge from unrotated DuplicateOutput textures; caller falls back to GDI.
+                        if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                            && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
+                        {
+                            continue;
+                        }
                         let bounds = DesktopBounds {
                             left: desc.DesktopCoordinates.left,
                             top: desc.DesktopCoordinates.top,
@@ -175,13 +185,15 @@ mod imp {
         }
 
         fn ensure_staging(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
-            if let Some((sw, sh, ref tex)) = self.staging {
-                if sw >= w && sh >= h {
-                    return Ok(tex.clone());
-                }
-            }
-            let alloc_w = w.max(64);
-            let alloc_h = h.max(64);
+            let (prev_w, prev_h) = match self.staging {
+                Some((sw, sh, ref tex)) if sw >= w && sh >= h => return Ok(tex.clone()),
+                Some((sw, sh, _)) => (sw, sh),
+                None => (0, 0),
+            };
+            // Grow monotonically across width & height so alternating wide title-strip captures
+            // and taller icon/bonus captures never thrash D3D11 staging allocations.
+            let alloc_w = w.max(prev_w).max(64);
+            let alloc_h = h.max(prev_h).max(64);
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: alloc_w,
                 Height: alloc_h,
@@ -215,47 +227,64 @@ mod imp {
                 return Err((true, "rect moved outside duplicated output".to_string()));
             }
             unsafe {
-                // Drain at most 2 queued desktop frames non-blockingly so we always read the freshest image;
-                // on the very first frame after init, wait up to 20ms (~1 vsync) to populate `cached_frame`.
-                let timeout_ms = if self.has_cached_frame { 0 } else { 20 };
-                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-                let mut desktop_res = None;
-                match self
-                    .dupl
-                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
-                {
-                    Ok(()) => {
-                        let copy_res = if let Some(res) = desktop_res {
-                            match res.cast::<ID3D11Texture2D>() {
-                                Ok(src_tex) => {
-                                    self.context.CopyResource(&self.cached_frame, &src_tex);
-                                    self.has_cached_frame = true;
-                                    Ok(())
-                                }
-                                Err(e) => Err((false, format!("cast ID3D11Texture2D failed: {e}"))),
-                            }
-                        } else {
-                            Err((false, "AcquireNextFrame returned empty resource".to_string()))
-                        };
-                        let _ = self.dupl.ReleaseFrame();
-                        copy_res?;
-                    }
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        if !self.has_cached_frame {
-                            return Err((false, "DXGI initial frame timeout".to_string()));
-                        }
-                        // Desktop unchanged since previous frame -> reuse `cached_frame`!
-                    }
-                    Err(e)
-                        if e.code() == DXGI_ERROR_ACCESS_LOST
-                            || e.code() == DXGI_ERROR_SESSION_DISCONNECTED
-                            || e.code() == DXGI_ERROR_INVALID_CALL =>
+                // Drain up to 4 queued desktop frames non-blockingly so we always read the freshest
+                // desktop image and never latch a pointer-only / blank initial frame (`LastPresentTime == 0`).
+                for attempt in 0..4u32 {
+                    let timeout_ms = if !self.has_cached_frame && attempt == 0 {
+                        20
+                    } else {
+                        0
+                    };
+                    let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                    let mut desktop_res = None;
+                    match self
+                        .dupl
+                        .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
                     {
-                        return Err((true, format!("DXGI access lost: {e}")));
+                        Ok(()) => {
+                            let copy_res = if frame_info.LastPresentTime != 0 {
+                                if let Some(res) = desktop_res.take() {
+                                    match res.cast::<ID3D11Texture2D>() {
+                                        Ok(src_tex) => {
+                                            self.context.CopyResource(&self.cached_frame, &src_tex);
+                                            self.has_cached_frame = true;
+                                            Ok(())
+                                        }
+                                        Err(e) => {
+                                            Err((false, format!("cast ID3D11Texture2D failed: {e}")))
+                                        }
+                                    }
+                                } else {
+                                    Err((false, "AcquireNextFrame returned empty resource".to_string()))
+                                }
+                            } else {
+                                // Pointer-only / metadata frame with no new desktop image; drop resource and continue draining
+                                drop(desktop_res);
+                                Ok(())
+                            };
+                            let _ = self.dupl.ReleaseFrame();
+                            copy_res?;
+                        }
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                            break;
+                        }
+                        Err(e)
+                            if e.code() == DXGI_ERROR_ACCESS_LOST
+                                || e.code() == DXGI_ERROR_SESSION_DISCONNECTED
+                                || e.code() == DXGI_ERROR_INVALID_CALL =>
+                        {
+                            return Err((true, format!("DXGI access lost: {e}")));
+                        }
+                        Err(e) => {
+                            return Err((true, format!("AcquireNextFrame failed: {e}")));
+                        }
                     }
-                    Err(e) => {
-                        return Err((true, format!("AcquireNextFrame failed: {e}")));
-                    }
+                }
+                if !self.has_cached_frame {
+                    return Err((
+                        false,
+                        "DXGI initial frame has no desktop present yet".to_string(),
+                    ));
                 }
 
                 let rel_x = (rect.x - self.bounds.left).max(0) as u32;
@@ -295,16 +324,21 @@ mod imp {
                 let hu = h as usize;
                 let row_bytes = wu * 4;
                 let pitch = mapped.RowPitch as usize;
-                let mut out = vec![0u8; row_bytes * hu];
+                if mapped.pData.is_null() || pitch < row_bytes {
+                    self.context.Unmap(&staging, 0);
+                    return Err((
+                        true,
+                        format!("D3D11 Map(staging) returned invalid pitch ({pitch} < {row_bytes})"),
+                    ));
+                }
 
-                if !mapped.pData.is_null() && pitch >= row_bytes {
-                    let src_base = mapped.pData as *const u8;
-                    for row in 0..hu {
-                        let src_slice =
-                            std::slice::from_raw_parts(src_base.add(row * pitch), row_bytes);
-                        let dst_start = row * row_bytes;
-                        out[dst_start..dst_start + row_bytes].copy_from_slice(src_slice);
-                    }
+                let mut out = vec![0u8; row_bytes * hu];
+                let src_base = mapped.pData as *const u8;
+                for row in 0..hu {
+                    let src_slice =
+                        std::slice::from_raw_parts(src_base.add(row * pitch), row_bytes);
+                    let dst_start = row * row_bytes;
+                    out[dst_start..dst_start + row_bytes].copy_from_slice(src_slice);
                 }
                 self.context.Unmap(&staging, 0);
 

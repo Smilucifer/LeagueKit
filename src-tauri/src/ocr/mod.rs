@@ -1320,12 +1320,14 @@ pub fn run_native_augment_ocr(
 pub struct StripFingerprint {
     pub card_count: u8,
     cells: [u8; 128],
+    glyph_band: [u8; 128],
 }
 
 impl StripFingerprint {
     pub fn from_crops(crops: &[BgraImage]) -> Self {
         let count = crops.len().min(4);
         let mut cells = [0u8; 128];
+        let mut glyph_band = [0u8; 128];
         for (slot_idx, img) in crops.iter().take(count).enumerate() {
             if img.width < 8 || img.height < 4 || img.data.len() < img.width * img.height * 4 {
                 continue;
@@ -1363,10 +1365,42 @@ impl StripFingerprint {
                     cells[base + gy * 8 + gx] = sum.checked_div(cnt).unwrap_or(0) as u8;
                 }
             }
+
+            // High-resolution 16x2 glyph-band grid strictly over the centered title text rows
+            // (`x = 10%..90%`, `y = 22%..82%`) so single-card 2-char / 4-char rerolls reliably
+            // flip multiple cell deltas even when surrounding card backgrounds stay identical.
+            let gx0 = (img.width * 10 / 100).min(img.width / 4);
+            let gw = img.width.saturating_sub(gx0 * 2).max(1);
+            let gy0 = (img.height * 22 / 100).min(img.height / 3);
+            let gy1_end = (img.height * 82 / 100).max(gy0 + 2).min(img.height);
+            let gh = gy1_end.saturating_sub(gy0).max(1);
+            for gy in 0..2usize {
+                let y0 = gy0 + (gy * gh) / 2;
+                let y1 = (gy0 + ((gy + 1) * gh) / 2).max(y0 + 1).min(img.height);
+                for gx in 0..16usize {
+                    let x0 = gx0 + (gx * gw) / 16;
+                    let x1 = (gx0 + ((gx + 1) * gw) / 16).max(x0 + 1).min(img.width);
+                    let mut sum = 0u32;
+                    let mut cnt = 0u32;
+                    for y in y0..y1 {
+                        let row_off = y * img.width * 4;
+                        for x in x0..x1 {
+                            let idx = row_off + x * 4;
+                            let b = img.data[idx] as u32;
+                            let g = img.data[idx + 1] as u32;
+                            let r = img.data[idx + 2] as u32;
+                            sum += (r * 77 + g * 150 + b * 29) >> 8;
+                            cnt += 1;
+                        }
+                    }
+                    glyph_band[base + gy * 16 + gx] = sum.checked_div(cnt).unwrap_or(0) as u8;
+                }
+            }
         }
         Self {
             card_count: count as u8,
             cells,
+            glyph_band,
         }
     }
 
@@ -1374,18 +1408,36 @@ impl StripFingerprint {
         if self.card_count == 0 || self.card_count != other.card_count {
             return false;
         }
-        let n = (self.card_count as usize).min(4) * 32;
-        let mut total_diff = 0u32;
-        let mut strong_outliers = 0u32;
-        for i in 0..n {
-            let d = self.cells[i].abs_diff(other.cells[i]) as u32;
-            total_diff += d;
-            if d > 18 {
-                strong_outliers += 1;
+        let count = (self.card_count as usize).min(4);
+        // Evaluate EACH card slot independently so a single-card reroll is never diluted by
+        // 2-3 unchanged neighbor cards.
+        for slot in 0..count {
+            let base = slot * 32;
+            let mut coarse_diff = 0u32;
+            let mut coarse_outliers = 0u32;
+            let mut band_diff = 0u32;
+            let mut band_outliers = 0u32;
+            for i in base..(base + 32) {
+                let dc = self.cells[i].abs_diff(other.cells[i]) as u32;
+                coarse_diff += dc;
+                if dc > 14 {
+                    coarse_outliers += 1;
+                }
+                let db = self.glyph_band[i].abs_diff(other.glyph_band[i]) as u32;
+                band_diff += db;
+                if db > 14 {
+                    band_outliers += 1;
+                }
+            }
+            if coarse_diff > 32 * 4
+                || coarse_outliers > 1
+                || band_diff > 32 * 5
+                || band_outliers > 2
+            {
+                return false;
             }
         }
-        // Mean abs luma diff <= 5 AND at most 4 outlier cells -> tolerates shimmer, catches any reroll/close
-        total_diff <= (n as u32) * 5 && strong_outliers <= 4
+        true
     }
 
     pub fn to_u64_sig(&self) -> u64 {
@@ -1394,6 +1446,10 @@ impl StripFingerprint {
         for &c in &self.cells[..n] {
             // Coarse 4-bit quantization so slight glow jitter keeps the u64 sig stable
             hash ^= (c & 0xF0) as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for &g in &self.glyph_band[..n] {
+            hash ^= (g & 0xF0) as u64;
             hash = hash.wrapping_mul(0x100000001b3);
         }
         if hash == 0 { 1 } else { hash }
@@ -1657,7 +1713,9 @@ pub fn run_native_augment_ocr_ex(
                             bonus_cache.as_deref_mut(),
                             slot_matched_ids.get(slot_idx).copied().flatten(),
                         ) {
-                            cache.insert((slot_idx, aug_id), txt.clone());
+                            if !txt.trim().is_empty() {
+                                cache.insert((slot_idx, aug_id), txt.clone());
+                            }
                         }
                     }
                 }
@@ -2480,6 +2538,38 @@ mod tests {
 
         assert!(fp_a.is_similar_to(&fp_shimmer));
         assert!(!fp_a.is_similar_to(&fp_reroll));
+
+        // Realistic same-length 2-char Chinese reroll on a dark card (identical background,
+        // only ~44px centered white glyph strokes change on card 1 while cards 0 & 2 are unchanged)
+        let mk_2char = |pattern_b: bool| -> BgraImage {
+            let w = 268usize;
+            let h = 44usize;
+            let mut data = vec![14u8; w * h * 4];
+            for y in 14..32 {
+                for x in 112..156 {
+                    let draw = if !pattern_b {
+                        (x % 7 == 0) || (y == 18) || (y == 27)
+                    } else {
+                        ((x + y) % 5 == 0) || (x == 124) || (x == 142)
+                    };
+                    if draw {
+                        let i = (y * w + x) * 4;
+                        data[i] = 235;
+                        data[i + 1] = 235;
+                        data[i + 2] = 235;
+                        data[i + 3] = 255;
+                    }
+                }
+            }
+            BgraImage { width: w, height: h, data }
+        };
+        let same_len_a = vec![mk_2char(false), mk_2char(false), mk_2char(false)];
+        let same_len_reroll = vec![mk_2char(false), mk_2char(true), mk_2char(false)];
+        assert!(
+            !StripFingerprint::from_crops(&same_len_a)
+                .is_similar_to(&StripFingerprint::from_crops(&same_len_reroll)),
+            "2-char single-card reroll on identical dark background must NOT falsely skip OCR"
+        );
     }
 
     #[test]
