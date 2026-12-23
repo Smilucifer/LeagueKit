@@ -926,26 +926,28 @@ pub fn rule_matches_augment(rule: &SpecialBuildRule, meta: &AugmentCatalogItem) 
     {
         return true;
     }
-    let non_empty_tips: Vec<&str> = rule
-        .tooltip_all_keywords
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !non_empty_tips.is_empty() {
-        let combined = format!("{} {}", meta.name, meta.tooltip);
-        let all_hit = non_empty_tips.iter().all(|&k| {
-            if k == "攻击" {
-                combined.contains("攻击") || combined.contains("普攻")
-            } else {
-                combined.contains(k)
-            }
-        });
-        if all_hit {
-            return true;
+    let mut has_any_tip = false;
+    let mut all_hit = true;
+    for raw in &rule.tooltip_all_keywords {
+        let k = raw.trim();
+        if k.is_empty() {
+            continue;
+        }
+        has_any_tip = true;
+        let hit = if k == "攻击" {
+            meta.name.contains("攻击")
+                || meta.tooltip.contains("攻击")
+                || meta.name.contains("普攻")
+                || meta.tooltip.contains("普攻")
+        } else {
+            meta.name.contains(k) || meta.tooltip.contains(k)
+        };
+        if !hit {
+            all_hit = false;
+            break;
         }
     }
-    false
+    has_any_tip && all_hit
 }
 
 /// Context-aware evaluation of a single augment card against live team tactics, own build,
@@ -1542,7 +1544,7 @@ pub fn compute_build_advisories_with_audit(
         }
         if let Some((aid, aug_name)) = matched_aug {
             covered_aug_ids.insert(aid);
-            let (satisfied, title) = if rule.recommended_item_ids == vec![1031] {
+            let (satisfied, title) = if rule.recommended_item_ids == [1031] {
                 let cv_count = owned_item_ids
                     .iter()
                     .filter(|&&id| id % 10000 == 1031)
@@ -2051,56 +2053,43 @@ pub fn compute_build_advisories_with_audit(
         "enemy_items".to_string()
     };
 
-    let completed_items = owned_item_ids
-        .iter()
-        .filter(|&&id| {
-            ddragon
-                .get_item(id)
-                .map(|it| it.gold_total >= 2200)
-                .unwrap_or(false)
-        })
-        .count();
-
-    let has_armor_pen = owned_item_ids.iter().any(|&id| {
-        ddragon
-            .get_item(id)
-            .map(|it| it.has_pct_armor_pen)
-            .unwrap_or(false)
-    });
-    let has_magic_pen = owned_item_ids.iter().any(|&id| {
-        ddragon
-            .get_item(id)
-            .map(|it| it.has_pct_magic_pen)
-            .unwrap_or(false)
-    });
-    let has_gw = owned_item_ids.iter().any(|&id| {
-        ddragon
-            .get_item(id)
-            .map(|it| it.has_grievous_wounds)
-            .unwrap_or(false)
-    });
-    let has_mr_def = owned_item_ids.iter().any(|&id| {
-        ddragon
-            .get_item(id)
-            .map(|it| it.gold_total >= 2200 && it.mr >= 40.0)
-            .unwrap_or(false)
-    });
-    let has_armor_def = owned_item_ids.iter().any(|&id| {
-        ddragon
-            .get_item(id)
-            .map(|it| it.gold_total >= 2200 && it.armor >= 40.0)
-            .unwrap_or(false)
-    });
-    let has_tenacity_or_cc_def = owned_item_ids.iter().any(|&id| {
+    // Single-pass owned item summary (replaces 7 separate owned_item_ids iterations & DDragon lookups)
+    let mut completed_items = 0usize;
+    let mut has_armor_pen = false;
+    let mut has_magic_pen = false;
+    let mut has_gw = false;
+    let mut has_mr_def = false;
+    let mut has_armor_def = false;
+    let mut has_tenacity_or_cc_def = false;
+    for &id in owned_item_ids {
         let base = id % 10000;
-        base == 3111
-            || base == 3102
-            || base == 3139
-            || ddragon
-                .get_item(id)
-                .map(|it| it.has_tenacity_or_qss)
-                .unwrap_or(false)
-    });
+        if base == 3111 || base == 3102 || base == 3139 {
+            has_tenacity_or_cc_def = true;
+        }
+        if let Some(it) = ddragon.get_item(id) {
+            if it.gold_total >= 2200 {
+                completed_items += 1;
+                if it.mr >= 40.0 {
+                    has_mr_def = true;
+                }
+                if it.armor >= 40.0 {
+                    has_armor_def = true;
+                }
+            }
+            if it.has_pct_armor_pen {
+                has_armor_pen = true;
+            }
+            if it.has_pct_magic_pen {
+                has_magic_pen = true;
+            }
+            if it.has_grievous_wounds {
+                has_gw = true;
+            }
+            if it.has_tenacity_or_qss {
+                has_tenacity_or_cc_def = true;
+            }
+        }
+    }
 
     // 3. Real-Time Penetration Counter-Build (triggers immediately when enemies stack Armor/MR, or mid-game vs 2+ frontline)
     let enemy_frontline = t.enemy_tanks + t.enemy_bruisers;

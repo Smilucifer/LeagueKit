@@ -492,21 +492,6 @@ mod platform {
         }
     }
 
-    unsafe fn is_combo_down(target: Option<(u32, u32)>, active_mods: u32) -> bool {
-        let Some((mods, target_vk)) = target else {
-            return false;
-        };
-        if (GetAsyncKeyState(target_vk as i32) as u16 & 0x8000) == 0 {
-            return false;
-        }
-        let want_mods = mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT);
-        if want_mods == 0 && (0x70..=0x7B).contains(&target_vk) {
-            (active_mods & (MOD_ALT | MOD_CONTROL)) == 0
-        } else {
-            want_mods == active_mods
-        }
-    }
-
     pub struct HotkeyManager {
         thread_id: u32,
         cmd_queue: Arc<Mutex<Vec<WorkerCmd>>>,
@@ -531,6 +516,11 @@ mod platform {
             let _ = std::thread::Builder::new()
                 .name("leaguekit-hotkeys".to_string())
                 .spawn(move || unsafe {
+                    // Lower priority to BELOW_NORMAL so LoL's render thread is never preempted by key polling
+                    let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    );
                     let mut dummy: MSG = std::mem::zeroed();
                     PeekMessageW(&mut dummy, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
                     let tid = GetCurrentThreadId();
@@ -558,8 +548,8 @@ mod platform {
                         *guard = init_status;
                     }
 
-                    // Engine 3: 30ms WM_TIMER + GetAsyncKeyState rising-edge detector (immune to DirectInput / ACE filtering)
-                    let poll_timer_id = SetTimer(sink_hwnd, ID_POLL_TIMER, 30, None);
+                    // Engine 3: 70ms WM_TIMER + GetAsyncKeyState rising-edge detector (immune to DirectInput / ACE filtering)
+                    let poll_timer_id = SetTimer(sink_hwnd, ID_POLL_TIMER, 70, None);
 
                     let _ = tid_tx.send(tid);
 
@@ -580,27 +570,54 @@ mod platform {
                             }
                         } else if msg.message == WM_INPUT {
                             if let Some(vk) = extract_raw_keydown_vk(msg.lParam) {
-                                let mods = current_modifier_mask();
-                                let now = Instant::now();
-                                let act = if matches_combo(target_ocr, vk, mods) {
-                                    Some(HotkeyAction::TriggerOcr)
-                                } else if matches_combo(target_side, vk, mods) {
-                                    Some(HotkeyAction::ToggleSideOverlays)
-                                } else {
-                                    None
-                                };
-                                if let Some(a) = act {
-                                    if dedup.allow(a, now) {
-                                        tracing::info!("Hotkey fired via WM_INPUT: {:?}", a);
-                                        let _ = action_tx.send(a);
+                                // Fast-path reject: skip 3x GetAsyncKeyState modifier syscalls on every Q/W/E/R/D/F keypress!
+                                let vk_matches_any = target_ocr.is_some_and(|(_, tvk)| tvk == vk)
+                                    || target_side.is_some_and(|(_, tvk)| tvk == vk);
+                                if vk_matches_any {
+                                    let mods = current_modifier_mask();
+                                    let now = Instant::now();
+                                    let act = if matches_combo(target_ocr, vk, mods) {
+                                        Some(HotkeyAction::TriggerOcr)
+                                    } else if matches_combo(target_side, vk, mods) {
+                                        Some(HotkeyAction::ToggleSideOverlays)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(a) = act {
+                                        if dedup.allow(a, now) {
+                                            tracing::info!("Hotkey fired via WM_INPUT: {:?}", a);
+                                            let _ = action_tx.send(a);
+                                        }
                                     }
                                 }
                             }
                             DispatchMessageW(&msg);
                         } else if msg.message == WM_TIMER {
-                            let mods = current_modifier_mask();
-                            let ocr_down = is_combo_down(target_ocr, mods);
-                            let side_down = is_combo_down(target_side, mods);
+                            if target_ocr.is_none() && target_side.is_none() {
+                                prev_ocr_down = false;
+                                prev_side_down = false;
+                                continue;
+                            }
+                            // Check target VKs first; only query modifier keys if a target key is actually held!
+                            let ocr_vk_down = target_ocr
+                                .is_some_and(|(_, tvk)| (GetAsyncKeyState(tvk as i32) as u16 & 0x8000) != 0);
+                            let side_vk_down = target_side
+                                .is_some_and(|(_, tvk)| (GetAsyncKeyState(tvk as i32) as u16 & 0x8000) != 0);
+                            let (ocr_down, side_down) = if ocr_vk_down || side_vk_down {
+                                let mods = current_modifier_mask();
+                                (
+                                    ocr_vk_down
+                                        && target_ocr.is_some_and(|(_, tvk)| {
+                                            matches_combo(target_ocr, tvk, mods)
+                                        }),
+                                    side_vk_down
+                                        && target_side.is_some_and(|(_, tvk)| {
+                                            matches_combo(target_side, tvk, mods)
+                                        }),
+                                )
+                            } else {
+                                (false, false)
+                            };
                             let now = Instant::now();
                             if ocr_down && !prev_ocr_down && dedup.allow(HotkeyAction::TriggerOcr, now) {
                                 tracing::info!("Hotkey fired via WM_TIMER GetAsyncKeyState: TriggerOcr");

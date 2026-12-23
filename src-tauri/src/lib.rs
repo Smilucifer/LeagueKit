@@ -615,7 +615,7 @@ async fn get_hero_build_detail(
     if force && champion_id > 0 {
         state.0.refresh_live_client_advisories(&app).await;
     }
-    Ok(detail)
+    Ok((*detail).clone())
 }
 
 #[tauri::command]
@@ -700,7 +700,7 @@ async fn trigger_augment_ocr(
             None,
             &ctx.hex_data,
             ctx.hero_id,
-            ctx.hero_build.as_ref(),
+            ctx.hero_build.as_deref(),
             &ctx.owned_items,
             ctx.tactics.as_ref(),
             &ctx.special_rules,

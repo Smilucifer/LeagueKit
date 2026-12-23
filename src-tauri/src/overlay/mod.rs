@@ -548,17 +548,27 @@ pub fn primary_monitor_rect(app: &AppHandle) -> ScreenRect {
 }
 
 #[cfg(windows)]
-fn find_window_client_rect_by_class(class: &str, min_w: i32, min_h: i32) -> Option<ScreenRect> {
+const RIOT_WINDOW_CLASS_W: &[u16] = &[
+    b'R' as u16, b'i' as u16, b'o' as u16, b't' as u16, b'W' as u16, b'i' as u16, b'n' as u16,
+    b'd' as u16, b'o' as u16, b'w' as u16, b'C' as u16, b'l' as u16, b'a' as u16, b's' as u16,
+    b's' as u16, 0,
+];
+
+#[cfg(windows)]
+const RCLIENT_CLASS_W: &[u16] = &[
+    b'R' as u16, b'C' as u16, b'L' as u16, b'I' as u16, b'E' as u16, b'N' as u16, b'T' as u16, 0,
+];
+
+#[cfg(windows)]
+fn find_window_client_rect_by_class_w(class_w: &[u16], min_w: i32, min_h: i32) -> Option<ScreenRect> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetClientRect, IsIconic, IsWindowVisible,
     };
 
-    let mut class_name: Vec<u16> = class.encode_utf16().collect();
-    class_name.push(0);
     unsafe {
-        let hwnd = FindWindowW(class_name.as_ptr(), std::ptr::null());
+        let hwnd = FindWindowW(class_w.as_ptr(), std::ptr::null());
         if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
             return None;
         }
@@ -587,7 +597,7 @@ fn find_window_client_rect_by_class(class: &str, min_w: i32, min_h: i32) -> Opti
 /// Strictly match Riot game window by Win32 class name RiotWindowClass (never by window title).
 #[cfg(windows)]
 pub fn find_riot_game_client_rect() -> Option<ScreenRect> {
-    find_window_client_rect_by_class("RiotWindowClass", 640, 480)
+    find_window_client_rect_by_class_w(RIOT_WINDOW_CLASS_W, 640, 480)
 }
 
 #[cfg(not(windows))]
@@ -598,7 +608,7 @@ pub fn find_riot_game_client_rect() -> Option<ScreenRect> {
 /// Match League Client (ChampSelect) window by Win32 class name RCLIENT (never by window title).
 #[cfg(windows)]
 pub fn find_riot_lobby_client_rect() -> Option<ScreenRect> {
-    find_window_client_rect_by_class("RCLIENT", 800, 500)
+    find_window_client_rect_by_class_w(RCLIENT_CLASS_W, 800, 500)
 }
 
 #[cfg(not(windows))]

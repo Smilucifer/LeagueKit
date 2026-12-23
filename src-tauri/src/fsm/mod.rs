@@ -52,6 +52,63 @@ pub struct MatchesAutoSyncedEvent {
 
 type PersonalAugmentCacheEntry = (String, u64, HashMap<u32, (u32, u32)>);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DerivedLiveCacheKey {
+    hero_id: i64,
+    has_build: bool,
+    owned_item_ids: Vec<u32>,
+    picked_augments: Vec<u32>,
+    is_dead: bool,
+    layout_ver: u64,
+    time_bucket: u8,
+    players_hash: u64,
+}
+
+struct DerivedLiveCache {
+    key: DerivedLiveCacheKey,
+    tactics: Option<ocr::tactics::LiveTeamTactics>,
+    advisories: Vec<ocr::tactics::BuildAdvisory>,
+    active_archetype_key: Option<String>,
+    archetype_switch_notice: Option<String>,
+}
+
+fn hash_players_structural(players: &[live::LiveClientPlayerState]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (players.len() as u64);
+    let mix = |acc: &mut u64, v: u64| {
+        *acc ^= v;
+        *acc = acc.wrapping_mul(0x100000001b3);
+    };
+    for p in players {
+        for &b in p.champion_name.as_bytes() {
+            mix(&mut h, b as u64);
+        }
+        for &b in p.team.as_bytes() {
+            mix(&mut h, b as u64);
+        }
+        mix(&mut h, p.level as u64);
+        mix(&mut h, p.is_dead as u64);
+        mix(&mut h, p.kills as u64);
+        mix(&mut h, p.deaths as u64);
+        mix(&mut h, p.assists as u64);
+        for &iid in &p.item_ids {
+            mix(&mut h, iid as u64);
+        }
+    }
+    h
+}
+
+fn advisory_time_bucket(game_time: f64) -> u8 {
+    if game_time < 240.0 {
+        0
+    } else if game_time < 360.0 {
+        1
+    } else if game_time < 480.0 {
+        2
+    } else {
+        3
+    }
+}
+
 pub struct AppRuntimeState {
     pub connection: RwLock<ConnectionSnapshot>,
     pub lcu_creds: RwLock<Option<LcuCredentials>>,
@@ -67,7 +124,9 @@ pub struct AppRuntimeState {
     pub ddragon: RwLock<Arc<DDragonCatalog>>,
     pub hex_data: RwLock<Arc<HexDataSnapshot>>,
     pub patch_notes: RwLock<Arc<PatchNotesSnapshot>>,
-    pub hero_builds: RwLock<HashMap<i64, HexHeroBuildDetail>>,
+    pub hero_builds: RwLock<HashMap<i64, Arc<HexHeroBuildDetail>>>,
+    pub hero_build_inflight: RwLock<std::collections::HashSet<i64>>,
+    derived_live_cache: RwLock<Option<DerivedLiveCache>>,
     pub live_game: RwLock<LiveGameSnapshot>,
     pub live_client: RwLock<LiveClientSnapshot>,
     pub last_emitted_live_client: RwLock<LiveClientSnapshot>,
@@ -131,6 +190,8 @@ impl AppRuntimeState {
             hex_data: RwLock::new(Arc::new(HexDataSnapshot::default())),
             patch_notes: RwLock::new(Arc::new(PatchNotesSnapshot::default())),
             hero_builds: RwLock::new(HashMap::new()),
+            hero_build_inflight: RwLock::new(std::collections::HashSet::new()),
+            derived_live_cache: RwLock::new(None),
             live_game: RwLock::new(LiveGameSnapshot::default()),
             live_client: RwLock::new(LiveClientSnapshot::default()),
             last_emitted_live_client: RwLock::new(LiveClientSnapshot::default()),
@@ -165,7 +226,16 @@ impl AppRuntimeState {
 
     pub async fn resolve_lcu_creds(&self) -> Option<LcuCredentials> {
         let existing = self.lcu_creds.read().await.clone();
-        existing.or_else(lcu::discover_credentials)
+        if let Some(c) = existing {
+            return Some(c);
+        }
+        tokio::task::spawn_blocking(|| {
+            let _prio = ocr::BgThreadPriorityGuard::enter();
+            lcu::discover_credentials()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn ensure_hero_build(
@@ -173,9 +243,9 @@ impl AppRuntimeState {
         app: &AppHandle,
         champion_id: i64,
         force_refresh: bool,
-    ) -> HexHeroBuildDetail {
+    ) -> Arc<HexHeroBuildDetail> {
         if champion_id <= 0 {
-            return HexHeroBuildDetail::default();
+            return Arc::new(HexHeroBuildDetail::default());
         }
         let has_payload = |b: &HexHeroBuildDetail| {
             !b.augments.is_empty()
@@ -188,11 +258,25 @@ impl AppRuntimeState {
         if !force_refresh {
             if let Some(cached) = self.hero_builds.read().await.get(&champion_id).cloned() {
                 if has_payload(&cached) {
-                    emit_hero_build_targeted(app, &cached);
+                    emit_hero_build_targeted(app, &*cached);
                     return cached;
                 }
             }
+            // Singleflight dedup: if another task is already fetching this hero, avoid racing duplicate HTTP/disk fetches
+            let inserted = self.hero_build_inflight.write().await.insert(champion_id);
+            if !inserted {
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                if let Some(cached) = self.hero_builds.read().await.get(&champion_id).cloned() {
+                    if has_payload(&cached) {
+                        return cached;
+                    }
+                }
+                return Arc::new(HexHeroBuildDetail::default());
+            }
+        } else {
+            self.hero_build_inflight.write().await.insert(champion_id);
         }
+
         let (mut fetched, high_elo) = tokio::join!(
             hex101::load_or_fetch_hero_build(&self.hex_http, champion_id, force_refresh),
             crate::sources::aramkit::load_or_fetch_hero_high_elo(
@@ -202,15 +286,17 @@ impl AppRuntimeState {
             )
         );
         crate::sources::kiwi_guides::enrich_hero_build(&mut fetched, high_elo.as_ref());
+        let arc_fetched = Arc::new(fetched);
         // Only cache non-empty hero build responses so transient failures retry cleanly
-        if has_payload(&fetched) {
+        if has_payload(&arc_fetched) {
             {
                 let mut guard = self.hero_builds.write().await;
-                guard.insert(champion_id, fetched.clone());
+                guard.insert(champion_id, Arc::clone(&arc_fetched));
             }
-            emit_hero_build_targeted(app, &fetched);
+            emit_hero_build_targeted(app, &*arc_fetched);
         }
-        fetched
+        self.hero_build_inflight.write().await.remove(&champion_id);
+        arc_fetched
     }
 
     pub async fn current_augment_round(&self) -> u8 {
@@ -222,6 +308,8 @@ impl AppRuntimeState {
 
     /// Single source of truth for enriching a `LiveClientSnapshot` with tactics, build advisories,
     /// recipe-aware next item goal, picked augments, and current augment round.
+    /// Memoizes heavy tactics/archetype/advisory computation by structural state signature so static
+    /// 1s ticks skip `analyze_live_team_tactics` & `compute_build_advisories_with_audit` completely.
     pub async fn enrich_live_client_derived(
         &self,
         lc: &mut LiveClientSnapshot,
@@ -229,73 +317,116 @@ impl AppRuntimeState {
         hero_build: Option<&HexHeroBuildDetail>,
     ) {
         let ddragon = Arc::clone(&*self.ddragon.read().await);
-        let hex_data = Arc::clone(&*self.hex_data.read().await);
-        let (rules, disabled_groups) = {
-            let layout = self.layout.read().await;
-            (
-                layout.effective_special_build_rules(),
-                layout.disabled_tactical_rule_groups.clone(),
-            )
-        };
         let picked = self.picked_augments.read().await.clone();
         let manual = *self.manual_round.read().await;
         let completed = self.auto_detect.read().await.rounds_completed;
-
-        let mut tactics = ocr::tactics::analyze_live_team_tactics(
-            &lc.players,
-            &lc.active_riot_id,
-            hero_id,
-            &lc.active_champion_name,
-            &lc.owned_item_ids,
-            &ddragon,
-        );
+        let layout_ver = self.layout_version.load(Ordering::Relaxed);
         let effective_build = hero_build.filter(|b| b.champion_id == hero_id);
-        let archetype_decision = effective_build.and_then(|b| {
-            crate::sources::kiwi_guides::resolve_active_archetype(
-                b,
-                &lc.owned_item_ids,
-                &picked,
-                &ddragon,
-            )
-        });
-        if let Some(ref mut t) = tactics {
-            if let Some(ref dec) = archetype_decision {
-                // Single source of truth: align tactics & top-bar label with the active high-Elo
-                // archetype in BOTH default and pivoted states, while still respecting explicit
-                // off-meta live item overrides (e.g. Heartsteel Tank Katarina when no tank archetype exists).
-                let should_sync_tactics = dec.switched
-                    || !ocr::tactics::is_live_item_overridden_label(&t.self_archetype_label);
-                if should_sync_tactics {
-                    let core_items: &[u32] = effective_build
-                        .and_then(|b| b.build_archetypes.iter().find(|a| a.key == dec.key))
-                        .and_then(|a| a.core.first())
-                        .map(|r| r.item_ids.as_slice())
-                        .unwrap_or(&[]);
-                    ocr::tactics::apply_pivoted_archetype_to_tactics(
-                        t,
-                        &dec.key,
-                        Some(&dec.label),
-                        core_items,
-                        &ddragon,
-                    );
+
+        let cache_key = DerivedLiveCacheKey {
+            hero_id,
+            has_build: effective_build.is_some(),
+            owned_item_ids: lc.owned_item_ids.clone(),
+            picked_augments: picked.clone(),
+            is_dead: lc.is_dead,
+            layout_ver,
+            time_bucket: advisory_time_bucket(lc.game_time),
+            players_hash: hash_players_structural(&lc.players),
+        };
+
+        let cached_hit = {
+            let guard = self.derived_live_cache.read().await;
+            guard.as_ref().and_then(|c| {
+                if c.key == cache_key {
+                    Some((
+                        c.tactics.clone(),
+                        c.advisories.clone(),
+                        c.active_archetype_key.clone(),
+                        c.archetype_switch_notice.clone(),
+                    ))
+                } else {
+                    None
                 }
-            }
-            ocr::tactics::apply_stat_conversion_augments_to_tactics(t, &picked);
-        }
-        let raw_advisories = ocr::tactics::compute_build_advisories_with_audit(
-            tactics.as_ref(),
-            &lc.owned_item_ids,
-            &picked,
-            &rules,
-            &hex_data,
-            &ddragon,
-            lc.game_time,
-            lc.is_dead,
-        );
-        let advisories =
-            ocr::tactics::filter_advisories_by_disabled_groups(raw_advisories, &disabled_groups);
-        let active_archetype_key = archetype_decision.as_ref().map(|d| d.key.clone());
-        let archetype_switch_notice = archetype_decision.and_then(|d| d.notice);
+            })
+        };
+
+        let (tactics, advisories, active_archetype_key, archetype_switch_notice) =
+            if let Some(hit) = cached_hit {
+                hit
+            } else {
+                let hex_data = Arc::clone(&*self.hex_data.read().await);
+                let (rules, disabled_groups) = {
+                    let layout = self.layout.read().await;
+                    (
+                        layout.effective_special_build_rules(),
+                        layout.disabled_tactical_rule_groups.clone(),
+                    )
+                };
+                let mut tactics = ocr::tactics::analyze_live_team_tactics(
+                    &lc.players,
+                    &lc.active_riot_id,
+                    hero_id,
+                    &lc.active_champion_name,
+                    &lc.owned_item_ids,
+                    &ddragon,
+                );
+                let archetype_decision = effective_build.and_then(|b| {
+                    crate::sources::kiwi_guides::resolve_active_archetype(
+                        b,
+                        &lc.owned_item_ids,
+                        &picked,
+                        &ddragon,
+                    )
+                });
+                if let Some(ref mut t) = tactics {
+                    if let Some(ref dec) = archetype_decision {
+                        let should_sync_tactics = dec.switched
+                            || !ocr::tactics::is_live_item_overridden_label(&t.self_archetype_label);
+                        if should_sync_tactics {
+                            let core_items: &[u32] = effective_build
+                                .and_then(|b| b.build_archetypes.iter().find(|a| a.key == dec.key))
+                                .and_then(|a| a.core.first())
+                                .map(|r| r.item_ids.as_slice())
+                                .unwrap_or(&[]);
+                            ocr::tactics::apply_pivoted_archetype_to_tactics(
+                                t,
+                                &dec.key,
+                                Some(&dec.label),
+                                core_items,
+                                &ddragon,
+                            );
+                        }
+                    }
+                    ocr::tactics::apply_stat_conversion_augments_to_tactics(t, &picked);
+                }
+                let raw_advisories = ocr::tactics::compute_build_advisories_with_audit(
+                    tactics.as_ref(),
+                    &lc.owned_item_ids,
+                    &picked,
+                    &rules,
+                    &hex_data,
+                    &ddragon,
+                    lc.game_time,
+                    lc.is_dead,
+                );
+                let advisories = ocr::tactics::filter_advisories_by_disabled_groups(
+                    raw_advisories,
+                    &disabled_groups,
+                );
+                let active_archetype_key = archetype_decision.as_ref().map(|d| d.key.clone());
+                let archetype_switch_notice = archetype_decision.and_then(|d| d.notice);
+
+                let mut guard = self.derived_live_cache.write().await;
+                *guard = Some(DerivedLiveCache {
+                    key: cache_key,
+                    tactics: tactics.clone(),
+                    advisories: advisories.clone(),
+                    active_archetype_key: active_archetype_key.clone(),
+                    archetype_switch_notice: archetype_switch_notice.clone(),
+                });
+                (tactics, advisories, active_archetype_key, archetype_switch_notice)
+            };
+
         lc.next_item_goal = live::compute_next_item_goal(
             lc.current_gold,
             &lc.owned_item_ids,
@@ -334,7 +465,7 @@ impl AppRuntimeState {
         } else {
             None
         };
-        self.enrich_live_client_derived(&mut lc, hero_id, hero_build.as_ref())
+        self.enrich_live_client_derived(&mut lc, hero_id, hero_build.as_deref())
             .await;
         if self.session_gen.load(Ordering::SeqCst) != my_session_gen {
             return;
@@ -453,7 +584,7 @@ pub struct OcrContext {
     pub ddragon: Arc<DDragonCatalog>,
     pub big_data: Arc<BigDataStageSnapshot>,
     pub hero_id: i64,
-    pub hero_build: Option<HexHeroBuildDetail>,
+    pub hero_build: Option<Arc<HexHeroBuildDetail>>,
     pub owned_items: Vec<u32>,
     pub tactics: Option<ocr::tactics::LiveTeamTactics>,
     pub special_rules: Vec<overlay::SpecialBuildRule>,
@@ -496,6 +627,10 @@ pub async fn clear_live_state(app: &AppHandle, state: &AppRuntimeState) {
     {
         let mut cache = state.personal_aug_cache.write().await;
         *cache = None;
+    }
+    {
+        let mut dcache = state.derived_live_cache.write().await;
+        *dcache = None;
     }
     {
         let mut emitted = state.last_emitted_live_client.write().await;
@@ -770,7 +905,7 @@ fn spawn_augment_ocr_watcher_with_sig(
         ));
 
         let run_once = |rect: Option<ScreenRect>,
-                        build_for_scan: Option<HexHeroBuildDetail>,
+                        build_for_scan: Option<Arc<HexHeroBuildDetail>>,
                         prev_fp: Option<ocr::StripFingerprint>,
                         prev_sig: Option<u64>,
                         allow_skip: bool| {
@@ -787,7 +922,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                     rect,
                     &hex_c,
                     hero_id,
-                    build_for_scan.as_ref(),
+                    build_for_scan.as_deref(),
                     &items_c,
                     tactics_c.as_ref(),
                     &rules_c,
@@ -999,7 +1134,7 @@ fn spawn_augment_ocr_watcher_with_sig(
             ocr::apply_dual_augment_combo_boost(
                 &mut event.slots,
                 &latest_picked,
-                latest_build.as_ref(),
+                latest_build.as_deref(),
                 &hex_data,
             );
             ocr::apply_personal_augment_memory(&mut event.slots, &personal_aug_map);
@@ -1150,7 +1285,7 @@ fn spawn_silent_augment_auto_probe(
                 Some(game_rect),
                 &ctx.hex_data,
                 ctx.hero_id,
-                ctx.hero_build.as_ref(),
+                ctx.hero_build.as_deref(),
                 &ctx.owned_items,
                 ctx.tactics.as_ref(),
                 &ctx.special_rules,
@@ -1167,7 +1302,7 @@ fn spawn_silent_augment_auto_probe(
                 ocr::apply_dual_augment_combo_boost(
                     &mut ev.slots,
                     &ctx.picked_augments,
-                    ctx.hero_build.as_ref(),
+                    ctx.hero_build.as_deref(),
                     &ctx.hex_data,
                 );
                 ev
@@ -1443,21 +1578,30 @@ impl OverlaySyncTracker {
     }
 }
 
-fn update_tray_window_mode_advisory(app: &AppHandle, install_dir: Option<&std::path::PathBuf>) {
-    let check = overlay::check_game_window_mode_with_install_dir(install_dir);
-    let _ = app.emit("window-mode:update", &check);
-    if let Some(tray) = app.tray_by_id("leaguekit-tray") {
-        let tip = if check.found && !check.overlay_compatible {
-            concat!(
-                "LeagueKit v",
-                env!("CARGO_PKG_VERSION"),
-                " · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
-            )
-        } else {
-            concat!("LeagueKit v", env!("CARGO_PKG_VERSION"))
+fn spawn_tray_window_mode_advisory(app: AppHandle, install_dir: Option<std::path::PathBuf>) {
+    tauri::async_runtime::spawn(async move {
+        let Ok(check) = tokio::task::spawn_blocking(move || {
+            let _prio = ocr::BgThreadPriorityGuard::enter();
+            overlay::check_game_window_mode_with_install_dir(install_dir.as_ref())
+        })
+        .await
+        else {
+            return;
         };
-        let _ = tray.set_tooltip(Some(tip));
-    }
+        let _ = app.emit_to("main", "window-mode:update", &check);
+        if let Some(tray) = app.tray_by_id("leaguekit-tray") {
+            let tip = if check.found && !check.overlay_compatible {
+                concat!(
+                    "LeagueKit v",
+                    env!("CARGO_PKG_VERSION"),
+                    " · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
+                )
+            } else {
+                concat!("LeagueKit v", env!("CARGO_PKG_VERSION"))
+            };
+            let _ = tray.set_tooltip(Some(tip));
+        }
+    });
 }
 
 const POST_GAME_CONTEXT_MAX_AGE_MS: u64 = 3 * 60 * 60 * 1000;
@@ -1755,9 +1899,9 @@ pub fn spawn_fsm_loop(
                             if prev_phase.as_ref() != Some(&new_phase)
                                 && matches!(new_phase, GameflowPhase::ChampSelect | GameflowPhase::InProgress)
                             {
-                                update_tray_window_mode_advisory(
-                                    &app,
-                                    cached_creds.as_ref().and_then(|c| c.install_dir.as_ref()),
+                                spawn_tray_window_mode_advisory(
+                                    app.clone(),
+                                    cached_creds.as_ref().and_then(|c| c.install_dir.clone()),
                                 );
                             }
                             if !matches!(new_phase, GameflowPhase::InProgress) {
@@ -1886,7 +2030,13 @@ pub fn spawn_fsm_loop(
             prev_augments_active = augments_active;
 
             // 3. Throttled credential discovery, WS lifecycle, & HTTP snapshot reconciliation
-            let poll_interval = if ws_connected {
+            let in_progress_now = last_ok_snap
+                .as_ref()
+                .map(|s| s.phase == GameflowPhase::InProgress)
+                .unwrap_or(false);
+            let poll_interval = if ws_connected && in_progress_now {
+                Duration::from_secs(25)
+            } else if ws_connected {
                 Duration::from_secs(6)
             } else {
                 Duration::from_millis(1200)
@@ -1906,7 +2056,13 @@ pub fn spawn_fsm_loop(
                         .unwrap_or(true);
                     if can_discover {
                         last_discover_at = Some(now);
-                        cached_creds = lcu::discover_credentials();
+                        cached_creds = tokio::task::spawn_blocking(|| {
+                            let _prio = ocr::BgThreadPriorityGuard::enter();
+                            lcu::discover_credentials()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                     }
                 }
 
@@ -1930,7 +2086,10 @@ pub fn spawn_fsm_loop(
                             last_ok_snap = Some(snap);
 
                             if entered_match_stage {
-                                update_tray_window_mode_advisory(&app, creds.install_dir.as_ref());
+                                spawn_tray_window_mode_advisory(
+                                    app.clone(),
+                                    creds.install_dir.clone(),
+                                );
                             }
 
                             // Ensure WS connection is running for these credentials
@@ -2113,7 +2272,7 @@ pub fn spawn_fsm_loop(
                                 .enrich_live_client_derived(
                                     &mut next_lc,
                                     hero_id,
-                                    effective_build.as_ref(),
+                                    effective_build.as_deref(),
                                 )
                                 .await;
 
@@ -2549,7 +2708,7 @@ pub fn spawn_fsm_loop(
                             };
                             if cid > 0 {
                                 if let Some(b) = state.hero_builds.read().await.get(&cid).cloned() {
-                                    let _ = app.emit_to("overlay-build", "live:hero-build", &b);
+                                    let _ = app.emit_to("overlay-build", "live:hero-build", &*b);
                                 }
                             }
                         }

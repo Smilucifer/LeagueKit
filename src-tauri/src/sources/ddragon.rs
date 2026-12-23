@@ -62,6 +62,8 @@ pub struct DDragonCatalog {
     pub version: String,
     pub champions: HashMap<i64, ChampionMeta>,
     pub items: HashMap<u32, ItemMeta>,
+    #[serde(skip)]
+    name_index: HashMap<String, i64>,
 }
 
 /// Slim IPC DTO for frontend rendering (omits 10 backend-only item scoring stats, cutting IPC JSON ~60%).
@@ -84,6 +86,21 @@ pub struct FrontendDDragonCatalog {
 }
 
 impl DDragonCatalog {
+    pub fn from_parts(
+        version: String,
+        champions: HashMap<i64, ChampionMeta>,
+        items: HashMap<u32, ItemMeta>,
+    ) -> Self {
+        let mut cat = Self {
+            version,
+            champions,
+            items,
+            name_index: HashMap::new(),
+        };
+        cat.rebuild_name_index();
+        cat
+    }
+
     /// Lookup an item by exact ID, falling back to `id % 10000` for Arena/KIWI/Ornn variants.
     pub fn get_item(&self, id: u32) -> Option<&ItemMeta> {
         if id == 0 {
@@ -94,12 +111,47 @@ impl DDragonCatalog {
             .or_else(|| self.items.get(&(id % 10000)))
     }
 
-    /// Resolve champion numeric ID from localized name, title, or ASCII key (ignores spaces/apostrophes).
+    /// Rebuild O(1) lookup index for `find_champion_id` (localized name, title, exact key, ASCII key).
+    pub fn rebuild_name_index(&mut self) {
+        self.name_index.clear();
+        self.name_index.reserve(self.champions.len() * 3);
+        for c in self.champions.values() {
+            if !c.name.is_empty() {
+                self.name_index.entry(c.name.clone()).or_insert(c.id);
+            }
+            if !c.title.is_empty() {
+                self.name_index.entry(c.title.clone()).or_insert(c.id);
+            }
+            let key_lower = c.key.to_ascii_lowercase();
+            if !key_lower.is_empty() {
+                self.name_index.entry(key_lower).or_insert(c.id);
+            }
+        }
+    }
+
+    /// Resolve champion numeric ID from localized name, title, or ASCII key (O(1) via prebuilt index).
     pub fn find_champion_id(&self, raw_name: &str) -> Option<i64> {
         let q = raw_name.trim();
         if q.is_empty() {
             return None;
         }
+        if !self.name_index.is_empty() {
+            if let Some(&id) = self.name_index.get(q) {
+                return Some(id);
+            }
+            let q_ascii: String = q
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !q_ascii.is_empty() {
+                if let Some(&id) = self.name_index.get(&q_ascii) {
+                    return Some(id);
+                }
+            }
+            return None;
+        }
+        // Fallback for hand-constructed test catalogs where `rebuild_name_index` was not called
         let q_ascii: String = q
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
@@ -146,6 +198,7 @@ impl Default for DDragonCatalog {
             version: FALLBACK_VERSION.to_string(),
             champions: HashMap::new(),
             items: HashMap::new(),
+            name_index: HashMap::new(),
         }
     }
 }
@@ -307,11 +360,14 @@ fn parse_catalog(version: &str, champ_json: &str, item_json: &str) -> Result<DDr
         }
     }
 
-    Ok(DDragonCatalog {
+    let mut catalog = DDragonCatalog {
         version: version.to_string(),
         champions,
         items,
-    })
+        name_index: HashMap::new(),
+    };
+    catalog.rebuild_name_index();
+    Ok(catalog)
 }
 
 fn parse_semver_key(ver: &str) -> (u32, u32, u32) {

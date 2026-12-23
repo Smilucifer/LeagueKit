@@ -1101,11 +1101,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        DDragonCatalog {
-            version: "16.24.1".into(),
-            champions,
-            items,
-        }
+        DDragonCatalog::from_parts("16.24.1".into(), champions, items)
     }
 
     #[test]
