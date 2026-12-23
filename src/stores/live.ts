@@ -51,6 +51,8 @@ const EMPTY_LIVE_CLIENT: LiveClientSnapshot = {
   respawnTimer: 0,
   ownedItemIds: [],
   nextItemGoal: null,
+  activeArchetypeKey: null,
+  archetypeSwitchNotice: null,
   tactics: null,
   buildAdvisories: [],
   pickedAugments: [],

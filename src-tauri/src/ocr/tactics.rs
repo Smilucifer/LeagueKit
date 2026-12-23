@@ -1238,6 +1238,112 @@ pub fn compute_build_advisories(
     )
 }
 
+fn arch_key_has_any(arch_key: &str, preds: &[&str]) -> bool {
+    let k = arch_key.trim().to_ascii_lowercase();
+    preds.iter().any(|&p| {
+        k == p
+            || k.split(['_', '-', ' ', '/'])
+                .any(|tok| tok == p)
+    })
+}
+
+pub fn apply_pivoted_archetype_to_tactics(
+    tactics: &mut LiveTeamTactics,
+    arch_key: &str,
+    arch_label: Option<&str>,
+    arch_core_items: &[u32],
+    ddragon: &DDragonCatalog,
+) {
+    let orig_profile = tactics.self_damage_profile;
+    let mut core_ap_items = 0usize;
+    let mut core_ad_items = 0usize;
+    for &iid in arch_core_items {
+        if let Some(m) = ddragon.get_item(iid) {
+            if m.ap >= 40.0 {
+                core_ap_items += 1;
+            }
+            if m.ad >= 25.0 {
+                core_ad_items += 1;
+            }
+        }
+    }
+
+    if arch_key_has_any(arch_key, &["utility", "support", "enchanter"]) {
+        tactics.self_archetype = KiwiArchetype::Enchanter;
+        tactics.self_damage_profile = DamageProfile::Ap;
+    } else if arch_key_has_any(arch_key, &["ap", "mage"])
+        && !arch_key_has_any(arch_key, &["bruiser", "fighter", "on_hit", "onhit"])
+    {
+        tactics.self_archetype = KiwiArchetype::PokeMage;
+        tactics.self_damage_profile = DamageProfile::Ap;
+    } else if arch_key_has_any(arch_key, &["tank"]) {
+        tactics.self_archetype = KiwiArchetype::Tank;
+        tactics.self_damage_profile = DamageProfile::Tank;
+    } else if arch_key_has_any(arch_key, &["crit"]) {
+        tactics.self_archetype = KiwiArchetype::Marksman;
+        tactics.self_damage_profile = DamageProfile::Ad;
+    } else if arch_key_has_any(arch_key, &["on_hit", "onhit"]) {
+        tactics.self_archetype = KiwiArchetype::Marksman;
+        tactics.self_damage_profile = if core_ap_items > 0 && core_ad_items == 0 {
+            DamageProfile::Ap
+        } else if core_ap_items > 0
+            || matches!(orig_profile, DamageProfile::Ap | DamageProfile::Hybrid)
+        {
+            DamageProfile::Hybrid
+        } else {
+            DamageProfile::Ad
+        };
+    } else if arch_key_has_any(arch_key, &["lethality", "assassin"]) {
+        tactics.self_archetype = KiwiArchetype::Assassin;
+        tactics.self_damage_profile = DamageProfile::Ad;
+    } else if arch_key_has_any(arch_key, &["bruiser", "fighter"]) {
+        tactics.self_archetype = KiwiArchetype::Bruiser;
+        tactics.self_damage_profile = if core_ap_items > 0 && core_ad_items == 0 {
+            DamageProfile::Ap
+        } else if core_ap_items > 0 && core_ad_items > 0 {
+            DamageProfile::Hybrid
+        } else if orig_profile == DamageProfile::Ap && core_ad_items == 0 {
+            DamageProfile::Ap
+        } else {
+            DamageProfile::Ad
+        };
+    } else if arch_key_has_any(arch_key, &["ad"]) {
+        tactics.self_damage_profile = DamageProfile::Ad;
+    } else if arch_key_has_any(arch_key, &["hybrid"]) {
+        tactics.self_damage_profile = DamageProfile::Hybrid;
+    }
+
+    if let Some(lbl) = arch_label.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((prefix, _)) = tactics.self_archetype_label.split_once('·') {
+            tactics.self_archetype_label = format!("{}·{}", prefix.trim(), lbl);
+        } else {
+            tactics.self_archetype_label = lbl.to_string();
+        }
+    }
+}
+
+/// Authoritative damage-profile lock for stat-conversion augments:
+/// - `1205` (物理转魔法: Bonus AD -> AP): player buys AD items, but deals **magic (AP)** damage.
+/// - `1206` (魔法转物理: AP -> Bonus AD): player buys AP items, but deals **physical (AD)** damage.
+///
+/// Must run regardless of whether an archetype pivot occurred, including AFTER buying conversion items.
+pub fn apply_stat_conversion_augments_to_tactics(
+    tactics: &mut LiveTeamTactics,
+    picked_augments: &[u32],
+) {
+    let has_ad_to_ap = picked_augments.contains(&1205);
+    let has_ap_to_ad = picked_augments.contains(&1206);
+    match (has_ad_to_ap, has_ap_to_ad) {
+        (true, false) => {
+            tactics.self_damage_profile = DamageProfile::Ap;
+        }
+        (false, true) => {
+            tactics.self_damage_profile = DamageProfile::Ad;
+        }
+        _ => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_build_advisories_with_audit(
     tactics: Option<&LiveTeamTactics>,
@@ -1432,12 +1538,26 @@ pub fn compute_build_advisories_with_audit(
                 "「升级：焚天」大幅强化进场首刀暴击与回复，战士核心优先补焚天".to_string(),
                 true,
             )),
-            // --- 4 Verified Quest / Mechanic Augments ---
+            1379 => Some((
+                "upg_blossoming",
+                "升级必出 · 花晓之剑",
+                vec![4011],
+                "「升级：花晓之剑」大幅提升攻速与花晓之剑群奶量，软辅优先出花晓之剑".to_string(),
+                true,
+            )),
+            // --- 5 Verified Quest / Mechanic Augments ---
             1156 => Some((
                 "quest_wooglet",
                 "任务必合 · 大帽 + 中娅",
                 vec![3089, 3157],
                 "「沃格勒特的巫师帽」已送无用大棒，买齐死亡之帽+中娅沙漏立刻合成神级沃格勒特帽".to_string(),
+                true,
+            )),
+            1361 => Some((
+                "quest_icathia",
+                "任务必合 · 日炎 + 璀璨回响",
+                vec![3068, 6664],
+                "「艾卡西亚的陷落」已送熔渣，买齐日炎圣盾+璀璨回响立刻合成为神装虚空献祭".to_string(),
                 true,
             )),
             2141 => Some((
@@ -1518,6 +1638,13 @@ pub fn compute_build_advisories_with_audit(
                 "攻击力转化为攻速并附带魔法特效，直接堆饮血/无尽/魔宗等高AD大件白嫖极高攻速".to_string(),
                 false,
             )),
+            1030 => Some((
+                "ap_to_haste",
+                "法强转急速 · 尤里卡",
+                vec![3089, 4645, 2503],
+                "「尤里卡」按法强转化大量技能急速，优先大帽/影焰/黯炎火炬堆高法强拉满CD".to_string(),
+                false,
+            )),
             _ => None,
         };
 
@@ -1543,6 +1670,17 @@ pub fn compute_build_advisories_with_audit(
                             ddragon
                                 .get_item(id)
                                 .map(|m| m.name.contains("终极九头蛇"))
+                                .unwrap_or(false)
+                        })
+                } else if aid == 1361 {
+                    // Fall of Icathia quest requires BOTH Sunfire (3068) AND Hollow Radiance (6664),
+                    // or already combined into Void Immolation (223069 / name match).
+                    owned_base.contains(&3069)
+                        || (owned_base.contains(&3068) && owned_base.contains(&6664))
+                        || owned_item_ids.iter().any(|&id| {
+                            ddragon
+                                .get_item(id)
+                                .map(|m| m.name.contains("虚空献祭"))
                                 .unwrap_or(false)
                         })
                 } else {
@@ -1608,7 +1746,6 @@ pub fn compute_build_advisories_with_audit(
             ))
         } else if (meta.name.contains("炼狱导管")
             || meta.name.contains("溢流")
-            || meta.name.contains("尤里卡")
             || meta.name.contains("大法师")
             || combined.contains("施加灼烧"))
             && emitted_families.insert("burn_haste")
@@ -1947,7 +2084,7 @@ pub fn compute_build_advisories_with_audit(
                 vec![3143, 3110],
                 format!("敌方 {who} 已出暴击，兰顿之兆减免暴击伤害性价比最高"),
             ),
-            KiwiArchetype::PokeMage | KiwiArchetype::Assassin
+            KiwiArchetype::PokeMage | KiwiArchetype::Assassin | KiwiArchetype::Enchanter
                 if t.self_damage_profile == DamageProfile::Ap =>
             {
                 (vec![3157], format!("敌方 {who} 暴击成型，补中娅沙漏保命"))
@@ -2625,5 +2762,218 @@ mod tests {
             false,
         );
         assert!(wooglet_done[0].satisfied, "finished Wooglet 3090 must remain satisfied");
+    }
+
+    #[test]
+    fn eureka_icathia_blossoming_and_pivoted_archetype_align_advisories() {
+        let mut dd = DDragonCatalog::default();
+        dd.items.insert(
+            223069,
+            ItemMeta {
+                id: 223069,
+                name: "虚空献祭".into(),
+                gold_total: 3000,
+                hp: 600.0,
+                ..Default::default()
+            },
+        );
+        let mut hex = HexDataSnapshot::default();
+        hex.catalog.insert(
+            1030,
+            AugmentCatalogItem {
+                id: 1030,
+                name: "尤里卡".into(),
+                name_en: "Eureka".into(),
+                level: "kPrismatic".into(),
+                level_zh: "棱彩".into(),
+                tooltip: "获得相当于法术强度的技能急速。".into(),
+                icon_url: String::new(),
+                small_icon_url: String::new(),
+            },
+        );
+        hex.catalog.insert(
+            1048,
+            AugmentCatalogItem {
+                id: 1048,
+                name: "珠光护手".into(),
+                name_en: "Jeweled Gauntlet".into(),
+                level: "kPrismatic".into(),
+                level_zh: "棱彩".into(),
+                tooltip: "你的技能可以造成暴击。".into(),
+                icon_url: String::new(),
+                small_icon_url: String::new(),
+            },
+        );
+
+        // 1. Eureka (1030) recommends high-AP items (Deathcap/Shadowflame/Blackfire), NOT Rylai's (3116)
+        let adv_eureka = compute_build_advisories_with_audit(
+            None,
+            &[],
+            &[1030],
+            &[],
+            &hex,
+            &dd,
+            60.0,
+            false,
+        );
+        let eureka = adv_eureka
+            .iter()
+            .find(|a| a.id == "aug:ap_to_haste")
+            .expect("eureka advisory");
+        assert!(eureka.item_ids.contains(&3089));
+        assert!(!eureka.item_ids.contains(&3116));
+
+        // 2. Fall of Icathia (1361) stays unsatisfied with only Sunfire (3068), satisfied with Void Immolation (223069)
+        let adv_icathia_partial = compute_build_advisories_with_audit(
+            None,
+            &[3068],
+            &[1361],
+            &[],
+            &hex,
+            &dd,
+            200.0,
+            false,
+        );
+        let ic_partial = adv_icathia_partial
+            .iter()
+            .find(|a| a.id == "aug:quest_icathia")
+            .expect("icathia partial");
+        assert!(!ic_partial.satisfied && ic_partial.priority_before_core);
+        let adv_icathia_done = compute_build_advisories_with_audit(
+            None,
+            &[223069],
+            &[1361],
+            &[],
+            &hex,
+            &dd,
+            400.0,
+            false,
+        );
+        let ic_done = adv_icathia_done
+            .iter()
+            .find(|a| a.id == "aug:quest_icathia")
+            .expect("icathia done");
+        assert!(ic_done.satisfied && !ic_done.priority_before_core);
+
+        // 3. Upgrade: Sword of Blossoming Dawn (1379) recommends 4011 with priority_before_core
+        let adv_blossom = compute_build_advisories_with_audit(
+            None,
+            &[],
+            &[1379],
+            &[],
+            &hex,
+            &dd,
+            60.0,
+            false,
+        );
+        let bl = adv_blossom
+            .iter()
+            .find(|a| a.id == "aug:upg_blossoming")
+            .expect("blossom advisory");
+        assert_eq!(bl.item_ids, vec![4011]);
+        assert!(bl.priority_before_core);
+
+        // 4. Pivoted AP Malphite (Tank -> AP via Jeweled Gauntlet) aligns tactics to AP so spell_crit suggests Shadowflame (4645), not LDR (3036)
+        let mut malph_tactics = LiveTeamTactics {
+            ally_summary: String::new(),
+            enemy_summary: String::new(),
+            enemy_damage_hint: String::new(),
+            self_archetype: KiwiArchetype::Tank,
+            self_damage_profile: DamageProfile::Tank,
+            self_archetype_label: "熔岩巨兽·坦克前排".to_string(),
+            enemy_tanks: 0,
+            enemy_bruisers: 0,
+            enemy_squishies: 0,
+            enemy_poke: 0,
+            enemy_enchanters: 0,
+            enemy_ap_count: 0,
+            enemy_ad_count: 0,
+            enemy_stacked_armor: 0,
+            enemy_stacked_mr: 0,
+            ally_frontline_count: 0,
+            enemy_sustain_count: 0,
+            enemy_hp_stackers: 0,
+            enemy_shield_count: 0,
+            enemy_crit_count: 0,
+            enemy_cc_count: 0,
+            enemy_armor_names: Vec::new(),
+            enemy_mr_names: Vec::new(),
+            enemy_sustain_names: Vec::new(),
+            enemy_shield_names: Vec::new(),
+            enemy_crit_names: Vec::new(),
+            threat_tags: Vec::new(),
+        };
+        apply_pivoted_archetype_to_tactics(&mut malph_tactics, "ap", Some("法术流"), &[3118, 4645], &dd);
+        assert_eq!(malph_tactics.self_damage_profile, DamageProfile::Ap);
+        assert_eq!(malph_tactics.self_archetype_label, "熔岩巨兽·法术流");
+        let adv_jg = compute_build_advisories_with_audit(
+            Some(&malph_tactics),
+            &[],
+            &[1048],
+            &[],
+            &hex,
+            &dd,
+            60.0,
+            false,
+        );
+        let jg = adv_jg
+            .iter()
+            .find(|a| a.id == "aug:spell_crit")
+            .expect("spell_crit advisory");
+        assert!(jg.item_ids.contains(&4645));
+        assert!(!jg.item_ids.contains(&3036));
+
+        // 5. Stat-conversion augments lock true outgoing damage profile even after buying converted items
+        let mut conv_tactics = malph_tactics.clone();
+        conv_tactics.self_damage_profile = DamageProfile::Ad;
+        apply_stat_conversion_augments_to_tactics(&mut conv_tactics, &[1205]);
+        assert_eq!(conv_tactics.self_damage_profile, DamageProfile::Ap);
+        apply_stat_conversion_augments_to_tactics(&mut conv_tactics, &[1206]);
+        assert_eq!(conv_tactics.self_damage_profile, DamageProfile::Ad);
+
+        // 6. AP Bruiser & AP/Hybrid On-Hit preserve AP/Hybrid damage profiles instead of forcing Ad
+        dd.items.insert(
+            4633,
+            ItemMeta {
+                id: 4633,
+                name: "峡谷制造者".into(),
+                gold_total: 3100,
+                ap: 70.0,
+                hp: 350.0,
+                ..Default::default()
+            },
+        );
+        dd.items.insert(
+            3115,
+            ItemMeta {
+                id: 3115,
+                name: "纳什之牙".into(),
+                gold_total: 2900,
+                ap: 80.0,
+                ..Default::default()
+            },
+        );
+        dd.items.insert(
+            3124,
+            ItemMeta {
+                id: 3124,
+                name: "鬼索的狂暴之刃".into(),
+                gold_total: 3000,
+                ap: 30.0,
+                ad: 30.0,
+                ..Default::default()
+            },
+        );
+        let mut ap_bruiser = malph_tactics.clone();
+        ap_bruiser.self_damage_profile = DamageProfile::Ap;
+        apply_pivoted_archetype_to_tactics(&mut ap_bruiser, "bruiser", Some("战士流"), &[4633], &dd);
+        assert_eq!(ap_bruiser.self_archetype, KiwiArchetype::Bruiser);
+        assert_eq!(ap_bruiser.self_damage_profile, DamageProfile::Ap);
+
+        let mut ap_onhit = malph_tactics.clone();
+        ap_onhit.self_damage_profile = DamageProfile::Ap;
+        apply_pivoted_archetype_to_tactics(&mut ap_onhit, "on_hit", Some("特效流"), &[3115, 3124], &dd);
+        assert_eq!(ap_onhit.self_archetype, KiwiArchetype::Marksman);
+        assert_eq!(ap_onhit.self_damage_profile, DamageProfile::Hybrid);
     }
 }

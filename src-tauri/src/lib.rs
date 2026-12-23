@@ -601,10 +601,15 @@ async fn get_hero_build_detail(
     champion_id: i64,
     force_refresh: Option<bool>,
 ) -> Result<HexHeroBuildDetail, String> {
-    Ok(state
+    let force = force_refresh.unwrap_or(false);
+    let detail = state
         .0
-        .ensure_hero_build(&app, champion_id, force_refresh.unwrap_or(false))
-        .await)
+        .ensure_hero_build(&app, champion_id, force)
+        .await;
+    if force && champion_id > 0 {
+        state.0.refresh_live_client_advisories(&app).await;
+    }
+    Ok(detail)
 }
 
 #[tauri::command]

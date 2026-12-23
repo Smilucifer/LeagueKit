@@ -897,6 +897,8 @@ export interface LiveClientSnapshot {
   respawnTimer: number;
   ownedItemIds: number[];
   nextItemGoal: NextItemGoal | null;
+  activeArchetypeKey?: string | null;
+  archetypeSwitchNotice?: string | null;
   tactics: LiveTeamTactics | null;
   buildAdvisories: BuildAdvisory[];
   pickedAugments: number[];

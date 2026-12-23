@@ -322,8 +322,11 @@ function goldTooltip(slot: OcrAugmentSlot): string {
       <div
         v-for="slot in slots"
         :key="slot.slotIndex"
-        class="relative flex min-w-0 flex-col overflow-visible rounded-xl border"
-        :class="cardSurfaceCls(slot)"
+        class="relative flex min-w-0 flex-col overflow-visible rounded-xl border hover:z-50"
+        :class="[
+          cardSurfaceCls(slot),
+          hoveredTipId === `aug-${slot.slotIndex}-${slot.augmentId ?? 0}` ? 'z-50' : 'z-10',
+        ]"
       >
         <!-- Top 2px Rarity / Status Light Bar -->
         <div class="h-[2px] w-full shrink-0 rounded-t-xl" :class="topAccentBarCls(slot)" />

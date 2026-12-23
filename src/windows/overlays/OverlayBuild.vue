@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
@@ -294,7 +294,10 @@ const hasGuideInsights = computed(() =>
   Boolean(heroGuide.value && (heroGuide.value.skillReason || heroGuide.value.playTip || heroGuide.value.avoidTip))
 );
 const collapseGuideInsights = computed(
-  () => isDense.value || totalAdvisoryCount.value >= 2
+  () =>
+    isDense.value ||
+    totalAdvisoryCount.value >= 2 ||
+    (Boolean(archetypeSwitchNotice.value) && totalAdvisoryCount.value >= 1)
 );
 const compactGuideLine = computed<{ tag: string; text: string; tagCls: string } | null>(() => {
   const g = heroGuide.value;
@@ -355,54 +358,54 @@ const bootIds = computed<number[]>(() => {
 });
 
 const buildArchetypes = computed(() => build.value?.buildArchetypes ?? []);
-const manualArchetypeKey = ref<string | null>(null);
-watch(
-  () => build.value?.championId,
-  () => {
-    manualArchetypeKey.value = null;
-  }
-);
 
-const autoArchetypeKey = computed<string | null>(() => {
+const activeArchetypeKey = computed<string | null>(() => {
   const list = buildArchetypes.value;
   if (list.length < 2) return null;
-  const picked = new Set(liveStore.client.pickedAugments || []);
-  const findKey = (preds: string[]) =>
-    list.find((a) => preds.some((p) => a.key.toLowerCase().includes(p)))?.key ?? null;
-
-  // Stat-conversion & build-defining augments steer archetype automatically
-  // Aligned with backend tactics.rs: 1205 converts AD->AP (buy AD items), 1206 converts AP->AD (buy AP items)
-  if (picked.has(1206) || picked.has(1156) || picked.has(3059) || picked.has(3150)) {
-    const k = findKey(["ap", "mage"]);
-    if (k) return k;
+  // Single source of truth: trust backend dynamic item/augment archetype resolution
+  const backendKey = liveStore.client.activeArchetypeKey;
+  if (backendKey && list.some((a) => a.key === backendKey)) {
+    return backendKey;
   }
-  if (picked.has(1205) || picked.has(3018) || picked.has(1336)) {
-    const k = findKey(["crit", "ad", "lethality"]);
-    if (k) return k;
-  }
-  if (picked.has(1152) || picked.has(1319)) {
-    const k = findKey(["tank", "bruiser"]);
-    if (k) return k;
-  }
-  if (tactics.value?.selfDamageProfile === "ap") {
-    const k = findKey(["ap", "mage", "hybrid"]);
-    if (k) return k;
-  } else if (tactics.value?.selfDamageProfile === "tank") {
-    const k = findKey(["tank", "bruiser"]);
-    if (k) return k;
-  }
+  // Fallback before first live client tick: highest high-Elo win-rate archetype
   return list[0].key;
 });
 
-const activeArchetypeKey = computed(() => manualArchetypeKey.value ?? autoArchetypeKey.value);
+const activeArchetype = computed(() => {
+  const archs = buildArchetypes.value;
+  if (archs.length < 2 || !activeArchetypeKey.value) return null;
+  return archs.find((a) => a.key === activeArchetypeKey.value) ?? null;
+});
+
+const isPivotedArchetype = computed(() =>
+  Boolean(
+    activeArchetype.value &&
+      buildArchetypes.value[0] &&
+      activeArchetype.value.key !== buildArchetypes.value[0].key
+  )
+);
+
+// Keep pill strip to 3 items (no line-wrap risk) while guaranteeing the active 4th archetype is visible
+const visibleArchetypes = computed(() => {
+  const list = buildArchetypes.value;
+  if (list.length <= 3) return list;
+  const activeIdx = activeArchetypeKey.value
+    ? list.findIndex((a) => a.key === activeArchetypeKey.value)
+    : -1;
+  if (activeIdx >= 3) {
+    return [list[0], list[1], list[activeIdx]];
+  }
+  return list.slice(0, 3);
+});
+
+const archetypeSwitchNotice = computed<string | null>(() => {
+  const notice = liveStore.client.archetypeSwitchNotice;
+  return notice && notice.trim().length > 0 ? notice : null;
+});
 
 const coreRoutes = computed(() => {
-  const archs = buildArchetypes.value;
-  if (archs.length >= 2 && activeArchetypeKey.value) {
-    const hit = archs.find((a) => a.key === activeArchetypeKey.value);
-    if (hit && hit.core.length > 0) {
-      return hit.core.slice(0, 2);
-    }
+  if (activeArchetype.value && activeArchetype.value.core.length > 0) {
+    return activeArchetype.value.core.slice(0, 2);
   }
   return (build.value?.core ?? []).slice(0, 2);
 });
@@ -439,7 +442,7 @@ const situationalPoolIds = computed<number[]>(() => {
   }
 
   const topCoreBases = new Set<number>();
-  for (const id of b.core[0]?.itemIds ?? []) {
+  for (const id of coreRoutes.value[0]?.itemIds ?? b.core[0]?.itemIds ?? []) {
     if (id > 0) topCoreBases.add(normalizeItemId(id));
   }
 
@@ -466,13 +469,85 @@ const situationalPoolIds = computed<number[]>(() => {
     pool.push(id);
   };
 
-  // Pass 1: Full 6-item builds from 101 itemover_rec (sorted by winRate desc)
+  const arch = activeArchetype.value;
+  const isPivoted = isPivotedArchetype.value;
+  const ENCHANTER_BASES = new Set<number>([
+    6617, 2526, 6616, 3504, 6621, 3107, 3222, 6620, 4005, 2065, 3109, 3190, 4011,
+  ]);
+  const ON_HIT_BASES = new Set<number>([3153, 3124, 3091, 3302, 6672, 3115]);
+  const LETHALITY_BASES = new Set<number>([3142, 6696, 3814, 6701, 6697, 6695, 6694, 3179, 6698]);
+  const BRUISER_SPECIAL_BASES = new Set<number>([6333, 3156, 6692]);
+  const archHasAny = (archKey: string, preds: string[]): boolean => {
+    const k = archKey.trim().toLowerCase();
+    const tokens = k.split(/[_\-\s/]+/);
+    return preds.some((p) => k === p || tokens.includes(p));
+  };
+  const itemFitsArch = (id: number, archKey: string): boolean => {
+    const base = normalizeItemId(id);
+    const tags = resolveItemMeta(id)?.tags ?? [];
+    if (archHasAny(archKey, ["utility", "support", "enchanter"])) {
+      return ENCHANTER_BASES.has(base);
+    }
+    if (archHasAny(archKey, ["ap", "mage"])) {
+      return !ENCHANTER_BASES.has(base) && tags.includes("SpellDamage");
+    }
+    if (archHasAny(archKey, ["tank"])) {
+      return (
+        !ENCHANTER_BASES.has(base) &&
+        !tags.includes("SpellDamage") &&
+        !tags.includes("Damage") &&
+        (tags.includes("Health") || tags.includes("Armor") || tags.includes("SpellBlock"))
+      );
+    }
+    if (archHasAny(archKey, ["crit"])) {
+      return tags.includes("CriticalStrike");
+    }
+    if (archHasAny(archKey, ["on_hit", "onhit"])) {
+      return ON_HIT_BASES.has(base) || tags.includes("OnHit") || tags.includes("AttackSpeed");
+    }
+    if (archHasAny(archKey, ["lethality", "assassin"])) {
+      return LETHALITY_BASES.has(base) || tags.includes("ArmorPenetration");
+    }
+    if (archHasAny(archKey, ["ad"])) {
+      return tags.includes("Damage") || tags.includes("ArmorPenetration");
+    }
+    if (archHasAny(archKey, ["bruiser", "fighter"])) {
+      return BRUISER_SPECIAL_BASES.has(base) || (tags.includes("Damage") && tags.includes("Health"));
+    }
+    return true;
+  };
+
+  if (isPivoted && arch) {
+    // Pivoted Pass 0: Remaining high-Elo core variants inside the pivoted archetype itself
+    for (const row of arch.core.slice(1)) {
+      for (const id of row.itemIds) {
+        tryPush(id, true);
+      }
+    }
+    // Pivoted Pass 1: Strictly archetype-aligned picks from situational / first-item / core pools
+    // Never leak default-archetype items (e.g. Moonstone into pivoted AP Karma)
+    for (const row of [...b.situational, ...b.firstItems, ...b.core]) {
+      for (const id of row.itemIds) {
+        if (itemFitsArch(id, arch.key)) {
+          tryPush(id, true);
+        }
+      }
+    }
+    return pool.slice(0, 6);
+  }
+
+  // Pass 1: Full 6-item builds / high-Elo single items (sorted by winRate desc)
   for (const row of b.situational) {
     for (const id of row.itemIds) {
       tryPush(id, true);
     }
   }
   // Pass 2: Remaining alternative core routes
+  for (const row of (arch?.core ?? coreRoutes.value).slice(1)) {
+    for (const id of row.itemIds) {
+      tryPush(id, true);
+    }
+  }
   for (const row of b.core.slice(1)) {
     for (const id of row.itemIds) {
       tryPush(id, true);
@@ -993,7 +1068,7 @@ const formattedCurrentGold = computed(() =>
 
           <!-- C1.5. Curated / High-Elo KIWI Guide & Anti-Trap Insight Strip -->
           <div
-            v-if="hasGuideInsights && heroGuide"
+            v-if="hasGuideInsights && heroGuide && !isPivotedArchetype"
             class="flex shrink-0 flex-col gap-1 rounded-lg border border-[#38d9e8]/35 bg-gradient-to-br from-[#0d2032]/[0.92] to-[#0c1220]/[0.95] px-2"
             :class="collapseGuideInsights ? 'py-1' : 'py-1.5'"
           >
@@ -1062,21 +1137,37 @@ const formattedCurrentGold = computed(() =>
           <!-- C1.8. Multi-Archetype Auto Indicator (for dual-build champs like Kai'Sa / Malphite / Kog'Maw) -->
           <div
             v-if="buildArchetypes.length >= 2"
-            class="flex shrink-0 items-center justify-between gap-1.5 rounded-lg border border-white/[0.08] bg-[#101828]/[0.92] px-2 py-1 text-[10px]"
+            class="flex shrink-0 flex-col gap-1 rounded-lg border bg-[#101828]/[0.92] px-2 py-1 text-[10px]"
+            :class="archetypeSwitchNotice ? 'border-[#38d9e8]/40' : 'border-white/[0.08]'"
           >
-            <span class="font-bold text-[#94a3b8]">流派路线</span>
-            <div class="flex flex-wrap items-center gap-1">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="font-bold text-[#94a3b8]">流派路线</span>
+              <div class="flex flex-wrap items-center gap-1">
+                <span
+                  v-for="arch in visibleArchetypes"
+                  :key="arch.key"
+                  class="num rounded border px-1.5 py-[1px] text-[10px] font-extrabold leading-none"
+                  :class="
+                    activeArchetypeKey === arch.key
+                      ? 'border-[#38d9e8]/75 bg-[#38d9e8]/20 text-white'
+                      : 'border-white/12 bg-white/[0.04] text-[#94a3b8]'
+                  "
+                >
+                  {{ arch.label }} {{ (arch.winRate * 100).toFixed(0) }}%
+                </span>
+              </div>
+            </div>
+            <div
+              v-if="archetypeSwitchNotice"
+              class="flex items-center gap-1 rounded border border-[#38d9e8]/35 bg-[#38d9e8]/12 px-1.5 py-[2px] text-[9.5px] font-semibold leading-snug text-[#bae6fd]"
+            >
               <span
-                v-for="arch in buildArchetypes.slice(0, 3)"
-                :key="arch.key"
-                class="num rounded border px-1.5 py-[1px] text-[10px] font-extrabold leading-none"
-                :class="
-                  activeArchetypeKey === arch.key
-                    ? 'border-[#38d9e8]/75 bg-[#38d9e8]/20 text-white'
-                    : 'border-white/12 bg-white/[0.04] text-[#94a3b8]'
-                "
+                class="shrink-0 rounded bg-[#38d9e8]/25 px-1 py-[0.5px] text-[8.5px] font-extrabold text-[#e0f2fe]"
               >
-                {{ arch.label }} {{ (arch.winRate * 100).toFixed(0) }}%
+                已切换
+              </span>
+              <span class="min-w-0 flex-1 truncate" :title="archetypeSwitchNotice">
+                {{ archetypeSwitchNotice }}
               </span>
             </div>
           </div>
@@ -1179,7 +1270,7 @@ const formattedCurrentGold = computed(() =>
             <div class="mb-1 flex items-center justify-between gap-1 text-[10px] leading-none">
               <span class="font-bold text-[#e2e8f0]">满装补强 · 备选神装</span>
               <span
-                v-if="topFullBuildWinRate !== null"
+                v-if="topFullBuildWinRate !== null && !isPivotedArchetype"
                 class="num rounded border border-[#34d399]/40 bg-[#072e24]/90 px-1.5 py-[1.5px] text-[9.5px] font-bold leading-none text-[#6ee7b7]"
               >
                 满装胜 {{ pct(topFullBuildWinRate) }}

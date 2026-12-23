@@ -227,7 +227,7 @@ impl AppRuntimeState {
         let manual = *self.manual_round.read().await;
         let completed = self.auto_detect.read().await.rounds_completed;
 
-        let tactics = ocr::tactics::analyze_live_team_tactics(
+        let mut tactics = ocr::tactics::analyze_live_team_tactics(
             &lc.players,
             &lc.active_riot_id,
             hero_id,
@@ -235,6 +235,34 @@ impl AppRuntimeState {
             &lc.owned_item_ids,
             &ddragon,
         );
+        let effective_build = hero_build.filter(|b| b.champion_id == hero_id);
+        let archetype_decision = effective_build.and_then(|b| {
+            crate::sources::kiwi_guides::resolve_active_archetype(
+                b,
+                &lc.owned_item_ids,
+                &picked,
+                &ddragon,
+            )
+        });
+        if let Some(ref mut t) = tactics {
+            if let Some(ref dec) = archetype_decision {
+                if dec.switched {
+                    let core_items: &[u32] = effective_build
+                        .and_then(|b| b.build_archetypes.iter().find(|a| a.key == dec.key))
+                        .and_then(|a| a.core.first())
+                        .map(|r| r.item_ids.as_slice())
+                        .unwrap_or(&[]);
+                    ocr::tactics::apply_pivoted_archetype_to_tactics(
+                        t,
+                        &dec.key,
+                        Some(&dec.label),
+                        core_items,
+                        &ddragon,
+                    );
+                }
+            }
+            ocr::tactics::apply_stat_conversion_augments_to_tactics(t, &picked);
+        }
         let advisories = ocr::tactics::compute_build_advisories_with_audit(
             tactics.as_ref(),
             &lc.owned_item_ids,
@@ -245,14 +273,18 @@ impl AppRuntimeState {
             lc.game_time,
             lc.is_dead,
         );
-        let effective_build = hero_build.filter(|b| b.champion_id == hero_id);
+        let active_archetype_key = archetype_decision.as_ref().map(|d| d.key.clone());
+        let archetype_switch_notice = archetype_decision.and_then(|d| d.notice);
         lc.next_item_goal = live::compute_next_item_goal(
             lc.current_gold,
             &lc.owned_item_ids,
             effective_build,
+            active_archetype_key.as_deref(),
             &advisories,
             &ddragon,
         );
+        lc.active_archetype_key = active_archetype_key;
+        lc.archetype_switch_notice = archetype_switch_notice;
         lc.tactics = tactics;
         lc.build_advisories = advisories;
         lc.picked_augments = picked;
@@ -1664,6 +1696,9 @@ pub fn spawn_fsm_loop(
                                     || prev.tactics != next_lc.tactics
                                     || prev.build_advisories != next_lc.build_advisories
                                     || prev.picked_augments != next_lc.picked_augments
+                                    || prev.active_archetype_key != next_lc.active_archetype_key
+                                    || prev.archetype_switch_notice != next_lc.archetype_switch_notice
+                                    || prev.next_item_goal != next_lc.next_item_goal
                                     || prev.death_audit_count != next_lc.death_audit_count
                                     || prev.current_round != next_lc.current_round
                                     || prev.economy_hint != next_lc.economy_hint

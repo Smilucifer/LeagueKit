@@ -182,6 +182,10 @@ pub struct LiveClientSnapshot {
     pub respawn_timer: f64,
     pub owned_item_ids: Vec<u32>,
     pub next_item_goal: Option<NextItemGoal>,
+    #[serde(default)]
+    pub active_archetype_key: Option<String>,
+    #[serde(default)]
+    pub archetype_switch_notice: Option<String>,
     pub tactics: Option<LiveTeamTactics>,
     pub build_advisories: Vec<BuildAdvisory>,
     pub picked_augments: Vec<u32>,
@@ -740,8 +744,19 @@ pub fn parse_live_client_allgamedata(
         ddragon.find_champion_id(&active_champion_name).unwrap_or(0)
     };
 
-    let next_item_goal =
-        compute_next_item_goal(current_gold, &owned_item_ids, hero_build, &[], ddragon);
+    let archetype_decision = hero_build.and_then(|b| {
+        crate::sources::kiwi_guides::resolve_active_archetype(b, &owned_item_ids, &[], ddragon)
+    });
+    let active_archetype_key = archetype_decision.as_ref().map(|d| d.key.clone());
+    let archetype_switch_notice = archetype_decision.and_then(|d| d.notice);
+    let next_item_goal = compute_next_item_goal(
+        current_gold,
+        &owned_item_ids,
+        hero_build,
+        active_archetype_key.as_deref(),
+        &[],
+        ddragon,
+    );
 
     let stats_obj = active.and_then(|a| a.get("championStats"));
     let stat_f64 = |key: &str| -> f64 {
@@ -824,6 +839,8 @@ pub fn parse_live_client_allgamedata(
         respawn_timer,
         owned_item_ids,
         next_item_goal,
+        active_archetype_key,
+        archetype_switch_notice,
         tactics: None,
         build_advisories: Vec::new(),
         picked_augments: Vec::new(),
@@ -1041,6 +1058,7 @@ pub fn compute_next_item_goal(
     current_gold: f64,
     owned_item_ids: &[u32],
     hero_build: Option<&HexHeroBuildDetail>,
+    active_archetype_key: Option<&str>,
     advisories: &[BuildAdvisory],
     ddragon: &DDragonCatalog,
 ) -> Option<NextItemGoal> {
@@ -1088,21 +1106,68 @@ pub fn compute_next_item_goal(
 
     let build = hero_build?;
     let mut candidates: Vec<u32> = Vec::new();
-    if let Some(first) = build.first_items.first() {
-        candidates.extend(first.item_ids.iter().copied());
-    }
-    if let Some(core) = build.core.first() {
-        candidates.extend(core.item_ids.iter().copied());
-    }
-    // Late-game situational pool (skip boots & cheap starters from 6-item itemover_rec rows)
-    for row in &build.situational {
-        for &iid in &row.item_ids {
-            let is_boot_or_cheap = ddragon
-                .get_item(iid)
-                .map(|m| m.tags.iter().any(|t| t == "Boots") || (m.gold_total > 0 && m.gold_total < 1800))
+    // Prioritize the dynamically resolved active archetype's full core routes first; when pivoted away
+    // from the default archetype, also prioritize archetype-aligned situational items so late-game
+    // goals never revert to the default archetype (e.g. AP Karma never told to buy Moonstone 4th).
+    let mut is_pivoted = false;
+    if let Some(active_key) = active_archetype_key {
+        if let Some(arch) = build
+            .build_archetypes
+            .iter()
+            .find(|a| a.key == active_key)
+        {
+            is_pivoted = build
+                .build_archetypes
+                .first()
+                .map(|def| def.key != arch.key)
                 .unwrap_or(false);
-            if !is_boot_or_cheap {
-                candidates.push(iid);
+            for core in &arch.core {
+                candidates.extend(core.item_ids.iter().copied());
+            }
+            if is_pivoted {
+                for row in build.situational.iter().chain(build.first_items.iter()) {
+                    for &iid in &row.item_ids {
+                        let is_boot_or_cheap = ddragon
+                            .get_item(iid)
+                            .map(|m| {
+                                m.tags.iter().any(|t| t == "Boots")
+                                    || (m.gold_total > 0 && m.gold_total < 1800)
+                            })
+                            .unwrap_or(false);
+                        if !is_boot_or_cheap
+                            && crate::sources::kiwi_guides::item_fits_archetype(
+                                iid,
+                                &arch.key,
+                                ddragon,
+                            )
+                        {
+                            candidates.push(iid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !is_pivoted {
+        if let Some(core) = build.core.first() {
+            candidates.extend(core.item_ids.iter().copied());
+        }
+        if let Some(first) = build.first_items.first() {
+            candidates.extend(first.item_ids.iter().copied());
+        }
+        // Late-game situational pool (skip boots & cheap starters from 6-item itemover_rec rows)
+        for row in &build.situational {
+            for &iid in &row.item_ids {
+                let is_boot_or_cheap = ddragon
+                    .get_item(iid)
+                    .map(|m| {
+                        m.tags.iter().any(|t| t == "Boots")
+                            || (m.gold_total > 0 && m.gold_total < 1800)
+                    })
+                    .unwrap_or(false);
+                if !is_boot_or_cheap {
+                    candidates.push(iid);
+                }
             }
         }
     }
@@ -1747,5 +1812,107 @@ mod tests {
         lc.active_champion_id = 157;
         let yasuo_warns = compute_live_stat_warnings(&lc, Some(&tactics), &dd);
         assert!(!yasuo_warns.iter().any(|w| w.title.contains("暴击")));
+    }
+
+    #[test]
+    fn next_item_goal_follows_active_archetype_over_stale_101_first_item() {
+        use crate::sources::hex101::HexBuildArchetype;
+
+        let mut dd = DDragonCatalog::default();
+        for (id, name, gold, ap) in [
+            (6617, "月石再生器", 2200, 25.0),
+            (2526, "耳语头环", 2250, 0.0),
+            (3118, "残疫", 2700, 85.0),
+            (3089, "灭世者的死亡之帽", 3600, 130.0),
+            (4645, "影焰", 3200, 110.0),
+        ] {
+            dd.items.insert(
+                id,
+                ItemMeta {
+                    id,
+                    name: name.into(),
+                    gold_total: gold,
+                    ap,
+                    tags: if ap >= 50.0 {
+                        vec!["SpellDamage".into()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let build = HexHeroBuildDetail {
+            champion_id: 43,
+            first_items: vec![HexBuildItemRow {
+                item_ids: vec![3118], // stale 101 AP first item
+                pick_rate: Some(0.65),
+                win_rate: Some(0.487),
+            }],
+            core: vec![HexBuildItemRow {
+                item_ids: vec![6617, 2526],
+                pick_rate: Some(0.24),
+                win_rate: Some(0.591),
+            }],
+            build_archetypes: vec![
+                HexBuildArchetype {
+                    key: "utility".into(),
+                    label: "软辅流".into(),
+                    pick_rate: 0.33,
+                    win_rate: 0.559,
+                    core: vec![HexBuildItemRow {
+                        item_ids: vec![6617, 2526],
+                        pick_rate: Some(0.13),
+                        win_rate: Some(0.591),
+                    }],
+                },
+                HexBuildArchetype {
+                    key: "ap".into(),
+                    label: "法术流".into(),
+                    pick_rate: 0.26,
+                    win_rate: 0.461,
+                    core: vec![
+                        HexBuildItemRow {
+                            item_ids: vec![3118, 3089],
+                            pick_rate: Some(0.31),
+                            win_rate: Some(0.470),
+                        },
+                        HexBuildItemRow {
+                            item_ids: vec![3118, 4645],
+                            pick_rate: Some(0.18),
+                            win_rate: Some(0.468),
+                        },
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 0 items -> targets Moonstone (6617), NOT stale 101 Malignance (3118)
+        let g0 = compute_next_item_goal(1000.0, &[], Some(&build), Some("utility"), &[], &dd)
+            .expect("utility goal");
+        assert_eq!(g0.item_id, 6617);
+
+        // Player buys Malignance (3118) -> active archetype becomes "ap" -> targets Rabadon (3089)
+        let g_ap = compute_next_item_goal(1000.0, &[3118], Some(&build), Some("ap"), &[], &dd)
+            .expect("ap goal");
+        assert_eq!(g_ap.item_id, 3089);
+
+        // After finishing 3118 + 3089 on pivoted AP Karma, next goal stays AP (Shadowflame 4645), NOT Moonstone (6617)
+        let g_ap3 =
+            compute_next_item_goal(1000.0, &[3118, 3089], Some(&build), Some("ap"), &[], &dd)
+                .expect("ap 3rd goal");
+        assert_eq!(g_ap3.item_id, 4645);
+
+        // Once all AP items are owned on pivoted AP Karma, must NOT leak default Utility Moonstone (6617)
+        let g_ap_done = compute_next_item_goal(
+            1000.0,
+            &[3118, 3089, 4645],
+            Some(&build),
+            Some("ap"),
+            &[],
+            &dd,
+        );
+        assert!(g_ap_done.is_none());
     }
 }
