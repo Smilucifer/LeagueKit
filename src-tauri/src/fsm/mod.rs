@@ -50,6 +50,8 @@ pub struct MatchesAutoSyncedEvent {
     pub timestamp_ms: u64,
 }
 
+type PersonalAugmentCacheEntry = (String, u64, HashMap<u32, (u32, u32)>);
+
 pub struct AppRuntimeState {
     pub connection: RwLock<ConnectionSnapshot>,
     pub lcu_creds: RwLock<Option<LcuCredentials>>,
@@ -74,6 +76,9 @@ pub struct AppRuntimeState {
     pub big_data_stages: RwLock<Arc<BigDataStageSnapshot>>,
     pub big_data_retry_inflight: AtomicBool,
     pub auto_detect: RwLock<ocr::AutoDetectWindowController>,
+    /// Per-match cached personal augment history `(puuid, session_gen, map)` so silent auto-probes
+    /// and active watchers never re-scan 600 SQLite match JSON blobs mid-match.
+    pub personal_aug_cache: RwLock<Option<PersonalAugmentCacheEntry>>,
     pub death_audit_count: AtomicU32,
     pub last_death_audit_bits: AtomicU64,
     pub live_sync_gen: AtomicU64,
@@ -133,6 +138,7 @@ impl AppRuntimeState {
             big_data_stages: RwLock::new(Arc::new(BigDataStageSnapshot::default())),
             big_data_retry_inflight: AtomicBool::new(false),
             auto_detect: RwLock::new(ocr::AutoDetectWindowController::default()),
+            personal_aug_cache: RwLock::new(None),
             death_audit_count: AtomicU32::new(0),
             last_death_audit_bits: AtomicU64::new(0),
             live_sync_gen: AtomicU64::new(0),
@@ -246,7 +252,12 @@ impl AppRuntimeState {
         });
         if let Some(ref mut t) = tactics {
             if let Some(ref dec) = archetype_decision {
-                if dec.switched {
+                // Single source of truth: align tactics & top-bar label with the active high-Elo
+                // archetype in BOTH default and pivoted states, while still respecting explicit
+                // off-meta live item overrides (e.g. Heartsteel Tank Katarina when no tank archetype exists).
+                let should_sync_tactics = dec.switched
+                    || !ocr::tactics::is_live_item_overridden_label(&t.self_archetype_label);
+                if should_sync_tactics {
                     let core_items: &[u32] = effective_build
                         .and_then(|b| b.build_archetypes.iter().find(|a| a.key == dec.key))
                         .and_then(|a| a.core.first())
@@ -325,8 +336,43 @@ impl AppRuntimeState {
         let _ = app.emit("live:client", &lc);
     }
 
+    /// Return per-match cached personal augment `(games, wins)` map without re-reading SQLite mid-match.
+    pub async fn get_personal_augment_map_cached(
+        &self,
+        local_puuid: &str,
+    ) -> HashMap<u32, (u32, u32)> {
+        if local_puuid.trim().is_empty() {
+            return HashMap::new();
+        }
+        let cur_gen = self.session_gen.load(Ordering::SeqCst);
+        {
+            let guard = self.personal_aug_cache.read().await;
+            if let Some((ref p, g, ref map)) = *guard {
+                if g == cur_gen && p == local_puuid {
+                    return map.clone();
+                }
+            }
+        }
+        let st_ref = Arc::clone(&self.storage);
+        let p_ref = local_puuid.to_string();
+        let computed = tokio::task::spawn_blocking(move || {
+            crate::lcu::analytics::compute_personal_augment_map(&st_ref, &p_ref)
+        })
+        .await
+        .unwrap_or_default();
+        {
+            let mut guard = self.personal_aug_cache.write().await;
+            *guard = Some((local_puuid.to_string(), cur_gen, computed.clone()));
+        }
+        computed
+    }
+
     /// Capture lightweight O(1)-Arc OCR context without blocking on network hero-build fetches.
     pub async fn capture_ocr_context(&self, app: &AppHandle) -> OcrContext {
+        self.capture_ocr_context_inner(app, true).await
+    }
+
+    async fn capture_ocr_context_inner(&self, app: &AppHandle, include_personal: bool) -> OcrContext {
         let hex_data = Arc::clone(&*self.hex_data.read().await);
         let ddragon = Arc::clone(&*self.ddragon.read().await);
         let big_data = Arc::clone(&*self.big_data_stages.read().await);
@@ -365,14 +411,8 @@ impl AppRuntimeState {
             .as_ref()
             .map(|s| s.puuid.clone())
             .unwrap_or_default();
-        let personal_aug_map = if !local_puuid.is_empty() {
-            let st_ref = Arc::clone(&self.storage);
-            let p_ref = local_puuid.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::lcu::analytics::compute_personal_augment_map(&st_ref, &p_ref)
-            })
-            .await
-            .unwrap_or_default()
+        let personal_aug_map = if include_personal && !local_puuid.is_empty() {
+            self.get_personal_augment_map_cached(&local_puuid).await
         } else {
             HashMap::new()
         };
@@ -438,12 +478,45 @@ pub async fn clear_live_state(app: &AppHandle, state: &AppRuntimeState) {
         let mut ad = state.auto_detect.write().await;
         ad.reset();
     }
+    {
+        let mut cache = state.personal_aug_cache.write().await;
+        *cache = None;
+    }
     state.death_audit_count.store(0, Ordering::Relaxed);
     state.last_death_audit_bits.store(0, Ordering::Relaxed);
     let _ = app.emit("live:snapshot", &empty_game);
     let _ = app.emit("live:client", &empty_client);
     let _ = app.emit("live:hero-build", Option::<HexHeroBuildDetail>::None);
     let _ = app.emit("ocr:augment-clear", true);
+}
+
+/// Preserve OCR-detected pre-pick Champion Cards AND their computed personal win-rate stats
+/// across LCU roster refreshes (Phase 1 & Phase 2) while `local_champion_id == 0`.
+/// Also prevents a stale 2-card or empty snapshot from regressing a newer 3-card OCR upgrade.
+fn preserve_champ_select_ocr_cards(snap: &mut LiveGameSnapshot, prev: &LiveGameSnapshot) -> bool {
+    if snap.phase != GameflowPhase::ChampSelect
+        || snap.local_champion_id != 0
+        || prev.phase != GameflowPhase::ChampSelect
+        || prev.offered_champion_ids.is_empty()
+    {
+        return false;
+    }
+    let snap_valid = snap.offered_champion_ids.iter().filter(|&&id| id > 0).count();
+    let prev_valid = prev.offered_champion_ids.iter().filter(|&&id| id > 0).count();
+    let mut changed = false;
+    if snap.offered_champion_ids.is_empty() || prev_valid > snap_valid {
+        snap.offered_champion_ids = prev.offered_champion_ids.clone();
+        changed = true;
+    }
+    for &cid in &snap.offered_champion_ids {
+        if cid > 0 && !snap.personal_champion_stats.contains_key(&cid) {
+            if let Some(mem) = prev.personal_champion_stats.get(&cid) {
+                snap.personal_champion_stats.insert(cid, mem.clone());
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 pub fn spawn_live_roster_refresh(
@@ -485,20 +558,34 @@ pub fn spawn_live_roster_refresh(
         let catalog = Arc::clone(&*state.ddragon.read().await);
         let hex_data = Arc::clone(&*state.hex_data.read().await);
 
-        // Phase 1: 0ms instant paint from local SQLite cache
-        live::hydrate_snapshot_from_cache(&mut snap, &state.storage, &catalog, &hex_data);
-        // Preserve OCR-detected pre-pick Champion Cards while local_champion_id == 0
-        if snap.phase == GameflowPhase::ChampSelect
-            && snap.local_champion_id == 0
-            && snap.offered_champion_ids.is_empty()
+        // Preserve OCR-detected pre-pick Champion Cards BEFORE hydrating local SQLite cache
+        // so `refresh_personal_memory_for_snapshot` computes personal win rates for offered cards too!
         {
             let prev = state.live_game.read().await;
-            if prev.phase == GameflowPhase::ChampSelect && !prev.offered_champion_ids.is_empty() {
-                snap.offered_champion_ids = prev.offered_champion_ids.clone();
-            }
+            preserve_champ_select_ocr_cards(&mut snap, &prev);
+        }
+
+        // Phase 1: Offload local SQLite cache hydration to blocking thread pool (zero async stalls)
+        let storage_p1 = Arc::clone(&state.storage);
+        let catalog_p1 = Arc::clone(&catalog);
+        let hex_p1 = Arc::clone(&hex_data);
+        snap = match tokio::task::spawn_blocking(move || {
+            live::hydrate_snapshot_from_cache(&mut snap, &storage_p1, &catalog_p1, &hex_p1);
+            snap
+        })
+        .await
+        {
+            Ok(hydrated) => hydrated,
+            Err(_) => return,
+        };
+
+        if state.live_sync_gen.load(Ordering::SeqCst) != my_gen {
+            return;
         }
         {
             let mut guard = state.live_game.write().await;
+            // Re-merge in case OCR finished while Phase 1 SQLite hydration was in flight
+            preserve_champ_select_ocr_cards(&mut snap, &guard);
             *guard = snap.clone();
         }
         let _ = app.emit("live:snapshot", &snap);
@@ -533,6 +620,8 @@ pub fn spawn_live_roster_refresh(
             }
             {
                 let mut guard = state.live_game.write().await;
+                // Preserve OCR cards & personal win-rate stats discovered during the 1-3s Phase 2 network sync
+                preserve_champ_select_ocr_cards(&mut snap, &guard);
                 *guard = snap.clone();
             }
             let _ = app.emit("live:snapshot", &snap);
@@ -553,6 +642,16 @@ pub fn spawn_augment_ocr_watcher(
     state: Arc<AppRuntimeState>,
     initial_game_rect: Option<ScreenRect>,
     precomputed_first: Option<OcrAugmentResultEvent>,
+) {
+    spawn_augment_ocr_watcher_with_sig(app, state, initial_game_rect, precomputed_first, None);
+}
+
+fn spawn_augment_ocr_watcher_with_sig(
+    app: AppHandle,
+    state: Arc<AppRuntimeState>,
+    initial_game_rect: Option<ScreenRect>,
+    precomputed_first: Option<OcrAugmentResultEvent>,
+    precomputed_sig: Option<u64>,
 ) {
     let my_gen = state.augments_watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
     state.augments_active.store(true, Ordering::SeqCst);
@@ -600,7 +699,10 @@ pub fn spawn_augment_ocr_watcher(
             personal_aug_map,
         } = ctx;
 
-        let run_once = |rect: Option<ScreenRect>, build_for_scan: Option<HexHeroBuildDetail>| {
+        let run_once = |rect: Option<ScreenRect>,
+                        build_for_scan: Option<HexHeroBuildDetail>,
+                        prev_sig: Option<u64>,
+                        allow_skip: bool| {
             let hex_c = Arc::clone(&hex_data);
             let dd_c = Arc::clone(&ddragon);
             let bd_c = Arc::clone(&big_data);
@@ -608,7 +710,7 @@ pub fn spawn_augment_ocr_watcher(
             let tactics_c = tactics.clone();
             let rules_c = special_rules.clone();
             tokio::task::spawn_blocking(move || {
-                ocr::run_native_augment_ocr(
+                ocr::run_native_augment_ocr_with_sig(
                     rect,
                     &hex_c,
                     hero_id,
@@ -619,6 +721,9 @@ pub fn spawn_augment_ocr_watcher(
                     current_round,
                     &bd_c,
                     &dd_c,
+                    prev_sig,
+                    allow_skip,
+                    false,
                 )
             })
         };
@@ -626,6 +731,9 @@ pub fn spawn_augment_ocr_watcher(
         ocr::reset_mouse_click_latch();
         let mut watch_tracker = ocr::AugmentWatchTracker::default();
         let mut last_emitted_event: Option<OcrAugmentResultEvent> = None;
+        let mut last_strip_sig: Option<u64> = precomputed_sig;
+        let mut last_scored_picked: Vec<u32> = state.picked_augments.read().await.clone();
+        let mut last_had_build: bool = hero_build.is_some();
         let mut scan_idx: usize = 0;
         let mut current_card_count: usize = 3;
         let mut last_hovered_slot: Option<usize> = None;
@@ -725,13 +833,39 @@ pub fn spawn_augment_ocr_watcher(
             } else {
                 hero_build.clone()
             };
+            let latest_picked_pre = state.picked_augments.read().await.clone();
+            let all_matched_prev = last_emitted_event
+                .as_ref()
+                .map(|e| e.slots.len() >= 3 && e.slots.iter().all(|s| s.matched))
+                .unwrap_or(false);
+            let allow_static_skip = scan_idx > 0
+                && watch_tracker.has_seen_modal
+                && !tab_held
+                && all_matched_prev
+                && latest_picked_pre == last_scored_picked
+                && latest_build.is_some() == last_had_build;
 
-            let Ok(mut event) = run_once(rect, latest_build.clone()).await else {
+            let Ok((maybe_event, next_sig)) =
+                run_once(rect, latest_build.clone(), last_strip_sig, allow_static_skip).await
+            else {
                 break;
             };
             if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
                 return;
             }
+            if next_sig.is_some() {
+                last_strip_sig = next_sig;
+            }
+            let Some(mut event) = maybe_event else {
+                // Title strip pixels are byte-for-byte identical while all cards are already cleanly matched:
+                // skip PaddleOCR + WinRT bonus OCR + IPC emit (0ms CPU), while preserving hover & 50ms click tracking.
+                if let Some(slot) = cursor_slot_before_scan {
+                    last_hovered_slot = Some(slot);
+                }
+                scan_idx += 1;
+                sleep_sampling_clicks(400, rect, current_card_count, &mut last_card_click).await;
+                continue;
+            };
             if event.card_count == 3 || event.card_count == 4 {
                 current_card_count = event.card_count as usize;
             }
@@ -764,6 +898,8 @@ pub fn spawn_augment_ocr_watcher(
             // Apply dual-augment combo boost AFTER healing with fresh picked_augments so healed combo
             // cards preserve `is_best_pick` and manual side-panel toggles take effect immediately!
             let latest_picked = state.picked_augments.read().await.clone();
+            last_scored_picked = latest_picked.clone();
+            last_had_build = latest_build.is_some();
             ocr::apply_dual_augment_combo_boost(
                 &mut event.slots,
                 &latest_picked,
@@ -888,18 +1024,25 @@ fn spawn_silent_augment_auto_probe(
     state: Arc<AppRuntimeState>,
     game_rect: ScreenRect,
     inflight: Arc<AtomicBool>,
+    last_sig_atom: Arc<AtomicU64>,
 ) {
     let start_session_gen = state.session_gen.load(Ordering::SeqCst);
     let start_watch_gen = state.augments_watch_gen.load(Ordering::SeqCst);
     tauri::async_runtime::spawn(async move {
-        let ctx = state.capture_ocr_context(&app).await;
+        // Zero SQLite I/O on empty frames: personal augment map is fetched (from per-match RAM cache)
+        // ONLY if this probe actually detects >= 2 augment cards on screen!
+        let ctx = state.capture_ocr_context_inner(&app, false).await;
         if ctx.hex_data.catalog.is_empty() {
             inflight.store(false, Ordering::Release);
             return;
         }
+        let prev_sig = match last_sig_atom.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v),
+        };
 
         let res = tokio::task::spawn_blocking(move || {
-            let mut ev = ocr::run_native_augment_ocr(
+            let (maybe_ev, next_sig) = ocr::run_native_augment_ocr_with_sig(
                 Some(game_rect),
                 &ctx.hex_data,
                 ctx.hero_id,
@@ -910,30 +1053,59 @@ fn spawn_silent_augment_auto_probe(
                 ctx.current_round,
                 &ctx.big_data,
                 &ctx.ddragon,
+                prev_sig,
+                true,
+                true,
             );
-            ocr::apply_dual_augment_combo_boost(
-                &mut ev.slots,
-                &ctx.picked_augments,
-                ctx.hero_build.as_ref(),
-                &ctx.hex_data,
-            );
-            ocr::apply_personal_augment_memory(&mut ev.slots, &ctx.personal_aug_map);
-            ev
+            let ev_opt = maybe_ev.map(|mut ev| {
+                ocr::apply_dual_augment_combo_boost(
+                    &mut ev.slots,
+                    &ctx.picked_augments,
+                    ctx.hero_build.as_ref(),
+                    &ctx.hex_data,
+                );
+                ev
+            });
+            (ev_opt, next_sig)
         })
         .await;
 
-        if let Ok(event) = res {
-            let matched_count = event.slots.iter().filter(|s| s.matched).count();
-            let still_in_progress =
-                state.connection.read().await.phase == GameflowPhase::InProgress;
-            let same_session = state.session_gen.load(Ordering::SeqCst) == start_session_gen
-                && state.augments_watch_gen.load(Ordering::SeqCst) == start_watch_gen;
-            if matched_count >= 2
-                && still_in_progress
-                && same_session
-                && !state.augments_active.load(Ordering::Acquire)
-            {
-                spawn_augment_ocr_watcher(app, Arc::clone(&state), Some(game_rect), Some(event));
+        if let Ok((maybe_event, next_sig)) = res {
+            if let Some(s) = next_sig {
+                last_sig_atom.store(s, Ordering::Relaxed);
+            }
+            if let Some(mut event) = maybe_event {
+                let matched_count = event.slots.iter().filter(|s| s.matched).count();
+                let still_in_progress =
+                    state.connection.read().await.phase == GameflowPhase::InProgress;
+                let same_session = state.session_gen.load(Ordering::SeqCst) == start_session_gen
+                    && state.augments_watch_gen.load(Ordering::SeqCst) == start_watch_gen;
+                if matched_count >= 2
+                    && still_in_progress
+                    && same_session
+                    && !state.augments_active.load(Ordering::Acquire)
+                {
+                    let local_puuid = state
+                        .connection
+                        .read()
+                        .await
+                        .summoner
+                        .as_ref()
+                        .map(|s| s.puuid.clone())
+                        .unwrap_or_default();
+                    if !local_puuid.is_empty() {
+                        let personal_aug_map =
+                            state.get_personal_augment_map_cached(&local_puuid).await;
+                        ocr::apply_personal_augment_memory(&mut event.slots, &personal_aug_map);
+                    }
+                    spawn_augment_ocr_watcher_with_sig(
+                        app,
+                        Arc::clone(&state),
+                        Some(game_rect),
+                        Some(event),
+                        next_sig,
+                    );
+                }
             }
         }
         inflight.store(false, Ordering::Release);
@@ -1282,7 +1454,13 @@ pub fn spawn_fsm_loop(
         let live_client_inflight = Arc::new(AtomicBool::new(false));
         let mut last_auto_probe_at: Option<Instant> = None;
         let auto_probe_inflight = Arc::new(AtomicBool::new(false));
+        let auto_probe_last_sig = Arc::new(AtomicU64::new(0));
+        let mut prev_augments_active = false;
+        let mut cached_layout_ver: u64 = 0;
+        let mut cached_layout_cfg = state.layout.read().await.clone();
         let mut last_draft_ocr_at: Option<Instant> = None;
+        let mut two_card_watch_started_at: Option<Instant> = None;
+        let two_card_last_sig = Arc::new(AtomicU64::new(0));
         let draft_ocr_inflight = Arc::new(AtomicBool::new(false));
         let mut last_cursor_by_surface: HashMap<&'static str, overlay::OverlayCursorEvent> =
             HashMap::new();
@@ -1454,6 +1632,10 @@ pub fn spawn_fsm_loop(
 
             // 2. Check OCR-driven augment overlay presence flag (auto-cleared when modal closes)
             let augments_active = state.augments_active.load(Ordering::Acquire);
+            if prev_augments_active && !augments_active {
+                auto_probe_last_sig.store(0, Ordering::Relaxed);
+            }
+            prev_augments_active = augments_active;
 
             // 3. Throttled credential discovery, WS lifecycle, & HTTP snapshot reconciliation
             let poll_interval = if ws_connected {
@@ -1586,6 +1768,9 @@ pub fn spawn_fsm_loop(
             }
             if current_live_phase != last_live_phase {
                 last_live_phase = current_live_phase.clone();
+                two_card_watch_started_at = None;
+                two_card_last_sig.store(0, Ordering::Relaxed);
+                auto_probe_last_sig.store(0, Ordering::Relaxed);
                 match current_live_phase {
                     GameflowPhase::ChampSelect | GameflowPhase::InProgress => {
                         last_champ_select_refresh_at = Some(now);
@@ -1719,13 +1904,24 @@ pub fn spawn_fsm_loop(
             }
 
             // 4. Drive overlays unless desktop preview is currently active
-            let game_rect = overlay::find_riot_game_client_rect();
+            let layout_ver = state.layout_version.load(Ordering::Relaxed);
+            if layout_ver != cached_layout_ver {
+                cached_layout_cfg = state.layout.read().await.clone();
+                cached_layout_ver = layout_ver;
+            }
+            let cfg = &cached_layout_cfg;
+            let game_rect = if preview_rem.is_some()
+                || effective_snap.phase == GameflowPhase::InProgress
+            {
+                overlay::find_riot_game_client_rect()
+            } else {
+                None
+            };
             let game_window_found = game_rect.is_some();
             let side_visible = state.side_overlays_visible.load(Ordering::Relaxed);
 
             if let Some(rem) = preview_rem {
                 was_preview = true;
-                let cfg = state.layout.read().await.clone();
                 let mut visible_surfaces = Vec::new();
                 if cfg.augments.enabled {
                     visible_surfaces.push("overlay-augments".to_string());
@@ -1760,7 +1956,6 @@ pub fn spawn_fsm_loop(
                 tracker.invalidate();
             }
 
-            let layout_ver = state.layout_version.load(Ordering::Relaxed);
             let mut visible_surfaces: Vec<String> = Vec::new();
             let mut augments_shown = false;
 
@@ -1770,7 +1965,6 @@ pub fn spawn_fsm_loop(
                 match effective_snap.phase {
                     GameflowPhase::InProgress => {
                         if let Some(rect) = game_rect {
-                            let cfg = state.layout.read().await.clone();
                             tracker.sync_hide(&app, "overlay-draft");
 
                             let death_active = {
@@ -1862,6 +2056,7 @@ pub fn spawn_fsm_loop(
                                                 Arc::clone(&state),
                                                 rect,
                                                 Arc::clone(&auto_probe_inflight),
+                                                Arc::clone(&auto_probe_last_sig),
                                             );
                                         }
                                     }
@@ -1896,7 +2091,6 @@ pub fn spawn_fsm_loop(
                         }
                     }
                     GameflowPhase::ChampSelect => {
-                        let cfg = state.layout.read().await.clone();
                         tracker.sync_hide(&app, "overlay-augments");
                         tracker.sync_hide(&app, "overlay-death");
                         tracker.sync_hide(&app, "overlay-build");
@@ -1911,14 +2105,28 @@ pub fn spawn_fsm_loop(
                             Some(2400) | Some(3270) | Some(450)
                         );
                         if is_aram_or_kiwi {
-                            let (need_fast_poll, need_card_ocr) = {
+                            let (need_fast_poll, need_card_ocr, watching_third_card) = {
                                 let lg = state.live_game.read().await;
                                 let unpicked = lg.phase != GameflowPhase::ChampSelect || lg.local_champion_id == 0;
                                 // Keep retrying OCR while unpicked whenever fewer than 2 valid cards are found
                                 // OR any slot in a 2/3-card layout is still unrecognized (0) — heals card flip-in misses!
                                 let valid_offered = lg.offered_champion_ids.iter().filter(|&&id| id > 0).count();
                                 let has_missing_slot = lg.offered_champion_ids.iter().any(|&id| id <= 0);
-                                (unpicked, unpicked && (valid_offered < 2 || has_missing_slot))
+                                let base_need = unpicked && (valid_offered < 2 || has_missing_slot);
+                                // Delayed 3rd-card watch: when 2 complete cards are shown and player has not picked yet,
+                                // keep a bounded 15s low-frequency (750ms) pixel-hash-gated 3-card probe so delayed
+                                // 3rd-card reveals upgrade smoothly with near-0% CPU when the screen is static.
+                                let two_card_complete =
+                                    unpicked && lg.offered_champion_ids.len() == 2 && valid_offered == 2;
+                                let watch_third = if two_card_complete {
+                                    let started = *two_card_watch_started_at.get_or_insert(now);
+                                    now.duration_since(started) < Duration::from_secs(15)
+                                } else {
+                                    two_card_watch_started_at = None;
+                                    two_card_last_sig.store(0, Ordering::Relaxed);
+                                    false
+                                };
+                                (unpicked, base_need || watch_third, watch_third && !base_need)
                             };
                             if need_fast_poll {
                                 // WS already pushes ChampSelectUpdated live; keep HTTP fallback gentle (2s)
@@ -1939,8 +2147,13 @@ pub fn spawn_fsm_loop(
                             }
                             if need_card_ocr {
                                 if let Some(anchor) = lobby_anchor {
+                                    let ocr_interval = if watching_third_card {
+                                        Duration::from_millis(750)
+                                    } else {
+                                        Duration::from_millis(550)
+                                    };
                                     let ocr_due = last_draft_ocr_at
-                                        .map(|t| t.elapsed() >= Duration::from_millis(550))
+                                        .map(|t| t.elapsed() >= ocr_interval)
                                         .unwrap_or(true);
                                     if ocr_due
                                         && draft_ocr_inflight
@@ -1956,6 +2169,11 @@ pub fn spawn_fsm_loop(
                                         let app_c = app.clone();
                                         let st_c = Arc::clone(&state);
                                         let flag_c = Arc::clone(&draft_ocr_inflight);
+                                        let sig_c = Arc::clone(&two_card_last_sig);
+                                        let prev_sig = match sig_c.load(Ordering::Relaxed) {
+                                            0 => None,
+                                            v => Some(v),
+                                        };
                                         // Guard against match-exit stale writes with session_gen (NOT live_sync_gen),
                                         // so concurrent ChampSelect WS/HTTP roster refreshes never drop valid card OCR!
                                         let sgen_c = state.session_gen.load(Ordering::SeqCst);
@@ -1969,14 +2187,18 @@ pub fn spawn_fsm_loop(
                                                 .clone();
                                             let dd_ocr = Arc::clone(&dd);
                                             let res = tokio::task::spawn_blocking(move || {
-                                                ocr::run_champ_select_cards_ocr_with_hint(
+                                                ocr::run_champ_select_cards_ocr_with_hint_and_sig(
                                                     anchor,
                                                     &dd_ocr,
                                                     &existing_cards,
+                                                    prev_sig,
                                                 )
                                             })
                                             .await;
-                                            if let Ok(ids) = res {
+                                            if let Ok((ids, next_sig)) = res {
+                                                if let Some(s) = next_sig {
+                                                    sig_c.store(s, Ordering::Relaxed);
+                                                }
                                                 let has_any_valid = ids.iter().any(|&id| id > 0);
                                                 if has_any_valid
                                                     && st_c.session_gen.load(Ordering::SeqCst) == sgen_c
@@ -2018,12 +2240,20 @@ pub fn spawn_fsm_loop(
                                                             })
                                                             .await
                                                         {
-                                                            {
+                                                            let final_snap = {
                                                                 let mut lg = st_c.live_game.write().await;
-                                                                lg.personal_champion_stats =
-                                                                    enriched.personal_champion_stats.clone();
+                                                                for (cid, mem) in enriched.personal_champion_stats {
+                                                                    lg.personal_champion_stats.insert(cid, mem);
+                                                                }
+                                                                if lg.phase == GameflowPhase::ChampSelect {
+                                                                    Some(lg.clone())
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            };
+                                                            if let Some(to_emit) = final_snap {
+                                                                let _ = app_c.emit("live:snapshot", &to_emit);
                                                             }
-                                                            let _ = app_c.emit("live:snapshot", &enriched);
                                                         }
                                                     }
                                                 }
@@ -2197,5 +2427,72 @@ mod tests {
             ),
             PostGameSyncAction::None
         );
+    }
+
+    #[test]
+    fn preserve_champ_select_ocr_cards_retains_personal_stats_and_prevents_3card_regression() {
+        use crate::lcu::analytics::PersonalChampionMemory;
+
+        let mut prev = LiveGameSnapshot {
+            phase: GameflowPhase::ChampSelect,
+            local_champion_id: 0,
+            offered_champion_ids: vec![147, 43],
+            ..Default::default()
+        };
+        prev.personal_champion_stats.insert(
+            147,
+            PersonalChampionMemory {
+                champion_id: 147,
+                games: 12,
+                wins: 8,
+                win_rate: 8.0 / 12.0,
+                avg_score: Some(8.4),
+                status: "ace".into(),
+            },
+        );
+
+        // Phase 1 / Phase 2 refresh returns empty offered_champion_ids -> must keep both cards AND personal stats
+        let mut fresh = LiveGameSnapshot {
+            phase: GameflowPhase::ChampSelect,
+            local_champion_id: 0,
+            offered_champion_ids: vec![],
+            ..Default::default()
+        };
+        assert!(preserve_champ_select_ocr_cards(&mut fresh, &prev));
+        assert_eq!(fresh.offered_champion_ids, vec![147, 43]);
+        assert_eq!(
+            fresh.personal_champion_stats.get(&147).map(|m| m.games),
+            Some(12)
+        );
+
+        // Stale 2-card Phase 2 snapshot must NOT regress a 3-card upgrade that arrived mid-flight
+        prev.offered_champion_ids = vec![147, 43, 99];
+        prev.personal_champion_stats.insert(
+            99,
+            PersonalChampionMemory {
+                champion_id: 99,
+                games: 6,
+                wins: 2,
+                win_rate: 2.0 / 6.0,
+                avg_score: Some(5.2),
+                status: "trap".into(),
+            },
+        );
+        assert!(preserve_champ_select_ocr_cards(&mut fresh, &prev));
+        assert_eq!(fresh.offered_champion_ids, vec![147, 43, 99]);
+        assert_eq!(
+            fresh.personal_champion_stats.get(&99).map(|m| m.status.as_str()),
+            Some("trap")
+        );
+
+        // Once player picks a champion (local_champion_id > 0), offered cards are NOT restored
+        let mut picked = LiveGameSnapshot {
+            phase: GameflowPhase::ChampSelect,
+            local_champion_id: 147,
+            offered_champion_ids: vec![],
+            ..Default::default()
+        };
+        assert!(!preserve_champ_select_ocr_cards(&mut picked, &prev));
+        assert!(picked.offered_champion_ids.is_empty());
     }
 }

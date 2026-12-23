@@ -225,13 +225,14 @@ const POKE_MAGE_IDS: &[i64] = &[
     800, // 梅尔
     893, // 阿萝拉
     901, // 斯莫德
+    147, // 萨勒芬妮 (海斗高分 57%+ 主流为 AP 消耗，软辅仅 0.48%)
 ];
 
 /// Classic AP-nuke-capable Tanks/Engage champs (e.g., Malphite, Nunu, Blitz, Amumu, Shyvana, Gragas, Cho, Maokai, Zac).
 const AP_NUKE_TANK_IDS: &[i64] = &[54, 20, 53, 32, 102, 79, 31, 57, 154, 89, 111, 113];
 
 /// Enchanters / Healing-Shielding Supports.
-const ENCHANTER_IDS: &[i64] = &[16, 117, 40, 267, 37, 147, 902, 350, 43, 888, 427, 26];
+const ENCHANTER_IDS: &[i64] = &[16, 117, 40, 267, 37, 902, 350, 43, 888, 427, 26];
 
 /// Champions with high inherent self-healing (triggers Grievous Wounds awareness).
 const HIGH_SUSTAIN_IDS: &[i64] = &[266, 36, 122, 19, 8, 50, 48, 2, 114, 39, 120, 777, 157, 234, 82, 517, 420, 141, 200, 950];
@@ -400,7 +401,13 @@ pub fn classify_live_player(
         DamageProfile::Ap
     } else if ad_total >= 35.0 && ad_total >= ap_total {
         DamageProfile::Ad
-    } else if has_tag("Mage") || arch == KiwiArchetype::Enchanter {
+    } else if has_tag("Mage")
+        || arch == KiwiArchetype::Enchanter
+        || (arch == KiwiArchetype::PokeMage
+            && !matches!(cid, 126 | 901)
+            && !has_tag("Marksman")
+            && !has_tag("Fighter"))
+    {
         DamageProfile::Ap
     } else if arch == KiwiArchetype::Tank {
         DamageProfile::Tank
@@ -1245,6 +1252,19 @@ fn arch_key_has_any(arch_key: &str, preds: &[&str]) -> bool {
             || k.split(['_', '-', ' ', '/'])
                 .any(|tok| tok == p)
     })
+}
+
+/// Returns `true` if `self_archetype_label` was already overridden by live off-meta items
+/// in `classify_live_player` (e.g. Heartsteel Tank Katarina -> "转肉坦", AP Malphite -> "AP爆发(刺)").
+pub fn is_live_item_overridden_label(self_archetype_label: &str) -> bool {
+    let note = self_archetype_label
+        .split_once('·')
+        .map(|(_, r)| r.trim())
+        .unwrap_or_else(|| self_archetype_label.trim());
+    matches!(
+        note,
+        "法坦半肉" | "AP爆发(刺)" | "转肉坦" | "半肉流" | "AP消耗" | "穿甲丢子" | "输出法师"
+    )
 }
 
 pub fn apply_pivoted_archetype_to_tactics(
@@ -2975,5 +2995,20 @@ mod tests {
         apply_pivoted_archetype_to_tactics(&mut ap_onhit, "on_hit", Some("特效流"), &[3115, 3124], &dd);
         assert_eq!(ap_onhit.self_archetype, KiwiArchetype::Marksman);
         assert_eq!(ap_onhit.self_damage_profile, DamageProfile::Hybrid);
+    }
+
+    #[test]
+    fn seraphine_defaults_to_poke_mage_prior_and_live_override_helper_matches() {
+        let dd = DDragonCatalog::default();
+        let (sera, _, _) = classify_live_player(147, "萨勒芬妮", &[], &dd);
+        assert_eq!(sera.archetype, KiwiArchetype::PokeMage);
+        assert_eq!(sera.damage_profile, DamageProfile::Ap);
+        let (jayce, _, _) = classify_live_player(126, "杰斯", &[], &dd);
+        assert_eq!(jayce.archetype, KiwiArchetype::PokeMage);
+        assert_eq!(jayce.damage_profile, DamageProfile::Ad);
+        assert!(!is_live_item_overridden_label(&format!("萨勒芬妮·{}", sera.build_note)));
+        assert!(is_live_item_overridden_label("卡特琳娜·转肉坦"));
+        assert!(is_live_item_overridden_label("墨菲特·AP爆发(刺)"));
+        assert!(!is_live_item_overridden_label("卡尔玛·软辅功能"));
     }
 }

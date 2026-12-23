@@ -551,7 +551,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
         <template v-for="h in benchSlotsInOrder" :key="`${h.slotIndex}-${h.championId}`">
           <div
             v-if="h.championId > 0"
-            class="absolute flex flex-col items-center justify-center rounded-lg border px-1 py-1 shadow-[0_6px_18px_rgba(0,0,0,0.82)] backdrop-blur-md"
+            class="absolute flex flex-col items-center justify-center rounded-lg border px-1 py-1 shadow-[0_6px_18px_rgba(0,0,0,0.82)]"
             :style="benchSlotBadgeStyle(h.slotIndex)"
             :class="[
               h.championId === bestBenchId
@@ -618,7 +618,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
       <!-- COMPACT CURRENT HERO QUICK INTEL (Post-pick ONLY, tucked neatly in empty lower-left above chat; NEVER touches right edge!) -->
       <div
         v-if="!prePickMode && localChampView"
-        class="absolute bottom-[13.5%] left-[1.0%] w-[23.5%] rounded-xl border border-[#38d9e8]/45 bg-[#090e17]/93 p-3 shadow-2xl backdrop-blur-md"
+        class="absolute bottom-[13.5%] left-[1.0%] w-[23.5%] rounded-xl border border-[#38d9e8]/45 bg-[#090e17]/95 p-3 shadow-2xl"
       >
         <div class="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
           <div class="flex min-w-0 items-center gap-2">
@@ -765,7 +765,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
     <template v-else>
       <div
         v-if="orderedRiftMyTeam.length > 0"
-        class="absolute left-[22%] right-[22%] top-[8.8%] rounded-xl border border-[#38bdf8]/45 bg-[#090e17]/92 px-2.5 py-1.5 shadow-2xl backdrop-blur-md"
+        class="absolute left-[22%] right-[22%] top-[8.8%] rounded-xl border border-[#38bdf8]/45 bg-[#090e17]/94 px-2.5 py-1.5 shadow-2xl"
       >
         <div class="mb-1 flex items-center justify-between gap-2">
           <div class="flex min-w-0 items-center gap-1.5">

@@ -327,7 +327,14 @@ impl PaddleRecEngine {
         std::thread::scope(|s| {
             let handles: Vec<_> = imgs
                 .iter()
-                .map(|img| s.spawn(move || self.recognize_bgra(img).unwrap_or_default()))
+                .map(|img| {
+                    s.spawn(move || {
+                        // Windows child threads start at THREAD_PRIORITY_NORMAL regardless of caller priority;
+                        // explicitly lower each parallel ONNX worker to BELOW_NORMAL so game FPS is untouched.
+                        let _prio_guard = super::BgThreadPriorityGuard::enter();
+                        self.recognize_bgra(img).unwrap_or_default()
+                    })
+                })
                 .collect();
             handles
                 .into_iter()

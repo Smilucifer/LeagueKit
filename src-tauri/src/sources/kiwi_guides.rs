@@ -995,6 +995,12 @@ pub fn enrich_hero_build(
         sums.truncate(3);
         detail.summoners = sums;
 
+        // Tiered archetype gating:
+        // - Mainstream archetypes (`pick_rate >= 5% && samples >= 100`) are ranked first by win rate
+        //   so the default preset is always a proven strong mainstream route (never hijacked by 0.5% niche builds).
+        // - Secondary off-meta archetypes (`pick_rate < 5% && samples >= 500`, e.g. Seraphine utility 3.4k games)
+        //   are preserved AFTER mainstream archetypes so players who explicitly buy/pick into them still pivot cleanly.
+        const MIN_SECONDARY_ARCH_SAMPLES: u64 = 500;
         let arch_samples = |a: &crate::sources::aramkit::AramkitHeroArchetype| -> u64 {
             a.profiles.iter().map(|p| p.sample_count).sum()
         };
@@ -1002,9 +1008,13 @@ pub fn enrich_hero_build(
             .archetypes
             .iter()
             .any(|a| a.pick_rate >= 0.05 && arch_samples(a) >= 100);
-        let mut arch_list: Vec<HexBuildArchetype> = Vec::new();
+        let mut mainstream_archs: Vec<HexBuildArchetype> = Vec::new();
+        let mut secondary_archs: Vec<HexBuildArchetype> = Vec::new();
         for arch in &he.archetypes {
-            if has_viable_arch && (arch.pick_rate < 0.05 || arch_samples(arch) < 100) {
+            let samples = arch_samples(arch);
+            let is_mainstream = arch.pick_rate >= 0.05 && samples >= 100;
+            let is_secondary = !is_mainstream && samples >= MIN_SECONDARY_ARCH_SAMPLES;
+            if has_viable_arch && !is_mainstream && !is_secondary {
                 continue;
             }
             let mut gated_profiles: Vec<&crate::sources::aramkit::AramkitHeroBuildProfile> = arch
@@ -1058,19 +1068,28 @@ pub fn enrich_hero_build(
             }
             apply_anti_luden_reorder(&mut rows);
             rows.truncate(4);
-            arch_list.push(HexBuildArchetype {
+            let built = HexBuildArchetype {
                 key: arch.key.clone(),
                 label: archetype_label_zh(&arch.key),
                 pick_rate: arch.pick_rate,
                 win_rate: arch.win_rate,
                 core: rows,
-            });
+            };
+            if !has_viable_arch || is_mainstream {
+                mainstream_archs.push(built);
+            } else {
+                secondary_archs.push(built);
+            }
         }
-        arch_list.sort_by(|a, b| {
+        let cmp_arch = |a: &HexBuildArchetype, b: &HexBuildArchetype| {
             b.win_rate
                 .total_cmp(&a.win_rate)
                 .then_with(|| b.pick_rate.total_cmp(&a.pick_rate))
-        });
+        };
+        mainstream_archs.sort_by(cmp_arch);
+        secondary_archs.sort_by(cmp_arch);
+        let mut arch_list = mainstream_archs;
+        arch_list.extend(secondary_archs);
         arch_list.truncate(4);
         detail.build_archetypes = arch_list;
     }
@@ -1915,5 +1934,88 @@ mod tests {
         assert!(!arch_matches_any("rapid", &["ap"]));
         assert!(arch_matches_any("ap_bruiser", &["ap"]));
         assert!(arch_matches_any("on_hit", &["on_hit"]));
+    }
+
+    #[test]
+    fn tiered_archetype_gating_keeps_mainstream_default_and_allows_secondary_pivot() {
+        use crate::sources::aramkit::{
+            AramkitHeroArchetype, AramkitHeroBuildProfile, AramkitHeroHighElo,
+        };
+
+        let mut detail = HexHeroBuildDetail {
+            champion_id: 147,
+            ..Default::default()
+        };
+        // Simulate Seraphine: AP is mainstream (57.45%), Utility is niche but large-sample (0.48%, 3486 games),
+        // plus a tiny-sample noise archetype (0.2%, 120 games) that must be filtered out,
+        // AND verify that even if a secondary archetype had higher raw win rate, mainstream still owns index 0.
+        let he = AramkitHeroHighElo {
+            champion_id: 147,
+            archetypes: vec![
+                AramkitHeroArchetype {
+                    key: "utility".into(),
+                    pick_rate: 0.0048,
+                    win_rate: 0.5400, // higher raw WR than AP, but <5% pick rate -> must stay secondary!
+                    profiles: vec![AramkitHeroBuildProfile {
+                        archetype: "utility".into(),
+                        item_ids: vec![3116, 6617, 2526],
+                        sample_count: 3486,
+                        pick_rate: 0.72,
+                        win_rate: 0.4891,
+                    }],
+                },
+                AramkitHeroArchetype {
+                    key: "ap".into(),
+                    pick_rate: 0.5745,
+                    win_rate: 0.5014,
+                    profiles: vec![AramkitHeroBuildProfile {
+                        archetype: "ap".into(),
+                        item_ids: vec![2503, 3116, 6653],
+                        sample_count: 105163,
+                        pick_rate: 0.2542,
+                        win_rate: 0.5108,
+                    }],
+                },
+                AramkitHeroArchetype {
+                    key: "tank".into(),
+                    pick_rate: 0.002,
+                    win_rate: 0.60,
+                    profiles: vec![AramkitHeroBuildProfile {
+                        archetype: "tank".into(),
+                        item_ids: vec![3084, 3075],
+                        sample_count: 120, // <500 samples -> dropped
+                        pick_rate: 0.50,
+                        win_rate: 0.60,
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+
+        enrich_hero_build(&mut detail, Some(&he));
+        let keys: Vec<&str> = detail.build_archetypes.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, vec!["ap", "utility"]);
+
+        // Default (0 items) stays AP; buying Moonstone (6617) pivots to utility with notice
+        let mut dd = DDragonCatalog::default();
+        dd.items.insert(
+            6617,
+            crate::sources::ddragon::ItemMeta {
+                id: 6617,
+                name: "月石再生器".into(),
+                gold_total: 2200,
+                ap: 25.0,
+                hp: 200.0,
+                heal_shield_power: 0.12,
+                ..Default::default()
+            },
+        );
+        let def = resolve_active_archetype(&detail, &[], &[], &dd).expect("default");
+        assert_eq!(def.key, "ap");
+        assert!(!def.switched);
+        let piv = resolve_active_archetype(&detail, &[6617], &[], &dd).expect("pivoted");
+        assert_eq!(piv.key, "utility");
+        assert!(piv.switched);
+        assert!(piv.notice.as_deref().unwrap_or("").contains("软辅流"));
     }
 }
