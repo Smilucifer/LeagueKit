@@ -114,7 +114,6 @@ export interface PersonalAugmentAudit {
   qualifiedCount: number;
   topBest: PersonalAugmentStatRow[];
   topTraps: PersonalAugmentStatRow[];
-  allQualified: PersonalAugmentStatRow[];
 }
 
 export interface HexDataSnapshot {
@@ -171,13 +170,6 @@ export interface HeroKiwiGuideSummary {
   dataVersion?: string | null;
 }
 
-export interface HexAugmentCombo {
-  augmentIds: [number, number];
-  sampleCount: number;
-  pickRate: number;
-  winRate: number;
-}
-
 export interface HexSummonerPair {
   spellIds: [number, number];
   sampleCount: number;
@@ -204,11 +196,8 @@ export interface HexHeroBuildDetail {
   firstItems: HexBuildItemRow[];
   situational: HexBuildItemRow[];
   skills: HexSkillPlan[];
-  partners: HexSynergyPartner[];
   guide?: HeroKiwiGuideSummary | null;
-  augmentCombos?: HexAugmentCombo[];
   summoners?: HexSummonerPair[];
   buildArchetypes?: HexBuildArchetype[];
   notice: string | null;
 }
-

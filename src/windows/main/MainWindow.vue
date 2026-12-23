@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onErrorCaptured, ref, watch } from "vue";
+import { computed, onErrorCaptured, onMounted, ref, watch } from "vue";
 import {
   Activity,
   Users,
@@ -52,6 +52,10 @@ watch(
   },
   { immediate: true }
 );
+
+onMounted(() => {
+  store.markMainMounted();
+});
 
 const viewError = ref<string | null>(null);
 

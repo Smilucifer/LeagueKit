@@ -18,10 +18,18 @@ import BuildAdvisorySection from "./build/BuildAdvisorySection.vue";
 import BuildNextGoalFooter from "./build/BuildNextGoalFooter.vue";
 import type { BuildAdvisory } from "@/types/ipc";
 
-const { layout } = useOverlayLayout();
+const { layout, previewActive } = useOverlayLayout();
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
 const { itemMeta: resolveItemMeta, itemIcon, itemName } = useDDragonHelpers();
+
+const shouldRender = computed(
+  () =>
+    layout.value.build.enabled &&
+    (previewActive.value ||
+      liveStore.client.connected ||
+      liveStore.game.phase === "InProgress")
+);
 
 // Protect HUD legibility over bright game VFX: gently clamp opacity to [0.92, 0.98]
 const safeOpacity = computed(() => {
@@ -31,14 +39,22 @@ const safeOpacity = computed(() => {
 });
 
 // Store both exact IDs and base IDs (iid % 10000) for Arena/KIWI item variant matching
+// Stabilize Set reference across 1Hz gold ticks when owned items have not changed
+let prevOwnedKey = "";
+let prevOwnedSet = new Set<number>();
 const ownedSet = computed(() => {
+  const rawIds = liveStore.client.ownedItemIds || [];
+  const key = rawIds.join(",");
+  if (key === prevOwnedKey) return prevOwnedSet;
   const set = new Set<number>();
-  for (const rawId of liveStore.client.ownedItemIds || []) {
+  for (const rawId of rawIds) {
     if (rawId > 0) {
       set.add(rawId);
       set.add(rawId % 10000);
     }
   }
+  prevOwnedKey = key;
+  prevOwnedSet = set;
   return set;
 });
 
@@ -75,8 +91,13 @@ const archetypeNote = computed(() => {
   return raw.includes("·") ? raw.split("·")[1]?.trim() || raw : raw;
 });
 
+let prevPickedKey = "";
+let prevPickedBadges: Array<{ id: number; name: string; level: string; iconUrl: string }> = [];
 const pickedAugmentBadges = computed(() => {
   const ids = liveStore.client.pickedAugments || [];
+  const catVer = matchesStore.hexData.fetchedAtMs;
+  const key = `${catVer}|${ids.join(",")}`;
+  if (key === prevPickedKey) return prevPickedBadges;
   const seen = new Set<number>();
   const result: Array<{ id: number; name: string; level: string; iconUrl: string }> = [];
   for (const aid of ids) {
@@ -91,6 +112,8 @@ const pickedAugmentBadges = computed(() => {
     });
     if (result.length >= 4) break;
   }
+  prevPickedKey = key;
+  prevPickedBadges = result;
   return result;
 });
 
@@ -101,6 +124,8 @@ const deathAuditCount = computed(() => liveStore.client.deathAuditCount ?? 0);
 const threatTags = computed(() => (tactics.value?.threatTags ?? []).slice(0, 4));
 
 // Section A: Augment-Linked Synergy Advisories (pin destiny_weapon first)
+let prevAugAdvKey = "";
+let prevAugAdvList: BuildAdvisory[] = [];
 const augmentAdvisories = computed<BuildAdvisory[]>(() => {
   const all = (liveStore.client.buildAdvisories || []).filter(isAugmentAdvisory);
   const sorted = [...all].sort((a, b) => {
@@ -109,19 +134,38 @@ const augmentAdvisories = computed<BuildAdvisory[]>(() => {
     if (aDest !== bDest) return aDest - bDest;
     return Number(a.satisfied) - Number(b.satisfied);
   });
-  return sorted.slice(0, 2);
+  const out = sorted.slice(0, 2);
+  const key = out
+    .map(
+      (a) =>
+        `${a.id}\0${a.kind}\0${a.satisfied}\0${a.urgency ?? ""}\0${a.triggerSource ?? ""}\0${a.title}\0${a.detail}\0${a.itemIds.join(".")}`
+    )
+    .join("|");
+  if (key === prevAugAdvKey) return prevAugAdvList;
+  prevAugAdvKey = key;
+  prevAugAdvList = out;
+  return out;
 });
 
 // Section B: Enemy-Equipment Counter Advisories (up to 3 unsatisfied, or 1 satisfied fallback)
+let prevCounterAdvKey = "";
+let prevCounterAdvList: BuildAdvisory[] = [];
 const counterAdvisories = computed<BuildAdvisory[]>(() => {
   const all = (liveStore.client.buildAdvisories || []).filter((a) => !isAugmentAdvisory(a));
   const pending = all
     .filter((a) => !a.satisfied)
     .sort((a, b) => urgencyScore(a.urgency) - urgencyScore(b.urgency));
-  if (pending.length > 0) {
-    return pending.slice(0, 3);
-  }
-  return all.slice(0, 1);
+  const out = pending.length > 0 ? pending.slice(0, 3) : all.slice(0, 1);
+  const key = out
+    .map(
+      (a) =>
+        `${a.id}\0${a.kind}\0${a.satisfied}\0${a.urgency ?? ""}\0${a.triggerSource ?? ""}\0${a.title}\0${a.detail}\0${a.itemIds.join(".")}`
+    )
+    .join("|");
+  if (key === prevCounterAdvKey) return prevCounterAdvList;
+  prevCounterAdvKey = key;
+  prevCounterAdvList = out;
+  return out;
 });
 
 const totalAdvisoryCount = computed(
@@ -395,6 +439,7 @@ const hasBuildContent = computed(() => {
 <template>
   <!-- Near-opaque Obsidian Hextech Right-Side Build HUD -->
   <div
+    v-if="shouldRender"
     class="hex-hud-shell flex h-full w-full flex-col overflow-hidden rounded-2xl border bg-[#0c111b]/[0.96] shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]"
     :class="isDead ? 'border-[#f59e0b]/65' : 'border-[#d4a853]/45'"
     :style="safeOpacity < 0.975 ? { opacity: safeOpacity } : undefined"
@@ -502,12 +547,6 @@ const hasBuildContent = computed(() => {
             <span v-if="deathAuditCount > 0" class="num text-[#fde68a]">
               ×{{ deathAuditCount }}
             </span>
-          </span>
-          <span
-            v-if="liveStore.client.respawnTimer > 0.5"
-            class="num shrink-0 text-[10px] font-bold text-[#fda4af]"
-          >
-            {{ liveStore.client.respawnTimer.toFixed(0) }}s 复活
           </span>
         </div>
 

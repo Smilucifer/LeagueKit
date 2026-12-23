@@ -1,36 +1,35 @@
 <script setup lang="ts">
-import { onMounted } from "vue";
+import { defineAsyncComponent, onMounted } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
 import type { SurfaceName } from "@/types/ipc";
-import MainWindow from "@/windows/main/MainWindow.vue";
-import OverlayAugments from "@/windows/overlays/OverlayAugments.vue";
-import OverlayDeath from "@/windows/overlays/OverlayDeath.vue";
-import OverlayBuild from "@/windows/overlays/OverlayBuild.vue";
-import OverlayPlayers from "@/windows/overlays/OverlayPlayers.vue";
-import OverlayDraft from "@/windows/overlays/OverlayDraft.vue";
+
+// Surface-level async code-splitting: each WebView2 process ONLY loads & parses its own bundle
+const MainWindow = defineAsyncComponent(() => import("@/windows/main/MainWindow.vue"));
+const OverlayAugments = defineAsyncComponent(
+  () => import("@/windows/overlays/OverlayAugments.vue")
+);
+const OverlayDeath = defineAsyncComponent(() => import("@/windows/overlays/OverlayDeath.vue"));
+const OverlayBuild = defineAsyncComponent(() => import("@/windows/overlays/OverlayBuild.vue"));
+const OverlayPlayers = defineAsyncComponent(() => import("@/windows/overlays/OverlayPlayers.vue"));
+const OverlayDraft = defineAsyncComponent(() => import("@/windows/overlays/OverlayDraft.vue"));
 
 const props = defineProps<{ surface: SurfaceName }>();
-const store = useAppStore();
-const liveStore = useLiveStore();
-const matchesStore = useMatchesStore();
 
 onMounted(() => {
-  void liveStore.bootstrap(props.surface);
   if (props.surface === "main") {
-    void store.bootstrap();
-    void matchesStore.ensureAutoSyncListener();
+    void useLiveStore().bootstrap("main");
+    void useAppStore().bootstrap();
+    void useMatchesStore().ensureAutoSyncListener();
+  } else if (props.surface === "overlay-players") {
+    // Dormant empty shell while disabled by default: OverlayPlayers lazily bootstraps liveStore
+    // & DDragon ONLY if layout.players.enabled or previewActive becomes true.
   } else {
-    // Only preload DDragon / HexData on overlay WebViews that actually render them
-    if (
-      props.surface === "overlay-build" ||
-      props.surface === "overlay-players" ||
-      props.surface === "overlay-draft"
-    ) {
+    void useLiveStore().bootstrap(props.surface);
+    if (props.surface === "overlay-build" || props.surface === "overlay-draft") {
+      const matchesStore = useMatchesStore();
       void matchesStore.ensureDDragon();
-    }
-    if (props.surface === "overlay-draft" || props.surface === "overlay-build") {
       void matchesStore.ensureHexData(false);
     }
   }

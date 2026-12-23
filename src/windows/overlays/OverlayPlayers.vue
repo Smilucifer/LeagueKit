@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, watch } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
@@ -9,6 +9,21 @@ import type { LivePlayerCard } from "@/types/ipc";
 const { layout, previewActive } = useOverlayLayout();
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
+
+// Stay a zero-DOM, zero-DDragon, zero-IPC dormant shell while players overlay is disabled.
+// Lazily hydrate only when players overlay is explicitly enabled (Settings save or unsaved preview).
+let woke = false;
+watch(
+  () => layout.value.players.enabled,
+  (active) => {
+    if (active && !woke) {
+      woke = true;
+      void liveStore.bootstrap("overlay-players");
+      void matchesStore.ensureDDragon();
+    }
+  },
+  { immediate: true }
+);
 
 const allRows = computed(() => ({
   ours: liveStore.myTeam,

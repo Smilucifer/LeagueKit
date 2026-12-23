@@ -10,16 +10,16 @@ export const STARTER_BASE_IDS = new Set<number>([
   1054, 1055, 1056, 1082, 1083, 2003, 2031, 2051, 2055, 3112, 3177, 3184, 3802,
 ]);
 
-export const ENCHANTER_BASES = new Set<number>([
+const ENCHANTER_BASES = new Set<number>([
   6617, 2526, 6616, 3504, 6621, 3107, 3222, 6620, 4005, 2065, 3109, 3190, 4011,
 ]);
-export const ON_HIT_BASES = new Set<number>([3153, 3124, 3091, 3302, 6672, 3115]);
-export const LETHALITY_BASES = new Set<number>([
+const ON_HIT_BASES = new Set<number>([3153, 3124, 3091, 3302, 6672, 3115]);
+const LETHALITY_BASES = new Set<number>([
   3142, 6696, 3814, 6701, 6697, 6695, 6694, 3179, 6698,
 ]);
-export const BRUISER_SPECIAL_BASES = new Set<number>([6333, 3156, 6692]);
+const BRUISER_SPECIAL_BASES = new Set<number>([6333, 3156, 6692]);
 
-export const URGENCY_RANK: Record<string, number> = {
+const URGENCY_RANK: Record<string, number> = {
   high: 0,
   medium: 1,
   info: 2,
@@ -153,7 +153,7 @@ export function counterTitleCls(kind: string, satisfied: boolean): string {
   }
 }
 
-export function archHasAny(archKey: string, preds: string[]): boolean {
+function archHasAny(archKey: string, preds: string[]): boolean {
   const k = archKey.trim().toLowerCase();
   const tokens = k.split(/[_\-\s/]+/);
   return preds.some((p) => k === p || tokens.includes(p));

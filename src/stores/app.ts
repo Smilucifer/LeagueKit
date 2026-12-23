@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, ref, shallowRef } from "vue";
+import { ref } from "vue";
 import pkg from "../../package.json";
 import localChangelog from "@/data/changelog.json";
 import { isTauriRuntime, safeInvoke, safeListen } from "@/lib/tauri";
@@ -7,7 +7,6 @@ import type {
   ChangelogEntry,
   ConnectionSnapshot,
   HotkeyBindStatus,
-  HotkeyProbeItem,
   OcrEngineStatus,
   OverlayLayoutConfig,
   OverlayStateEvent,
@@ -95,28 +94,6 @@ export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
   draftRatingSource: "highElo",
   buildDock: "right",
   disabledTacticalRuleGroups: [],
-  specialBuildRules: [
-    {
-      id: "armor_crash_chain_vest",
-      enabled: true,
-      title: "装甲冲击 → 多锁子甲开局",
-      augmentKeywords: ["装甲冲击"],
-      tooltipAllKeywords: [],
-      recommendedItemIds: [1031],
-      advice: "抓到「装甲冲击」先连买 2~3 件锁子甲 (800G) 拉满护甲收益，再转反甲/日炎/兰顿",
-      priorityBeforeCore: true,
-    },
-    {
-      id: "onhit_magic_terminus",
-      enabled: true,
-      title: "攻击附带法伤 / 飞弹 → 推荐界弓",
-      augmentKeywords: ["暴击飞弹", "点亮他们", "注魔", "嗡嗡怪兽", "鼓声暴起", "深红钴蓝闪光", "将他们放倒"],
-      tooltipAllKeywords: ["攻击", "魔法伤害"],
-      recommendedItemIds: [3302],
-      advice: "拥有攻击附带法伤/飞弹类强化，推荐出「界弓」(3000G) 吃满攻速与双穿",
-      priorityBeforeCore: false,
-    },
-  ],
   augments: { x: 0.205, y: 0.048, w: 0.59, h: 0.134, enabled: true },
   death: { x: 0.369, y: 0.032, w: 0.262, h: 0.048, enabled: true },
   build: { x: 0.796, y: 0.145, w: 0.194, h: 0.425, enabled: true },
@@ -144,8 +121,6 @@ export const useAppStore = defineStore("app", () => {
     updatedAtMs: 0,
   });
 
-  const hotkeys = ref<HotkeyProbeItem[]>([]);
-  const hotkeysLoading = ref(false);
   const hotkeyStatus = ref<HotkeyBindStatus | null>(null);
   const ocrEngineStatus = ref<OcrEngineStatus | null>(null);
   const tacticalRuleCatalog = ref<TacticalRuleGroupMeta[]>(FALLBACK_TACTICAL_RULE_CATALOG);
@@ -161,7 +136,6 @@ export const useAppStore = defineStore("app", () => {
   }
 
   const layout = ref<OverlayLayoutConfig>(cloneLayout(DEFAULT_LAYOUT));
-  const savedLayout = shallowRef<OverlayLayoutConfig>(cloneLayout(DEFAULT_LAYOUT));
   const overlayState = ref<OverlayStateEvent>({
     previewActive: false,
     previewRemainingSec: 0,
@@ -174,68 +148,25 @@ export const useAppStore = defineStore("app", () => {
   const saveNotice = ref<string | null>(null);
   const saveNoticeKind = ref<"success" | "error">("success");
 
-  function boxEqual(
-    a: OverlayLayoutConfig["augments"],
-    b: OverlayLayoutConfig["augments"]
-  ): boolean {
-    return (
-      a.enabled === b.enabled &&
-      Math.abs(a.x - b.x) < 1e-4 &&
-      Math.abs(a.y - b.y) < 1e-4 &&
-      Math.abs(a.w - b.w) < 1e-4 &&
-      Math.abs(a.h - b.h) < 1e-4
-    );
-  }
-
-  function arrEq<T>(a: T[], b: T[]): boolean {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (a[i] !== b[i]) return false;
-    }
-    return true;
-  }
-
-  function areLayoutsEqual(a: OverlayLayoutConfig, b: OverlayLayoutConfig): boolean {
-    if (!(Math.abs(a.opacity - b.opacity) < 1e-4)) return false;
-    if (a.ocrHotkey !== b.ocrHotkey) return false;
-    if (a.toggleSideHotkey !== b.toggleSideHotkey) return false;
-    if (a.autoDetectAugments !== b.autoDetectAugments) return false;
-    if ((a.draftRatingSource ?? "highElo") !== (b.draftRatingSource ?? "highElo")) return false;
-    if ((a.buildDock ?? "right") !== (b.buildDock ?? "right")) return false;
-    if (!arrEq(a.disabledTacticalRuleGroups ?? [], b.disabledTacticalRuleGroups ?? [])) return false;
-    if (
-      !boxEqual(a.augments, b.augments) ||
-      !boxEqual(a.death, b.death) ||
-      !boxEqual(a.build, b.build) ||
-      !boxEqual(a.players, b.players) ||
-      !boxEqual(a.draft, b.draft)
-    ) {
-      return false;
-    }
-    return true;
-  }
-
-  const hasUnsavedLayout = computed(() => !areLayoutsEqual(layout.value, savedLayout.value));
-
   let initialized = false;
+  let bootstrapDone = false;
+  let mainMounted = false;
+  let frontendReadySent = false;
+
+  async function maybeEmitFrontendReady() {
+    if (frontendReadySent || !bootstrapDone || !mainMounted) return;
+    frontendReadySent = true;
+    await safeInvoke("frontend_ready");
+  }
+
+  function markMainMounted() {
+    mainMounted = true;
+    void maybeEmitFrontendReady();
+  }
 
   async function refreshConnection() {
     const snap = await safeInvoke<ConnectionSnapshot>("get_connection_snapshot");
     if (snap) connection.value = snap;
-  }
-
-  async function probeHotkeys() {
-    hotkeysLoading.value = true;
-    try {
-      const [list, status] = await Promise.all([
-        safeInvoke<HotkeyProbeItem[]>("probe_hotkey_conflicts"),
-        safeInvoke<HotkeyBindStatus>("get_hotkey_status"),
-      ]);
-      if (list) hotkeys.value = list;
-      if (status) hotkeyStatus.value = status;
-    } finally {
-      hotkeysLoading.value = false;
-    }
   }
 
   async function refreshHotkeyStatus(): Promise<HotkeyBindStatus | null> {
@@ -267,7 +198,6 @@ export const useAppStore = defineStore("app", () => {
       if (!cfg.disabledTacticalRuleGroups) cfg.disabledTacticalRuleGroups = [];
       if (!cfg.buildDock) cfg.buildDock = "right";
       layout.value = cloneLayout(cfg);
-      savedLayout.value = cloneLayout(cfg);
     }
   }
 
@@ -283,13 +213,6 @@ export const useAppStore = defineStore("app", () => {
     }, ms);
   }
 
-  function revertUnsavedLayout() {
-    layout.value = cloneLayout(savedLayout.value);
-    if (overlayState.value.previewActive) {
-      void hideOverlaysNow();
-    }
-  }
-
   async function saveLayout(
     overrideConfig?: OverlayLayoutConfig,
     noticeText = "已自动保存并同步浮层"
@@ -298,7 +221,6 @@ export const useAppStore = defineStore("app", () => {
       const candidate = overrideConfig ?? layout.value;
       if (!inTauri.value) {
         layout.value = cloneLayout(candidate);
-        savedLayout.value = cloneLayout(candidate);
         flashNotice(noticeText, 2000, "success");
         return true;
       }
@@ -309,7 +231,6 @@ export const useAppStore = defineStore("app", () => {
         if (!saved.disabledTacticalRuleGroups) saved.disabledTacticalRuleGroups = [];
         if (!saved.buildDock) saved.buildDock = "right";
         layout.value = cloneLayout(saved);
-        savedLayout.value = cloneLayout(saved);
         void refreshHotkeyStatus();
         flashNotice(noticeText, 2200, "success");
         return true;
@@ -457,7 +378,8 @@ export const useAppStore = defineStore("app", () => {
       refreshOcrEngineStatus(),
     ]);
 
-    await safeInvoke("frontend_ready");
+    bootstrapDone = true;
+    await maybeEmitFrontendReady();
   }
 
   return {
@@ -466,8 +388,6 @@ export const useAppStore = defineStore("app", () => {
     activeTab,
     sidebarCollapsed,
     connection,
-    hotkeys,
-    hotkeysLoading,
     hotkeyStatus,
     ocrEngineStatus,
     tacticalRuleCatalog,
@@ -479,13 +399,12 @@ export const useAppStore = defineStore("app", () => {
     changelog,
     windowMode,
     layout,
-    hasUnsavedLayout,
     overlayState,
     saveNotice,
     saveNoticeKind,
     bootstrap,
+    markMainMounted,
     refreshConnection,
-    probeHotkeys,
     refreshHotkeyStatus,
     checkWindowMode,
     refreshOcrEngineStatus,
@@ -493,7 +412,6 @@ export const useAppStore = defineStore("app", () => {
     openUpdateModal,
     installUpdate,
     saveLayout,
-    revertUnsavedLayout,
     resetLayout,
     triggerOverlayPreview,
     hideOverlaysNow,

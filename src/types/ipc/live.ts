@@ -43,8 +43,6 @@ export interface LivePlayerCard {
   tagLine: string;
   championId: number;
   assignedPosition: string;
-  spell1Id: number;
-  spell2Id: number;
   isSelf: boolean;
   isLoading: boolean;
   premadeGroup: number | null;
@@ -69,29 +67,11 @@ export interface LiveGameSnapshot {
   localChampionId: number;
   offeredChampionIds?: number[];
   benchChampionIds: number[];
-  myBans?: number[];
-  theirBans?: number[];
   blueTeam: LivePlayerCard[];
   redTeam: LivePlayerCard[];
   personalChampionStats?: Record<string, PersonalChampionMemory>;
   loadingPlayers: boolean;
   updatedAtMs: number;
-}
-
-export interface LiveClientPlayerState {
-  riotId: string;
-  gameName: string;
-  tagLine: string;
-  championName: string;
-  team: string;
-  level: number;
-  isDead: boolean;
-  respawnTimer: number;
-  kills: number;
-  deaths: number;
-  assists: number;
-  creepScore: number;
-  itemIds: number[];
 }
 
 export interface NextItemGoal {
@@ -102,36 +82,11 @@ export interface NextItemGoal {
   goldDeficit: number;
 }
 
-export type KiwiArchetype = "tank" | "bruiser" | "assassin" | "pokeMage" | "marksman" | "enchanter";
-export type DamageProfile = "ap" | "ad" | "hybrid" | "tank";
-
 export interface LiveTeamTactics {
   allySummary: string;
   enemySummary: string;
   enemyDamageHint: string;
-  selfArchetype: KiwiArchetype;
-  selfDamageProfile: DamageProfile;
   selfArchetypeLabel: string;
-  enemyTanks: number;
-  enemyBruisers: number;
-  enemySquishies: number;
-  enemyPoke: number;
-  enemyEnchanters: number;
-  enemyApCount: number;
-  enemyAdCount: number;
-  enemyStackedArmor: number;
-  enemyStackedMr: number;
-  allyFrontlineCount: number;
-  enemySustainCount?: number;
-  enemyHpStackers?: number;
-  enemyShieldCount?: number;
-  enemyCritCount?: number;
-  enemyCcCount?: number;
-  enemyArmorNames?: string[];
-  enemyMrNames?: string[];
-  enemySustainNames?: string[];
-  enemyShieldNames?: string[];
-  enemyCritNames?: string[];
   threatTags?: string[];
 }
 
@@ -156,18 +111,6 @@ export interface BuildAdvisory {
   triggerSource?: "augment" | "death_audit" | "enemy_items" | string;
 }
 
-export interface LiveChampionStats {
-  currentHealth: number;
-  maxHealth: number;
-  critChance: number;
-  abilityHaste: number;
-  armorPenPercent: number;
-  bonusArmorPenPercent: number;
-  physicalLethality: number;
-  magicPenFlat: number;
-  magicPenPercent: number;
-}
-
 export interface LiveEconomyHint {
   kind: "reset_buy" | "bounty_hold" | string;
   hpPct: number;
@@ -185,11 +128,7 @@ export interface LiveStatWarning {
 export interface LiveClientSnapshot {
   connected: boolean;
   gameTime: number;
-  gameMode: string;
-  activeRiotId: string;
-  activeChampionName: string;
   activeChampionId: number;
-  activeLevel: number;
   currentGold: number;
   isDead: boolean;
   respawnTimer: number;
@@ -202,12 +141,8 @@ export interface LiveClientSnapshot {
   pickedAugments: number[];
   currentRound: number;
   deathAuditCount?: number;
-  lastDeathAuditTime?: number;
-  liveStats?: LiveChampionStats;
-  killStreak?: number;
   economyHint?: LiveEconomyHint | null;
   statWarnings?: LiveStatWarning[];
-  players: LiveClientPlayerState[];
   updatedAtMs: number;
 }
 

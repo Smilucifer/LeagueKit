@@ -32,8 +32,6 @@ const EMPTY_LIVE_GAME: LiveGameSnapshot = {
   localChampionId: 0,
   offeredChampionIds: [],
   benchChampionIds: [],
-  myBans: [],
-  theirBans: [],
   blueTeam: [],
   redTeam: [],
   loadingPlayers: false,
@@ -43,11 +41,7 @@ const EMPTY_LIVE_GAME: LiveGameSnapshot = {
 const EMPTY_LIVE_CLIENT: LiveClientSnapshot = {
   connected: false,
   gameTime: 0,
-  gameMode: "",
-  activeRiotId: "",
-  activeChampionName: "",
   activeChampionId: 0,
-  activeLevel: 0,
   currentGold: 0,
   isDead: false,
   respawnTimer: 0,
@@ -59,7 +53,6 @@ const EMPTY_LIVE_CLIENT: LiveClientSnapshot = {
   buildAdvisories: [],
   pickedAugments: [],
   currentRound: 1,
-  players: [],
   updatedAtMs: 0,
 };
 
@@ -81,7 +74,6 @@ export const useLiveStore = defineStore("live", () => {
   const enemyTeam = computed(() => (isMyRed.value ? game.value.blueTeam : game.value.redTeam));
 
   let initialized = false;
-  let unlisteners: Array<() => void> = [];
   let ocrClearedAtMs = 0;
 
   function syncHeroBuildWithSnapshot(snap: LiveGameSnapshot) {
@@ -122,15 +114,11 @@ export const useLiveStore = defineStore("live", () => {
       surface === "overlay-players" ||
       surface === "overlay-build";
     const needClient =
-      surface === "main" ||
-      surface === "overlay-build" ||
-      surface === "overlay-death" ||
-      surface === "overlay-augments";
-    const needBuild =
-      surface === "main" || surface === "overlay-build" || surface === "overlay-draft";
-    const needOcr = surface === "main" || surface === "overlay-augments";
+      surface === "overlay-build" || surface === "overlay-death";
+    const needBuild = surface === "overlay-build" || surface === "overlay-draft";
+    const needOcr = surface === "overlay-augments";
     const needPatchNotes =
-      surface === "main" || surface === "overlay-draft" || surface === "overlay-augments";
+      surface === "overlay-draft" || surface === "overlay-augments";
 
     try {
       const listenTasks: Array<Promise<(() => void) | undefined>> = [];
@@ -181,8 +169,7 @@ export const useLiveStore = defineStore("live", () => {
         );
       }
 
-      const fns = await Promise.all(listenTasks);
-      unlisteners = fns.filter((fn): fn is () => void => typeof fn === "function");
+      await Promise.all(listenTasks);
 
       const [g, c, ocr, pn] = await Promise.all([
         needGame ? safeInvoke<LiveGameSnapshot>("get_live_game_snapshot") : Promise.resolve(null),
@@ -238,14 +225,6 @@ export const useLiveStore = defineStore("live", () => {
     }
   }
 
-  function dispose() {
-    for (const fn of unlisteners) {
-      fn();
-    }
-    unlisteners = [];
-    initialized = false;
-  }
-
   async function refreshNow(forceNetwork = true) {
     refreshing.value = true;
     try {
@@ -259,14 +238,6 @@ export const useLiveStore = defineStore("live", () => {
 
   async function triggerOcrNow() {
     await safeInvoke("trigger_augment_ocr");
-  }
-
-  async function togglePickedAugment(augmentId: number) {
-    await safeInvoke<number[]>("toggle_picked_augment", { augmentId });
-  }
-
-  async function setAugmentRound(round: number | null) {
-    await safeInvoke<number>("set_augment_round", { round });
   }
 
   function championPatchNote(championId: number): EntityPatchNote | null {
@@ -292,10 +263,7 @@ export const useLiveStore = defineStore("live", () => {
     championPatchNote,
     augmentPatchNote,
     bootstrap,
-    dispose,
     refreshNow,
     triggerOcrNow,
-    togglePickedAugment,
-    setAugmentRound,
   };
 });

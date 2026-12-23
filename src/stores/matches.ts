@@ -86,7 +86,10 @@ export const useMatchesStore = defineStore("matches", () => {
   const searchError = ref<string | null>(null);
 
   let ddragonListenerBound = false;
+  let ddragonInflight: Promise<void> | null = null;
+  let ddragonPendingReload = false;
   let hexListenerBound = false;
+  let hexPendingReload = false;
   let autoSyncListenerBound = false;
 
   const ALL_QUEUE_FILTERS: QueueFilter[] = ["kiwi", "ranked", "aram"];
@@ -198,7 +201,7 @@ export const useMatchesStore = defineStore("matches", () => {
     if (!ddragonListenerBound) {
       ddragonListenerBound = true;
       await safeListen<string>("ddragon:ready", () => {
-        void loadDDragonMeta();
+        void loadDDragonMeta(true);
       });
     }
     if (!ddragonLoaded.value) {
@@ -206,25 +209,38 @@ export const useMatchesStore = defineStore("matches", () => {
     }
   }
 
-  async function loadDDragonMeta() {
-    const meta = await safeInvoke<DDragonCatalog>("get_ddragon_meta");
-    if (meta && Object.keys(meta.champions).length > 0) {
-      for (const c of Object.values(meta.champions)) {
-        if (c.iconUrl) c.iconUrl = cachedIconUrl(c.iconUrl);
-      }
-      for (const it of Object.values(meta.items)) {
-        if (it.iconUrl) it.iconUrl = cachedIconUrl(it.iconUrl);
-      }
-      ddragon.value = markRaw(meta);
-      ddragonLoaded.value = true;
+  async function loadDDragonMeta(fromReadyEvent = false) {
+    if (ddragonInflight) {
+      if (fromReadyEvent) ddragonPendingReload = true;
+      await ddragonInflight;
+      return;
     }
+    ddragonInflight = (async () => {
+      do {
+        ddragonPendingReload = false;
+        const meta = await safeInvoke<DDragonCatalog>("get_ddragon_meta");
+        if (meta && Object.keys(meta.champions).length > 0) {
+          for (const c of Object.values(meta.champions)) {
+            if (c.iconUrl) c.iconUrl = cachedIconUrl(c.iconUrl);
+          }
+          for (const it of Object.values(meta.items)) {
+            if (it.iconUrl) it.iconUrl = cachedIconUrl(it.iconUrl);
+          }
+          ddragon.value = markRaw(meta);
+          ddragonLoaded.value = true;
+        }
+      } while (ddragonPendingReload);
+    })().finally(() => {
+      ddragonInflight = null;
+    });
+    await ddragonInflight;
   }
 
   async function ensureHexData(forceRefresh = false) {
     if (!hexListenerBound) {
       hexListenerBound = true;
       await safeListen<boolean>("hexdata:ready", () => {
-        void fetchHexData(false);
+        void fetchHexData(false, true);
       });
     }
     if (forceRefresh || !hexLoaded.value) {
@@ -232,25 +248,35 @@ export const useMatchesStore = defineStore("matches", () => {
     }
   }
 
-  async function fetchHexData(forceRefresh: boolean) {
-    if (hexLoading.value) return;
+  async function fetchHexData(forceRefresh: boolean, fromReadyEvent = false) {
+    if (hexLoading.value) {
+      if (fromReadyEvent) hexPendingReload = true;
+      return;
+    }
     hexLoading.value = true;
     try {
-      await ensureDDragon();
-      const snap = await safeInvoke<HexDataSnapshot>("get_hex_data", { forceRefresh });
-      if (snap) {
-        for (const aug of Object.values(snap.catalog)) {
-          if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
-          if (aug.smallIconUrl) aug.smallIconUrl = cachedIconUrl(aug.smallIconUrl);
+      let currentForce = forceRefresh;
+      do {
+        hexPendingReload = false;
+        await ensureDDragon();
+        const snap = await safeInvoke<HexDataSnapshot>("get_hex_data", {
+          forceRefresh: currentForce,
+        });
+        currentForce = false;
+        if (snap) {
+          for (const aug of Object.values(snap.catalog)) {
+            if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
+            if (aug.smallIconUrl) aug.smallIconUrl = cachedIconUrl(aug.smallIconUrl);
+          }
+          for (const aug of snap.augments) {
+            if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
+          }
+          hexData.value = markRaw(snap);
+          if (snap.augments.length > 0 || Object.keys(snap.catalog).length > 0) {
+            hexLoaded.value = true;
+          }
         }
-        for (const aug of snap.augments) {
-          if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
-        }
-        hexData.value = markRaw(snap);
-        if (snap.augments.length > 0 || Object.keys(snap.catalog).length > 0) {
-          hexLoaded.value = true;
-        }
-      }
+      } while (hexPendingReload);
     } finally {
       hexLoading.value = false;
     }
@@ -673,9 +699,7 @@ export const useMatchesStore = defineStore("matches", () => {
 
   return {
     ddragon,
-    ddragonLoaded,
     hexData,
-    hexLoaded,
     hexLoading,
     tabs,
     activePuuid,
@@ -710,7 +734,6 @@ export const useMatchesStore = defineStore("matches", () => {
     setPageSize,
     getDetailSubTab,
     setDetailSubTab,
-    saveCurrentScroll,
     syncPlayer,
     collectMoreMatches,
     refreshCurrent,

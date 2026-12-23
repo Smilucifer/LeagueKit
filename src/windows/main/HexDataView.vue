@@ -49,7 +49,6 @@ async function loadPersonalAudit() {
         rows.map((r) => (r.iconUrl ? { ...r, iconUrl: cachedIconUrl(r.iconUrl) } : r));
       res.topBest = rewrite(res.topBest);
       res.topTraps = rewrite(res.topTraps);
-      res.allQualified = rewrite(res.allQualified);
       personalAudit.value = res;
     }
   } finally {

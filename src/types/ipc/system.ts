@@ -40,17 +40,6 @@ export interface ConnectionSnapshot {
   updatedAtMs: number;
 }
 
-export interface HotkeyProbeItem {
-  id: string;
-  label: string;
-  keyCombo: string;
-  free: boolean;
-  ownedBySelf: boolean;
-  win32Error: number;
-  recommendedRole: string | null;
-  conflictHint: string | null;
-}
-
 export interface HotkeyBindStatus {
   ocrCombo: string;
   ocrBound: boolean;
@@ -136,17 +125,6 @@ export interface TacticalRuleGroupMeta {
   ruleCount: number;
 }
 
-export interface SpecialBuildRule {
-  id: string;
-  enabled: boolean;
-  title: string;
-  augmentKeywords: string[];
-  tooltipAllKeywords: string[];
-  recommendedItemIds: number[];
-  advice: string;
-  priorityBeforeCore: boolean;
-}
-
 export interface OverlayLayoutConfig {
   layoutSchemaVersion?: number;
   opacity: number;
@@ -156,7 +134,6 @@ export interface OverlayLayoutConfig {
   draftRatingSource?: "highElo" | "hex101" | string;
   buildDock?: "right" | "left" | string;
   disabledTacticalRuleGroups?: string[];
-  specialBuildRules: SpecialBuildRule[];
   augments: OverlayBox;
   death: OverlayBox;
   build: OverlayBox;
@@ -179,4 +156,3 @@ export interface OcrTriggerEvent {
   phase: GameflowPhase;
   preview: boolean;
 }
-

@@ -37,8 +37,3 @@ export async function closeMainWindow(): Promise<void> {
   if (!isTauriRuntime()) return;
   await getCurrentWindow().close();
 }
-
-export async function startMainWindowDrag(): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await getCurrentWindow().startDragging();
-}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useOverlayHover } from "@/composables/useOverlayHover";
 import { useLiveStore } from "@/stores/live";
@@ -8,7 +8,7 @@ import { hexValueTierClass } from "@/lib/scoreTheme";
 import PatchDeltaBadge from "@/components/PatchDeltaBadge.vue";
 import type { OcrAugmentSlot, OcrTriggerEvent } from "@/types/ipc";
 
-const { layout } = useOverlayLayout();
+const { layout, previewActive } = useOverlayLayout();
 const { hoveredTipId } = useOverlayHover(8);
 const liveStore = useLiveStore();
 const lastTriggerText = ref<string | null>(null);
@@ -54,6 +54,12 @@ onUnmounted(() => {
   }
 });
 
+watch(previewActive, (active) => {
+  if (!active && !liveStore.ocrResult) {
+    lastTriggerText.value = null;
+  }
+});
+
 // Protect HUD legibility over bright game VFX: gently clamp opacity to [0.92, 0.98]
 const safeOpacity = computed(() => {
   const raw = typeof layout.value?.opacity === "number" ? layout.value.opacity : 0.96;
@@ -80,14 +86,19 @@ const standbyLabels = computed(() =>
     : ["左卡槽", "中卡槽", "右卡槽"]
 );
 
+const shouldRender = computed(
+  () =>
+    layout.value.augments.enabled &&
+    (previewActive.value ||
+      slots.value.length > 0 ||
+      Boolean(liveStore.ocrResult?.error) ||
+      Boolean(lastTriggerText.value))
+);
+
 const compContextLine = computed(() => {
   const res = liveStore.ocrResult;
-  const enemy =
-    res?.enemySummary ??
-    (liveStore.client.tactics
-      ? `${liveStore.client.tactics.enemySummary}（${liveStore.client.tactics.enemyDamageHint}）`
-      : null);
-  const selfArch = res?.selfArchetypeLabel ?? liveStore.client.tactics?.selfArchetypeLabel ?? null;
+  const enemy = res?.enemySummary ?? null;
+  const selfArch = res?.selfArchetypeLabel ?? null;
   if (enemy && selfArch) return `敌方 ${enemy} ｜ 当前 ${selfArch}`;
   if (enemy) return `敌方 ${enemy}`;
   if (selfArch) return `当前 ${selfArch}`;
@@ -101,9 +112,7 @@ const bigDataLabel = computed(() => {
   return null;
 });
 
-const displayRound = computed(
-  () => liveStore.ocrResult?.currentRound || liveStore.client.currentRound || 1
-);
+const displayRound = computed(() => liveStore.ocrResult?.currentRound || 1);
 
 function topAccentBarCls(slot: OcrAugmentSlot): string {
   if (!slot.matched) return "bg-white/15";
@@ -247,7 +256,10 @@ function goldTooltip(slot: OcrAugmentSlot): string {
 <template>
   <!-- Outer full-HWND container: top 52.63% (1 / 1.90) is the visible Obsidian Hextech HUD bar;
        lower 47.37% is 100% invisible click-through headroom so hover tooltips below badges never clip. -->
-  <div class="pointer-events-none flex h-full w-full flex-col bg-transparent select-none">
+  <div
+    v-if="shouldRender"
+    class="pointer-events-none flex h-full w-full flex-col bg-transparent select-none"
+  >
     <div
       class="hex-hud-shell flex h-[52.63%] w-full shrink-0 flex-col justify-between overflow-visible rounded-2xl border border-[#d4a853]/45 bg-[#0c111b]/[0.96] px-2.5 pt-1.5 pb-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]"
       :style="safeOpacity < 0.975 ? { opacity: safeOpacity } : undefined"

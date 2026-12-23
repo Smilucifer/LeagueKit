@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
-import { RefreshCw, Users, Zap, StickyNote, Sparkles, Skull } from "lucide-vue-next";
+import { computed, onMounted } from "vue";
+import { RefreshCw, Users, Zap, StickyNote, Sparkles } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
@@ -13,12 +13,12 @@ import {
   singleMatchScoreColor,
   tierBadge,
 } from "@/lib/scoreTheme";
-import type { LiveClientPlayerState, LivePlayerCard } from "@/types/ipc";
+import { gradeBadgeCls, gradeWinColor, heroGradeFromRow } from "@/lib/draftHelpers";
+import type { LivePlayerCard } from "@/types/ipc";
 
 const appStore = useAppStore();
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
-const manualRoundPinned = ref(false);
 
 onMounted(() => {
   void matchesStore.ensureDDragon();
@@ -42,14 +42,6 @@ const isInProgress = computed(
   () => appStore.connection.phase === "InProgress" || liveStore.game.phase === "InProgress"
 );
 
-const gameClockText = computed(() => {
-  const sec = Math.floor(liveStore.client.gameTime || 0);
-  if (!liveStore.client.connected || sec <= 0) return null;
-  const mm = String(Math.floor(sec / 60)).padStart(2, "0");
-  const ss = String(sec % 60).padStart(2, "0");
-  return `${mm}:${ss}`;
-});
-
 // Always put my team on the top row (Akari style) while keeping authentic Blue/Red color badges
 const topTeam = computed(() => {
   const isMyRed = liveStore.isMyRed;
@@ -69,59 +61,26 @@ const bottomTeam = computed(() => {
   };
 });
 
-const quickSpecialAugments = computed(() => {
-  const enabledRules = (appStore.layout.specialBuildRules || []).filter((r) => r.enabled);
-  const catalogItems = Object.values(matchesStore.hexData.catalog || {});
-  const result: Array<{ id: number; label: string }> = [];
-  const seen = new Set<number>();
-
-  if (catalogItems.length > 0 && enabledRules.length > 0) {
-    for (const rule of enabledRules) {
-      const nameKws = rule.augmentKeywords.map((s) => s.trim()).filter(Boolean);
-      const tipKws = rule.tooltipAllKeywords.map((s) => s.trim()).filter(Boolean);
-      for (const item of catalogItems) {
-        if (seen.has(item.id)) continue;
-        const nameHit = nameKws.some((k) => item.name.includes(k));
-        const combined = `${item.name} ${item.tooltip}`;
-        const tipHit =
-          tipKws.length > 0 &&
-          tipKws.every((k) =>
-            k === "攻击" ? combined.includes("攻击") || combined.includes("普攻") : combined.includes(k)
-          );
-        if (nameHit || tipHit) {
-          seen.add(item.id);
-          result.push({ id: item.id, label: item.name });
-        }
-      }
-    }
-  }
-
-  if (result.length > 0) return result.slice(0, 8);
-  return [
-    { id: 3049, label: "装甲冲击" },
-    { id: 1051, label: "点亮他们！" },
-    { id: 2016, label: "注魔" },
-    { id: 3058, label: "嗡嗡怪兽" },
-  ];
+const usingHighEloRatings = computed(() => {
+  const pref = appStore.layout?.draftRatingSource ?? "highElo";
+  return pref !== "hex101" && (matchesStore.hexData.highEloHeroes?.length ?? 0) >= 50;
 });
 
-async function adjustRound(delta: number) {
-  const cur = liveStore.client.currentRound || 1;
-  const next = Math.max(1, Math.min(6, cur + delta));
-  if (next === cur) return;
-  manualRoundPinned.value = true;
-  await liveStore.setAugmentRound(next);
-}
-
-async function resetAutoRound() {
-  manualRoundPinned.value = false;
-  await liveStore.setAugmentRound(null);
-}
+const benchSourceLabel = computed(() => {
+  if (usingHighEloRatings.value) {
+    const v = matchesStore.hexData.highEloVersion;
+    return v ? `全球高分 ${v}` : "全球高分";
+  }
+  return "101 海斗";
+});
 
 const benchRanked = computed(() => {
   const ids = liveStore.game.benchChampionIds || [];
   if (!ids.length) return [];
-  const heroMap = new Map(matchesStore.hexData.heroes.map((h) => [h.championId, h]));
+  const rows = usingHighEloRatings.value
+    ? (matchesStore.hexData.highEloHeroes ?? [])
+    : matchesStore.hexData.heroes;
+  const heroMap = new Map(rows.map((h) => [h.championId, h]));
   return ids
     .map((id) => {
       const meta = matchesStore.championMeta(id);
@@ -130,31 +89,12 @@ const benchRanked = computed(() => {
         championId: id,
         name: meta?.name ?? `#${id}`,
         iconUrl: meta?.iconUrl ?? "",
-        tierLabel: rank?.tierLabel ?? "—",
+        grade: heroGradeFromRow(rank),
         winRate: rank ? rank.winRate : null,
       };
     })
     .sort((a, b) => (b.winRate ?? 0) - (a.winRate ?? 0));
 });
-
-const liveClientByName = computed(() => {
-  const map = new Map<string, LiveClientPlayerState>();
-  for (const p of liveStore.client.players) {
-    if (p.gameName) map.set(p.gameName.toLowerCase(), p);
-    if (p.riotId) map.set(p.riotId.toLowerCase(), p);
-  }
-  return map;
-});
-
-function liveStatsFor(card: LivePlayerCard): LiveClientPlayerState | null {
-  if (!liveStore.client.connected) return null;
-  const full = card.tagLine ? `${card.gameName}#${card.tagLine}`.toLowerCase() : "";
-  return (
-    (full ? liveClientByName.value.get(full) : undefined) ??
-    (card.gameName ? liveClientByName.value.get(card.gameName.toLowerCase()) : undefined) ??
-    null
-  );
-}
 
 function champIcon(champId: number): string {
   return matchesStore.championMeta(champId)?.iconUrl ?? "";
@@ -193,13 +133,11 @@ function openPlayerInHistory(card: LivePlayerCard) {
 
 interface BoundPlayerSlot {
   card: LivePlayerCard;
-  live: LiveClientPlayerState | null;
 }
 
 function buildPaddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
   const out: (BoundPlayerSlot | null)[] = list.slice(0, 5).map((card) => ({
     card,
-    live: liveStatsFor(card),
   }));
   while (out.length < 5) out.push(null);
   return out;
@@ -234,12 +172,6 @@ const teamRows = computed(() => [
           {{ liveStore.game.modeLabel }}
         </span>
         <span
-          v-if="gameClockText"
-          class="num rounded-md border border-[#38bdf8]/35 bg-[#38bdf8]/12 px-2 py-0.5 text-[12px] font-semibold text-[#7dd3fc]"
-        >
-          局内 {{ gameClockText }}
-        </span>
-        <span
           v-if="liveStore.game.loadingPlayers"
           class="text-[12px] text-[#f5c97a]"
         >
@@ -269,77 +201,13 @@ const teamRows = computed(() => [
       </div>
     </div>
 
-    <!-- Live Tactics & Picked Special Augments Bar (InProgress) -->
-    <div
-      v-if="isInProgress && liveStore.client.connected"
-      class="mac-card flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]"
-    >
-      <div v-if="liveStore.client.tactics" class="flex flex-wrap items-center gap-2">
-        <span class="rounded border border-[#5eead4]/40 bg-[#5eead4]/12 px-2 py-0.5 font-semibold text-[#5eead4]">
-          当前 {{ liveStore.client.tactics.selfArchetypeLabel }}
-        </span>
-        <span class="text-[#cbd5e1]">
-          敌方：<b class="text-white">{{ liveStore.client.tactics.enemySummary }}</b>
-          <span class="ml-1 text-[#fcd34d]">({{ liveStore.client.tactics.enemyDamageHint }})</span>
-        </span>
-        <span class="text-[#8d98ab]">｜ 我方：{{ liveStore.client.tactics.allySummary }}</span>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-1.5">
-        <div class="mr-2 flex items-center gap-1 rounded-md border border-white/12 bg-white/[0.04] px-2 py-0.5">
-          <span class="text-[#9aa5b8]">当前</span>
-          <button
-            type="button"
-            :disabled="(liveStore.client.currentRound || 1) <= 1"
-            class="cursor-pointer px-1 font-bold text-[#cbd5e1] hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
-            @click="adjustRound(-1)"
-          >
-            -
-          </button>
-          <span class="num font-bold text-[#fcd34d]">第 {{ liveStore.client.currentRound || 1 }} 轮</span>
-          <button
-            type="button"
-            :disabled="(liveStore.client.currentRound || 1) >= 6"
-            class="cursor-pointer px-1 font-bold text-[#cbd5e1] hover:text-white disabled:cursor-not-allowed disabled:opacity-35"
-            @click="adjustRound(1)"
-          >
-            +
-          </button>
-          <button
-            v-if="manualRoundPinned"
-            type="button"
-            title="恢复按等级与已完成轮次自动推断"
-            class="ml-0.5 cursor-pointer rounded border border-[#38bdf8]/40 bg-[#38bdf8]/12 px-1 py-0 text-[10.5px] text-[#7dd3fc] hover:bg-[#38bdf8]/22"
-            @click="resetAutoRound()"
-          >
-            自动
-          </button>
-        </div>
-        <span class="text-[#8d98ab]">已抓特殊强化：</span>
-        <button
-          v-for="preset in quickSpecialAugments"
-          :key="preset.id"
-          type="button"
-          class="cursor-pointer rounded-md border px-2 py-0.5 text-[12px] font-medium transition-colors"
-          :class="
-            liveStore.client.pickedAugments.includes(preset.id)
-              ? 'border-[#f5c97a]/65 bg-[#f5c97a]/18 text-[#fcd34d]'
-              : 'border-white/12 bg-white/[0.04] text-[#9aa5b8] hover:border-white/25 hover:text-white'
-          "
-          @click="liveStore.togglePickedAugment(preset.id)"
-        >
-          {{ liveStore.client.pickedAugments.includes(preset.id) ? "✓ " : "+ " }}{{ preset.label }}
-        </button>
-      </div>
-    </div>
-
     <!-- ARAM/KIWI ChampSelect Bench Champions Strip -->
     <section
       v-if="liveStore.game.phase === 'ChampSelect' && benchRanked.length > 0"
       class="mac-card px-4 py-3"
     >
       <div class="mb-2 flex items-center justify-between text-[12px]">
-        <span class="font-semibold text-[#e9d5ff]">备战席英雄（按 101 海斗胜率排序）</span>
+        <span class="font-semibold text-[#e9d5ff]">备战席英雄（按 {{ benchSourceLabel }} 胜率排序）</span>
         <span class="text-[#8d98ab]">共 {{ benchRanked.length }} 个可选</span>
       </div>
       <div class="flex flex-wrap gap-2">
@@ -354,13 +222,20 @@ const teamRows = computed(() => [
             :alt="b.name"
             loading="lazy"
             decoding="async"
+            width="28"
+            height="28"
             class="h-7 w-7 rounded-md border border-white/15 object-cover"
           />
           <div class="leading-tight">
             <div class="text-[12px] font-semibold text-white">{{ b.name }}</div>
             <div class="num flex items-center gap-1.5 text-[12px] text-[#9aa5b8]">
-              <span class="font-semibold text-[#f5c97a]">{{ b.tierLabel }}</span>
-              <span>{{ b.winRate !== null ? (b.winRate * 100).toFixed(1) + '%' : '—' }}</span>
+              <span
+                class="rounded border px-1 py-0 text-[10px] font-bold leading-tight"
+                :class="gradeBadgeCls(b.grade)"
+              >
+                {{ b.grade }}
+              </span>
+              <span :class="gradeWinColor(b.grade, b.winRate)">{{ b.winRate !== null ? (b.winRate * 100).toFixed(1) + '%' : '—' }}</span>
             </div>
           </div>
         </div>
@@ -446,12 +321,6 @@ const teamRows = computed(() => [
                 >
                   ?
                 </div>
-                <span
-                  v-if="slot.live?.level"
-                  class="num absolute -bottom-1 -right-1 rounded bg-[#0c1118] px-1 text-[11px] font-bold text-[#e2e8f0] ring-1 ring-white/20"
-                >
-                  {{ slot.live.level }}
-                </span>
               </div>
 
               <div class="min-w-0 flex-1">
@@ -471,26 +340,6 @@ const teamRows = computed(() => [
                   </span>
                 </div>
               </div>
-            </div>
-
-            <!-- Live In-Game KDA / Dead Pill -->
-            <div
-              v-if="slot.live"
-              class="flex items-center justify-between rounded-md bg-[#0d131c]/80 px-2 py-1 text-[12px]"
-            >
-              <span class="num font-semibold text-[#e2e8f0]">
-                局内 {{ slot.live.kills }}/{{ slot.live.deaths }}/{{ slot.live.assists }}
-              </span>
-              <span
-                v-if="slot.live.isDead && slot.live.respawnTimer > 0.5"
-                class="num inline-flex items-center gap-1 font-semibold text-[#fb7185]"
-              >
-                <Skull class="h-3.5 w-3.5" />
-                {{ slot.live.respawnTimer.toFixed(0) }}s
-              </span>
-              <span v-else class="num text-[#8d98ab]">
-                {{ slot.live.creepScore }} 刀
-              </span>
             </div>
 
             <!-- V3 10-Point Score + 5-Tier Badge -->
