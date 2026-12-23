@@ -109,7 +109,17 @@ async function onSearchSubmit() {
           <div v-if="!store.sidebarCollapsed" class="min-w-0 leading-tight">
             <div class="flex items-center gap-1.5">
               <span class="truncate text-[13.5px] font-semibold tracking-tight text-white">LeagueKit</span>
-              <span class="rounded bg-white/[0.07] px-1.5 py-0.5 text-[11px] font-medium text-[#9aa5b8]">v{{ store.appVersion }}</span>
+              <button
+                data-no-drag
+                type="button"
+                title="查看更新日志与版本记录"
+                class="num cursor-pointer rounded border border-transparent bg-white/[0.07] px-1.5 py-0.5 text-[11px] font-medium text-[#9aa5b8] transition-colors hover:border-[#5eead4]/35 hover:bg-white/[0.13] hover:text-white"
+                @mousedown.stop
+                @dblclick.stop
+                @click="store.openUpdateModal"
+              >
+                v{{ store.appVersion }}
+              </button>
             </div>
             <div class="mt-0.5 text-[11px] text-[#7c879b]">KIWI &amp; Rift Companion</div>
           </div>

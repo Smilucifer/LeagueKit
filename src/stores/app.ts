@@ -398,11 +398,20 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function mergeChangelogEntries(
+    local: ChangelogEntry[],
+    remote: ChangelogEntry[]
+  ): ChangelogEntry[] {
+    const remoteVersions = new Set(remote.map((item) => item.version));
+    const localOnly = local.filter((item) => !remoteVersions.has(item.version));
+    return [...localOnly, ...remote];
+  }
+
   async function openUpdateModal() {
     updateModalOpen.value = true;
     const remote = await safeInvoke<ChangelogEntry[] | null>("get_remote_changelog");
     if (remote && remote.length > 0) {
-      changelog.value = remote;
+      changelog.value = mergeChangelogEntries(localChangelog as ChangelogEntry[], remote);
     }
   }
 
@@ -427,7 +436,7 @@ export const useAppStore = defineStore("app", () => {
         updateInfo.value = payload;
         void safeInvoke<ChangelogEntry[] | null>("get_remote_changelog").then((remote) => {
           if (remote && remote.length > 0) {
-            changelog.value = remote;
+            changelog.value = mergeChangelogEntries(localChangelog as ChangelogEntry[], remote);
           }
         });
       }),

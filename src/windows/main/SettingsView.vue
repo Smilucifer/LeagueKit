@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   Sparkles,
   Layers,
+  ScrollText,
 } from "lucide-vue-next";
 
 type SurfaceKey = "draft" | "augments" | "build" | "death" | "players";
@@ -914,26 +915,37 @@ onUnmounted(() => {
       </details>
     </section>
 
-    <!-- Footer: Anchor Status & Safe Reset -->
+    <!-- Footer: Anchor Status, Changelog & Safe Reset -->
     <div class="flex flex-wrap items-center justify-between gap-2 px-1 text-[12px] text-[#7c879b]">
       <span class="num">
         {{ store.overlayState.gameWindowFound ? "游戏窗口已锚定" : "未检测到游戏窗" }}
         · 已显 {{ store.overlayState.visibleSurfaces.length }} 面
       </span>
 
-      <button
-        type="button"
-        class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors"
-        :class="
-          confirmResetArmed
-            ? 'border-[#fb7185]/60 bg-[#f43f5e]/18 text-[#fda4af] hover:bg-[#f43f5e]/28'
-            : 'border-white/[0.08] bg-white/[0.05] text-[#c7d0de] hover:bg-white/[0.1] hover:text-white'
-        "
-        @click="handleReset"
-      >
-        <RotateCcw class="h-3.5 w-3.5" />
-        {{ confirmResetArmed ? "再次点击确认恢复默认" : "恢复默认" }}
-      </button>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="num inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-[#c7d0de] transition-colors hover:bg-white/[0.1] hover:text-white"
+          @click="store.openUpdateModal"
+        >
+          <ScrollText class="h-3.5 w-3.5 text-[#5eead4]" />
+          v{{ store.appVersion }} 更新日志
+        </button>
+
+        <button
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition-colors"
+          :class="
+            confirmResetArmed
+              ? 'border-[#fb7185]/60 bg-[#f43f5e]/18 text-[#fda4af] hover:bg-[#f43f5e]/28'
+              : 'border-white/[0.08] bg-white/[0.05] text-[#c7d0de] hover:bg-white/[0.1] hover:text-white'
+          "
+          @click="handleReset"
+        >
+          <RotateCcw class="h-3.5 w-3.5" />
+          {{ confirmResetArmed ? "再次点击确认恢复默认" : "恢复默认" }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
