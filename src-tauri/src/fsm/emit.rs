@@ -60,11 +60,19 @@ pub(super) fn is_main_occluded_by_game(app: &AppHandle) -> bool {
     rect_overlap_ratio(main_rect, game_rect) >= 0.50
 }
 
+/// Emit lightweight preview flag to all overlay surfaces so standby preview placeholders
+/// render cleanly even when out of game (`phase == None`).
+pub fn emit_overlay_preview(app: &AppHandle, active: bool) {
+    for label in overlay::OVERLAY_LABELS {
+        let _ = app.emit_to(label, "overlay:preview", active);
+    }
+}
+
 /// Emit `live:client` strictly to visible consuming surfaces (`overlay-build`, `overlay-death`,
-/// and `main` whenever visible and NOT geometrically occluded behind foreground `RiotWindowClass`).
+/// `overlay-augments`, and `main` whenever visible and NOT geometrically occluded behind foreground `RiotWindowClass`).
 pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot) {
     if !lc.connected {
-        for label in ["main", "overlay-build", "overlay-death"] {
+        for label in ["main", "overlay-build", "overlay-death", "overlay-augments"] {
             let _ = app.emit_to(label, "live:client", lc);
         }
         return;
@@ -74,6 +82,9 @@ pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot
     }
     if is_window_visible(app, "overlay-death") || lc.is_dead || lc.economy_hint.is_some() {
         let _ = app.emit_to("overlay-death", "live:client", lc);
+    }
+    if is_window_visible(app, "overlay-augments") {
+        let _ = app.emit_to("overlay-augments", "live:client", lc);
     }
     if !is_main_occluded_by_game(app) {
         let _ = app.emit_to("main", "live:client", lc);

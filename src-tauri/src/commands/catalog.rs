@@ -21,6 +21,8 @@ pub async fn get_ddragon_meta(
         let dto = loaded.to_frontend_dto();
         let mut guard = state.0.ddragon.write().await;
         *guard = Arc::new(loaded);
+        drop(guard);
+        state.0.bump_catalog_version();
         Ok(dto)
     } else {
         Ok(state.0.ddragon.read().await.to_frontend_dto())
@@ -85,6 +87,8 @@ pub async fn get_hex_data(
     {
         let mut guard = state.0.hex_data.write().await;
         *guard = Arc::new(merged.clone());
+        drop(guard);
+        state.0.bump_catalog_version();
     }
     Ok(merged)
 }

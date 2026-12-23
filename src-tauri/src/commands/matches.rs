@@ -37,6 +37,8 @@ pub async fn sync_player_matches(
                 let arc = Arc::new(loaded);
                 let mut guard = state.0.ddragon.write().await;
                 *guard = Arc::clone(&arc);
+                drop(guard);
+                state.0.bump_catalog_version();
                 arc
             } else {
                 cur
@@ -46,7 +48,7 @@ pub async fn sync_player_matches(
         }
     };
     let hex_data = Arc::clone(&*state.0.hex_data.read().await);
-    lcu::matches::sync_and_score_player(
+    let res = lcu::matches::sync_and_score_player(
         &state.0.lcu_http,
         &state.0.sgp_http,
         &state.0.sgp_cursors,
@@ -64,7 +66,11 @@ pub async fn sync_player_matches(
         pages.unwrap_or(3),
         display_limit.unwrap_or(60),
     )
-    .await
+    .await;
+    if res.is_ok() && is_self && !cache_only.unwrap_or(false) {
+        state.0.bump_match_db_write_gen();
+    }
+    res
 }
 
 #[tauri::command]

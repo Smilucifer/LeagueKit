@@ -128,6 +128,11 @@ pub async fn preview_overlays(
         let mut guard = state.0.preview_until.write().await;
         *guard = Some(Instant::now() + Duration::from_secs(secs));
     }
+    {
+        let mut guard = state.0.preview_surfaces.write().await;
+        *guard = visible_surfaces.clone();
+    }
+    fsm::emit_overlay_preview(&app, true);
     let phase = state.0.connection.read().await.phase.clone();
     let _ = app.emit_to(
         "main",
@@ -149,6 +154,18 @@ pub async fn preview_overlays(
 pub async fn hide_all_overlays(app: AppHandle, state: State<'_, ManagedState>) -> Result<(), String> {
     fsm::cancel_preview_and_hide_all(&app, &state.0).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_overlay_preview_active(state: State<'_, ManagedState>) -> Result<bool, String> {
+    let active = state
+        .0
+        .preview_until
+        .read()
+        .await
+        .map(|deadline| Instant::now() < deadline)
+        .unwrap_or(false);
+    Ok(active)
 }
 
 #[tauri::command]

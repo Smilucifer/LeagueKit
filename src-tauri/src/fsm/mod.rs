@@ -1,5 +1,6 @@
 mod emit;
 mod post_game;
+pub use emit::emit_overlay_preview;
 use emit::*;
 use post_game::*;
 use crate::lcu::live::{self, LiveClientSnapshot, LiveGameSnapshot};
@@ -18,10 +19,10 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, watch, RwLock};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,11 +56,43 @@ pub struct MatchesAutoSyncedEvent {
 }
 
 type PersonalAugmentCacheEntry = (String, u64, HashMap<u32, (u32, u32)>);
+type HeroBuildInflightMap = HashMap<i64, (u64, watch::Receiver<Option<Arc<HexHeroBuildDetail>>>)>;
+
+/// RAII guard ensuring `hero_build_inflight` never leaks a champion key if an async fetch is
+/// cancelled/aborted, and never removes a newer `force_refresh` entry registered under a higher seq.
+struct HeroBuildInflightGuard<'a> {
+    map: &'a StdMutex<HeroBuildInflightMap>,
+    champion_id: i64,
+    seq: u64,
+    tx: Option<watch::Sender<Option<Arc<HexHeroBuildDetail>>>>,
+}
+
+impl<'a> HeroBuildInflightGuard<'a> {
+    fn finish(mut self, result: Option<Arc<HexHeroBuildDetail>>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(result);
+        }
+    }
+}
+
+impl Drop for HeroBuildInflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            if guard.get(&self.champion_id).is_some_and(|(s, _)| *s == self.seq) {
+                guard.remove(&self.champion_id);
+            }
+        }
+        // Dropping `self.tx` (if not already sent in `finish`) wakes any waiting receivers immediately.
+        let _ = self.tx.take();
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DerivedLiveCacheKey {
     hero_id: i64,
     has_build: bool,
+    catalog_ver: u64,
+    hero_build_ver: u64,
     owned_item_ids: Vec<u32>,
     picked_augments: Vec<u32>,
     is_dead: bool,
@@ -118,18 +151,23 @@ pub struct AppRuntimeState {
     pub lcu_creds: RwLock<Option<LcuCredentials>>,
     pub layout: RwLock<OverlayLayoutConfig>,
     pub preview_until: RwLock<Option<Instant>>,
+    pub preview_surfaces: RwLock<Vec<String>>,
     pub augments_active: AtomicBool,
     pub augments_watch_gen: AtomicU64,
     pub side_overlays_visible: AtomicBool,
     pub frontend_booted: AtomicBool,
     pub layout_version: AtomicU64,
+    pub catalog_version: AtomicU64,
+    pub hero_build_version: AtomicU64,
     pub hotkeys: Arc<HotkeyManager>,
     pub storage: Arc<MatchStorage>,
     pub ddragon: RwLock<Arc<DDragonCatalog>>,
     pub hex_data: RwLock<Arc<HexDataSnapshot>>,
     pub patch_notes: RwLock<Arc<PatchNotesSnapshot>>,
     pub hero_builds: RwLock<HashMap<i64, Arc<HexHeroBuildDetail>>>,
-    pub hero_build_inflight: RwLock<std::collections::HashSet<i64>>,
+    hero_build_inflight: StdMutex<HeroBuildInflightMap>,
+    hero_build_req_seq: AtomicU64,
+    hero_build_latest_written: StdMutex<HashMap<i64, u64>>,
     derived_live_cache: RwLock<Option<DerivedLiveCache>>,
     pub live_game: RwLock<LiveGameSnapshot>,
     pub live_client: RwLock<LiveClientSnapshot>,
@@ -185,18 +223,23 @@ impl AppRuntimeState {
             lcu_creds: RwLock::new(None),
             layout: RwLock::new(layout),
             preview_until: RwLock::new(None),
+            preview_surfaces: RwLock::new(Vec::new()),
             augments_active: AtomicBool::new(false),
             augments_watch_gen: AtomicU64::new(0),
             side_overlays_visible: AtomicBool::new(true),
             frontend_booted: AtomicBool::new(false),
             layout_version: AtomicU64::new(1),
+            catalog_version: AtomicU64::new(1),
+            hero_build_version: AtomicU64::new(1),
             hotkeys,
             storage: Arc::new(storage),
             ddragon: RwLock::new(Arc::new(DDragonCatalog::default())),
             hex_data: RwLock::new(Arc::new(HexDataSnapshot::default())),
             patch_notes: RwLock::new(Arc::new(PatchNotesSnapshot::default())),
             hero_builds: RwLock::new(HashMap::new()),
-            hero_build_inflight: RwLock::new(std::collections::HashSet::new()),
+            hero_build_inflight: StdMutex::new(HashMap::new()),
+            hero_build_req_seq: AtomicU64::new(0),
+            hero_build_latest_written: StdMutex::new(HashMap::new()),
             derived_live_cache: RwLock::new(None),
             live_game: RwLock::new(LiveGameSnapshot::default()),
             live_client: RwLock::new(LiveClientSnapshot::default()),
@@ -225,6 +268,18 @@ impl AppRuntimeState {
 
     pub fn bump_layout_version(&self) {
         self.layout_version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn bump_catalog_version(&self) {
+        self.catalog_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn bump_hero_build_version(&self) {
+        self.hero_build_version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn bump_match_db_write_gen(&self) {
+        self.match_db_write_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn dismiss_augments_watch(&self) {
@@ -270,10 +325,21 @@ impl AppRuntimeState {
                     return cached;
                 }
             }
-            // Singleflight dedup: if another task is already fetching this hero, avoid racing duplicate HTTP/disk fetches
-            let inserted = self.hero_build_inflight.write().await.insert(champion_id);
-            if !inserted {
-                tokio::time::sleep(Duration::from_millis(180)).await;
+            // Singleflight dedup: if another task is already fetching this hero, await its watch
+            // channel (bounded by 12s) instead of returning an empty default after 180ms.
+            let existing_rx = self
+                .hero_build_inflight
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&champion_id).map(|(_, rx)| rx.clone()));
+            if let Some(mut rx) = existing_rx {
+                if let Some(b) = rx.borrow().clone() {
+                    return b;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(12), rx.changed()).await;
+                if let Some(b) = rx.borrow().clone() {
+                    return b;
+                }
                 if let Some(cached) = self.hero_builds.read().await.get(&champion_id).cloned() {
                     if has_payload(&cached) {
                         return cached;
@@ -281,9 +347,19 @@ impl AppRuntimeState {
                 }
                 return Arc::new(HexHeroBuildDetail::default());
             }
-        } else {
-            self.hero_build_inflight.write().await.insert(champion_id);
         }
+
+        let my_seq = self.hero_build_req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, rx) = watch::channel(None);
+        if let Ok(mut guard) = self.hero_build_inflight.lock() {
+            guard.insert(champion_id, (my_seq, rx));
+        }
+        let inflight_guard = HeroBuildInflightGuard {
+            map: &self.hero_build_inflight,
+            champion_id,
+            seq: my_seq,
+            tx: Some(tx),
+        };
 
         let (mut fetched, high_elo) = tokio::join!(
             hex101::load_or_fetch_hero_build(&self.hex_http, champion_id, force_refresh),
@@ -296,15 +372,33 @@ impl AppRuntimeState {
         crate::sources::kiwi_guides::enrich_hero_build(&mut fetched, high_elo.as_ref());
         let arc_fetched = Arc::new(fetched);
         // Only cache non-empty hero build responses so transient failures retry cleanly
+        let mut published = Arc::clone(&arc_fetched);
         if has_payload(&arc_fetched) {
-            {
+            let should_write = self
+                .hero_build_latest_written
+                .lock()
+                .map(|mut latest| {
+                    let prev = latest.get(&champion_id).copied().unwrap_or(0);
+                    if my_seq >= prev {
+                        latest.insert(champion_id, my_seq);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(true);
+            if should_write {
                 let mut guard = self.hero_builds.write().await;
                 guard.insert(champion_id, Arc::clone(&arc_fetched));
+                drop(guard);
+                self.bump_hero_build_version();
+                emit_hero_build_targeted(app, &*arc_fetched);
+            } else if let Some(newer) = self.hero_builds.read().await.get(&champion_id).cloned() {
+                published = newer;
             }
-            emit_hero_build_targeted(app, &*arc_fetched);
         }
-        self.hero_build_inflight.write().await.remove(&champion_id);
-        arc_fetched
+        inflight_guard.finish(Some(Arc::clone(&published)));
+        published
     }
 
     pub async fn current_augment_round(&self) -> u8 {
@@ -329,11 +423,15 @@ impl AppRuntimeState {
         let manual = *self.manual_round.read().await;
         let completed = self.auto_detect.read().await.rounds_completed;
         let layout_ver = self.layout_version.load(Ordering::Relaxed);
+        let catalog_ver = self.catalog_version.load(Ordering::Acquire);
+        let hero_build_ver = self.hero_build_version.load(Ordering::Acquire);
         let effective_build = hero_build.filter(|b| b.champion_id == hero_id);
 
         let cache_key = DerivedLiveCacheKey {
             hero_id,
             has_build: effective_build.is_some(),
+            catalog_ver,
+            hero_build_ver,
             owned_item_ids: lc.owned_item_ids.clone(),
             picked_augments: picked.clone(),
             is_dead: lc.is_dead,
@@ -794,6 +892,15 @@ pub fn spawn_live_roster_refresh(
                 }
             }
 
+            let local_will_sync = snap.local_puuid.as_deref().is_some_and(|lp| {
+                !lp.is_empty()
+                    && snap
+                        .blue_team
+                        .iter()
+                        .chain(snap.red_team.iter())
+                        .any(|c| c.puuid == lp && (force_network || c.is_loading))
+            });
+
             live::enrich_snapshot_network(
                 &mut snap,
                 &state.lcu_http,
@@ -807,6 +914,10 @@ pub fn spawn_live_roster_refresh(
                 phase2_concurrency,
             )
             .await;
+
+            if local_will_sync {
+                state.bump_match_db_write_gen();
+            }
 
             if state.live_sync_gen.load(Ordering::SeqCst) != my_gen {
                 return;
@@ -1362,6 +1473,8 @@ pub async fn cancel_preview_and_hide_all(app: &AppHandle, state: &AppRuntimeStat
         let mut guard = state.preview_until.write().await;
         guard.take().is_some()
     };
+    state.preview_surfaces.write().await.clear();
+    emit_overlay_preview(app, false);
     state.dismiss_augments_watch();
     // Ending a desktop preview must NOT permanently disable side overlays for the next match!
     let side_vis_after = if was_preview {
@@ -1601,6 +1714,8 @@ pub fn spawn_fsm_loop(
                         *guard = None;
                     }
                 }
+                state.preview_surfaces.write().await.clear();
+                emit_overlay_preview(&app, false);
                 overlay::hide_all_overlays(&app);
                 // Re-broadcast persisted layout so unsaved preview opacity/coords never stick
                 let saved_cfg = state.layout.read().await.clone();
@@ -1929,19 +2044,25 @@ pub fn spawn_fsm_loop(
 
             if let Some(rem) = preview_rem {
                 was_preview = true;
-                let mut visible_surfaces = Vec::new();
-                if cfg.augments.enabled {
-                    visible_surfaces.push("overlay-augments".to_string());
-                }
-                if cfg.death.enabled {
-                    visible_surfaces.push("overlay-death".to_string());
-                }
-                if cfg.build.enabled {
-                    visible_surfaces.push("overlay-build".to_string());
-                }
-                if cfg.players.enabled {
-                    visible_surfaces.push("overlay-players".to_string());
-                }
+                let recorded = state.preview_surfaces.read().await.clone();
+                let visible_surfaces = if !recorded.is_empty() {
+                    recorded
+                } else {
+                    let mut fallback = Vec::new();
+                    if cfg.augments.enabled {
+                        fallback.push("overlay-augments".to_string());
+                    }
+                    if cfg.death.enabled {
+                        fallback.push("overlay-death".to_string());
+                    }
+                    if cfg.build.enabled {
+                        fallback.push("overlay-build".to_string());
+                    }
+                    if cfg.players.enabled {
+                        fallback.push("overlay-players".to_string());
+                    }
+                    fallback
+                };
                 let ev = OverlayStateEvent {
                     preview_active: true,
                     preview_remaining_sec: rem,
@@ -2324,6 +2445,10 @@ pub fn spawn_fsm_loop(
                             let lc = state.live_client.read().await.clone();
                             let _ = app.emit_to("overlay-death", "live:client", &lc);
                         }
+                        "overlay-augments" => {
+                            let lc = state.live_client.read().await.clone();
+                            let _ = app.emit_to("overlay-augments", "live:client", &lc);
+                        }
                         "overlay-players" => {
                             let lg = state.live_game.read().await.clone();
                             let _ = app.emit_to("overlay-players", "live:snapshot", &lg);
@@ -2338,20 +2463,49 @@ pub fn spawn_fsm_loop(
             }
             prev_visible_surfaces = visible_surfaces.clone();
 
-            // Catch-up push to `main` when returning from single-monitor game occlusion
-            // (dual-monitor side-by-side keeps `is_main_occluded_by_game == false` and stays live!)
-            if effective_snap.phase == GameflowPhase::InProgress {
-                if is_main_occluded_by_game(&app) {
-                    main_paused_for_game = true;
-                } else if main_paused_for_game {
-                    main_paused_for_game = false;
-                    let lc = state.live_client.read().await.clone();
-                    let lg = state.live_game.read().await.clone();
-                    let _ = app.emit_to("main", "live:client", &lc);
-                    let _ = app.emit_to("main", "live:snapshot", &lg);
+            // Catch-up push to `main` when returning from tray-hide (ChampSelect) or
+            // single-monitor game occlusion (InProgress).
+            // Dual-monitor side-by-side keeps `is_main_occluded_by_game == false` and stays live!
+            match effective_snap.phase {
+                GameflowPhase::InProgress => {
+                    if is_main_occluded_by_game(&app) {
+                        main_paused_for_game = true;
+                    } else if main_paused_for_game {
+                        main_paused_for_game = false;
+                        let lc = state.live_client.read().await.clone();
+                        let lg = state.live_game.read().await.clone();
+                        let _ = app.emit_to("main", "live:client", &lc);
+                        let _ = app.emit_to("main", "live:snapshot", &lg);
+                        if let Some(ocr_ev) = state.last_ocr_result.read().await.clone() {
+                            let _ = app.emit_to("main", "ocr:augment-result", &ocr_ev);
+                        } else {
+                            let _ = app.emit_to("main", "ocr:augment-clear", true);
+                        }
+                    }
                 }
-            } else {
-                main_paused_for_game = false;
+                GameflowPhase::ChampSelect => {
+                    if !is_window_visible(&app, "main") {
+                        main_paused_for_game = true;
+                    } else if main_paused_for_game {
+                        main_paused_for_game = false;
+                        let lg = state.live_game.read().await.clone();
+                        let _ = app.emit_to("main", "live:snapshot", &lg);
+                        if lg.local_champion_id > 0 {
+                            if let Some(b) = state
+                                .hero_builds
+                                .read()
+                                .await
+                                .get(&lg.local_champion_id)
+                                .cloned()
+                            {
+                                let _ = app.emit_to("main", "live:hero-build", &*b);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    main_paused_for_game = false;
+                }
             }
 
             // Sample read-only cursor coordinates at <= 150ms ONLY for visible hover-enabled overlays

@@ -90,6 +90,7 @@ pub fn run() {
                         let mut guard = st.ddragon.write().await;
                         *guard = Arc::new(dd_cat);
                         drop(guard);
+                        st.bump_catalog_version();
                         let _ = ah.emit("ddragon:ready", &ver);
 
                         // Pre-warm base champion & item PNGs during lobby idle (pauses automatically on InProgress)
@@ -118,6 +119,7 @@ pub fn run() {
                         let mut guard = st.hex_data.write().await;
                         *guard = Arc::new(hex_snap);
                         drop(guard);
+                        st.bump_catalog_version();
                         let _ = ah.emit("hexdata:ready", true);
 
                         if !catalog_for_icons.is_empty() {
@@ -249,6 +251,9 @@ pub fn run() {
                     // Never destroy overlay HWNDs; move off-screen to (-32000, -32000) and hide
                     api.prevent_close();
                     overlay::hide_overlay(window.app_handle(), window.label());
+                    if let Some(st) = window.app_handle().try_state::<ManagedState>() {
+                        st.0.bump_layout_version();
+                    }
                 }
             }
         })
@@ -263,6 +268,7 @@ pub fn run() {
             commands::system::save_overlay_layout,
             commands::system::preview_overlays,
             commands::system::hide_all_overlays,
+            commands::system::get_overlay_preview_active,
             commands::catalog::get_ddragon_meta,
             commands::catalog::get_hex_data,
             commands::catalog::get_personal_augment_audit,
