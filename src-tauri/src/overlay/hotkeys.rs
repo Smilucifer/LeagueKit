@@ -476,7 +476,12 @@ mod platform {
         Some(vk)
     }
 
-    fn matches_combo(target: Option<(u32, u32)>, vk: u32, active_mods: u32) -> bool {
+    pub(super) fn matches_combo_with_peer(
+        target: Option<(u32, u32)>,
+        peer: Option<(u32, u32)>,
+        vk: u32,
+        active_mods: u32,
+    ) -> bool {
         let Some((mods, target_vk)) = target else {
             return false;
         };
@@ -484,8 +489,12 @@ mod platform {
             return false;
         }
         let want_mods = mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT);
-        if want_mods == 0 && (0x70..=0x7B).contains(&vk) {
-            // Bare F1..F12 hotkeys: ignore transient Shift held during combat, only block Alt/Ctrl
+        let peer_claims_shift_same_vk = peer.is_some_and(|(p_mods, p_vk)| {
+            p_vk == vk && (p_mods & (MOD_ALT | MOD_CONTROL | MOD_SHIFT)) == MOD_SHIFT
+        });
+        if want_mods == 0 && (0x70..=0x7B).contains(&vk) && !peer_claims_shift_same_vk {
+            // Bare F1..F12 hotkeys: ignore transient Shift held during combat unless the other
+            // bound action explicitly uses `Shift + same F-key`.
             (active_mods & (MOD_ALT | MOD_CONTROL)) == 0
         } else {
             want_mods == active_mods
@@ -576,9 +585,19 @@ mod platform {
                                 if vk_matches_any {
                                     let mods = current_modifier_mask();
                                     let now = Instant::now();
-                                    let act = if matches_combo(target_ocr, vk, mods) {
+                                    let act = if matches_combo_with_peer(
+                                        target_ocr,
+                                        target_side,
+                                        vk,
+                                        mods,
+                                    ) {
                                         Some(HotkeyAction::TriggerOcr)
-                                    } else if matches_combo(target_side, vk, mods) {
+                                    } else if matches_combo_with_peer(
+                                        target_side,
+                                        target_ocr,
+                                        vk,
+                                        mods,
+                                    ) {
                                         Some(HotkeyAction::ToggleSideOverlays)
                                     } else {
                                         None
@@ -608,11 +627,21 @@ mod platform {
                                 (
                                     ocr_vk_down
                                         && target_ocr.is_some_and(|(_, tvk)| {
-                                            matches_combo(target_ocr, tvk, mods)
+                                            matches_combo_with_peer(
+                                                target_ocr,
+                                                target_side,
+                                                tvk,
+                                                mods,
+                                            )
                                         }),
                                     side_vk_down
                                         && target_side.is_some_and(|(_, tvk)| {
-                                            matches_combo(target_side, tvk, mods)
+                                            matches_combo_with_peer(
+                                                target_side,
+                                                target_ocr,
+                                                tvk,
+                                                mods,
+                                            )
                                         }),
                                 )
                             } else {
@@ -904,5 +933,25 @@ mod tests {
         assert_eq!(parse_bindable_hotkey_combo(""), None);
         assert_eq!(parse_bindable_hotkey_combo("F6"), Some((0x4000, 0x75)));
         assert_eq!(parse_bindable_hotkey_combo("Alt+["), Some((0x4001, 0xDB)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bare_f_key_and_shift_same_f_key_do_not_collide() {
+        let f6 = parse_bindable_hotkey_combo("F6");
+        let shift_f6 = parse_bindable_hotkey_combo("Shift+F6");
+        let f9 = parse_bindable_hotkey_combo("F9");
+        let vk_f6 = 0x75u32;
+        const SHIFT: u32 = 0x0004;
+
+        // When paired with a different VK (F9), bare F6 still tolerates combat Shift
+        assert!(platform::matches_combo_with_peer(f6, f9, vk_f6, SHIFT));
+        assert!(platform::matches_combo_with_peer(f6, f9, vk_f6, 0));
+
+        // When paired with Shift+F6, Shift+F6 triggers ONLY shift_f6 and never shadows/dual-fires bare F6
+        assert!(!platform::matches_combo_with_peer(f6, shift_f6, vk_f6, SHIFT));
+        assert!(platform::matches_combo_with_peer(shift_f6, f6, vk_f6, SHIFT));
+        assert!(platform::matches_combo_with_peer(f6, shift_f6, vk_f6, 0));
+        assert!(!platform::matches_combo_with_peer(shift_f6, f6, vk_f6, 0));
     }
 }
