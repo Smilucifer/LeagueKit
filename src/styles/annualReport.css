@@ -1,0 +1,960 @@
+/* LeagueKit Annual Report — Parchment & Hextech Gold Editorial Poster Stylesheet
+ * Single source of truth for both live Vue preview and HiDPI SVG-foreignObject PNG export.
+ */
+.lk-annual-poster {
+  --ar-bg: #f6f2e9;
+  --ar-card: #ffffff;
+  --ar-well: #f2ede2;
+  --ar-hairline: rgba(24, 24, 27, 0.09);
+  --ar-hairline-strong: rgba(24, 24, 27, 0.16);
+  --ar-text: #16181d;
+  --ar-text-2: #4b505c;
+  --ar-text-3: #7a7f8b;
+  --ar-gold: #a8741e;
+  --ar-gold-bg: rgba(184, 134, 42, 0.11);
+  --ar-gold-border: rgba(184, 134, 42, 0.34);
+  --ar-sky: #0284c7;
+  --ar-purple: #7c3aed;
+  --ar-emerald: #059669;
+  --ar-rose: #d92d4b;
+  --ar-font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+  --ar-font-serif: "Songti SC", "STSong", "Noto Serif SC", "SimSun", Georgia, serif;
+
+  width: 430px;
+  background: var(--ar-bg);
+  color: var(--ar-text);
+  font-family: var(--ar-font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.lk-annual-poster * {
+  box-sizing: border-box;
+}
+
+.lk-annual-poster .ar-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.lk-annual-poster .ar-serif {
+  font-family: var(--ar-font-serif);
+  letter-spacing: -0.01em;
+}
+
+.lk-annual-poster .ar-gold { color: var(--ar-gold); }
+.lk-annual-poster .ar-sky { color: var(--ar-sky); }
+.lk-annual-poster .ar-purple { color: var(--ar-purple); }
+.lk-annual-poster .ar-emerald { color: var(--ar-emerald); }
+.lk-annual-poster .ar-rose { color: var(--ar-rose); }
+.lk-annual-poster .ar-muted { color: var(--ar-text-3); }
+
+/* Individual Screen Card */
+.lk-annual-poster .ar-screen {
+  position: relative;
+  padding: 28px 26px 26px;
+  border-bottom: 1px solid var(--ar-hairline);
+  background: var(--ar-bg);
+  color: var(--ar-text);
+  overflow: hidden;
+}
+
+.lk-annual-poster .ar-screen-gold {
+  background: radial-gradient(110% 45% at 50% 0%, rgba(212, 162, 68, 0.14) 0%, transparent 72%), var(--ar-bg);
+}
+
+.lk-annual-poster .ar-screen-sky {
+  background: radial-gradient(110% 45% at 50% 0%, rgba(2, 132, 199, 0.09) 0%, transparent 72%), var(--ar-bg);
+}
+
+.lk-annual-poster .ar-screen-purple {
+  background: radial-gradient(110% 45% at 50% 0%, rgba(124, 58, 237, 0.08) 0%, transparent 72%), var(--ar-bg);
+}
+
+.lk-annual-poster .ar-screen-clutch {
+  background:
+    radial-gradient(95% 42% at 12% 0%, rgba(217, 45, 75, 0.09) 0%, transparent 65%),
+    radial-gradient(95% 42% at 88% 5%, rgba(184, 134, 42, 0.12) 0%, transparent 65%),
+    var(--ar-bg);
+}
+
+/* Signature LeagueKit Obsidian Gold Foil Insert (P03 & P13) */
+.lk-annual-poster .ar-screen-obsidian {
+  background:
+    radial-gradient(90% 45% at 50% 0%, rgba(245, 201, 122, 0.18) 0%, rgba(16, 16, 19, 0) 68%),
+    linear-gradient(180deg, #13141a 0%, #0d0e12 100%);
+  color: rgba(255, 255, 255, 0.94);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+.lk-annual-poster .ar-screen-obsidian .ar-meta { color: rgba(255, 255, 255, 0.44); }
+.lk-annual-poster .ar-screen-obsidian .ar-brand-tag { color: #f5c97a; }
+.lk-annual-poster .ar-screen-obsidian .ar-kicker { color: #f5c97a; }
+.lk-annual-poster .ar-screen-obsidian .ar-kicker::before { background: #f5c97a; }
+.lk-annual-poster .ar-screen-obsidian .ar-h2 { color: #ffffff; }
+.lk-annual-poster .ar-screen-obsidian .ar-lead { color: rgba(255, 255, 255, 0.68); }
+.lk-annual-poster .ar-screen-obsidian .ar-gold { color: #f5c97a; }
+.lk-annual-poster .ar-screen-obsidian .ar-emerald { color: #34d399; }
+.lk-annual-poster .ar-screen-obsidian .ar-muted { color: rgba(255, 255, 255, 0.48); }
+.lk-annual-poster .ar-screen-obsidian .ar-panel {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+.lk-annual-poster .ar-screen-obsidian .ar-footer {
+  border-top-color: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.42);
+}
+.lk-annual-poster .ar-screen-obsidian .ar-footer strong { color: rgba(255, 255, 255, 0.72); }
+
+.lk-annual-poster .ar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  color: var(--ar-text-3);
+  margin-bottom: 18px;
+}
+
+.lk-annual-poster .ar-brand-tag {
+  color: var(--ar-gold);
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.lk-annual-poster .ar-footer {
+  margin-top: 22px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ar-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--ar-text-3);
+  letter-spacing: 0.04em;
+}
+
+.lk-annual-poster .ar-footer strong {
+  color: var(--ar-text-2);
+  font-weight: 600;
+}
+
+.lk-annual-poster .ar-kicker {
+  font-size: 11px;
+  color: var(--ar-gold);
+  letter-spacing: 0.06em;
+  font-weight: 700;
+  margin-bottom: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lk-annual-poster .ar-kicker::before {
+  content: "";
+  width: 14px;
+  height: 1.5px;
+  background: var(--ar-gold);
+  opacity: 0.72;
+}
+
+.lk-annual-poster .ar-h2 {
+  font-family: var(--ar-font-serif);
+  font-size: 26px;
+  line-height: 1.24;
+  font-weight: 800;
+  color: var(--ar-text);
+  margin: 0 0 8px 0;
+}
+
+.lk-annual-poster .ar-lead {
+  font-size: 12.5px;
+  color: var(--ar-text-2);
+  line-height: 1.55;
+  margin: 0;
+}
+
+/* Splash Art Stage */
+.lk-annual-poster .ar-splash {
+  position: relative;
+  margin: 0 -26px 16px;
+  height: 224px;
+  overflow: hidden;
+  background: #e9e2d2;
+}
+
+.lk-annual-poster .ar-splash.compact {
+  height: 192px;
+}
+
+.lk-annual-poster .ar-splash img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 18%;
+  display: block;
+}
+
+.lk-annual-poster .ar-splash-veil {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(180deg, rgba(246, 242, 233, 0.24) 0%, rgba(246, 242, 233, 0) 24%, rgba(246, 242, 233, 0) 58%, #f6f2e9 100%),
+    linear-gradient(90deg, #f6f2e9 0%, rgba(246, 242, 233, 0) 13%, rgba(246, 242, 233, 0) 87%, #f6f2e9 100%);
+}
+
+.lk-annual-poster .ar-splash-line {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  bottom: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--ar-gold-border), transparent);
+}
+
+/* KPI Grid & Panels */
+.lk-annual-poster .ar-kpi-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.lk-annual-poster .ar-kpi-box {
+  background: var(--ar-card);
+  border: 1px solid var(--ar-hairline);
+  border-radius: 10px;
+  padding: 11px 10px;
+}
+
+.lk-annual-poster .ar-kpi-lbl {
+  font-size: 10.5px;
+  color: var(--ar-text-3);
+  margin-bottom: 4px;
+}
+
+.lk-annual-poster .ar-kpi-val {
+  font-size: 21px;
+  font-weight: 800;
+  color: var(--ar-text);
+  line-height: 1.1;
+}
+
+.lk-annual-poster .ar-kpi-unit {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ar-text-2);
+  margin-left: 2px;
+}
+
+.lk-annual-poster .ar-panel {
+  background: var(--ar-card);
+  border: 1px solid var(--ar-hairline);
+  border-radius: 12px;
+  padding: 14px 15px;
+  margin-top: 14px;
+}
+
+.lk-annual-poster .ar-panel-gold {
+  background: linear-gradient(180deg, var(--ar-gold-bg), var(--ar-card));
+  border-color: var(--ar-gold-border);
+}
+
+/* Stat List Rows */
+.lk-annual-poster .ar-list {
+  margin-top: 16px;
+}
+
+.lk-annual-poster .ar-list-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--ar-hairline);
+}
+
+.lk-annual-poster .ar-list-row:last-child {
+  border-bottom: none;
+}
+
+.lk-annual-poster .ar-list-k {
+  font-size: 12px;
+  color: var(--ar-text-2);
+}
+
+.lk-annual-poster .ar-list-sub {
+  font-size: 11px;
+  color: var(--ar-text-3);
+  margin-left: 5px;
+}
+
+.lk-annual-poster .ar-list-v {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ar-text);
+  white-space: nowrap;
+}
+
+/* P03 Tier Ruler */
+.lk-annual-poster .ar-ruler {
+  margin: 16px 0 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(245, 201, 122, 0.22);
+}
+
+.lk-annual-poster .ar-ruler-ticks {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  height: 36px;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.lk-annual-poster .ar-tick {
+  flex: 1;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 2px;
+}
+
+.lk-annual-poster .ar-tick.passed {
+  background: rgba(245, 201, 122, 0.36);
+  height: 22px;
+}
+
+.lk-annual-poster .ar-tick.current {
+  background: linear-gradient(180deg, #fcd34d, #c89238);
+  height: 36px;
+}
+
+.lk-annual-poster .ar-ruler-labels {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.45);
+}
+
+/* P05 Contrast Cards */
+.lk-annual-poster .ar-mini-aug-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.lk-annual-poster .ar-mini-aug {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px;
+  border-radius: 9px;
+  background: var(--ar-card);
+  border: 1px solid var(--ar-hairline);
+}
+
+.lk-annual-poster .ar-mini-aug img {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  flex-shrink: 0;
+  background: #1c1d24;
+  padding: 2px;
+}
+
+.lk-annual-poster .ar-mini-aug-nm {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ar-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lk-annual-poster .ar-mini-aug-cnt {
+  font-size: 10px;
+  color: var(--ar-text-3);
+}
+
+.lk-annual-poster .ar-aug-prismatic {
+  border-color: rgba(124, 58, 237, 0.36);
+  background: rgba(139, 92, 246, 0.08);
+}
+
+.lk-annual-poster .ar-aug-gold {
+  border-color: var(--ar-gold-border);
+  background: var(--ar-gold-bg);
+}
+
+.lk-annual-poster .ar-aug-silver {
+  border-color: rgba(100, 116, 139, 0.32);
+  background: rgba(100, 116, 139, 0.08);
+}
+
+.lk-annual-poster .ar-contrast-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.lk-annual-poster .ar-contrast-card {
+  background: var(--ar-card);
+  border: 1px solid var(--ar-hairline);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+.lk-annual-poster .ar-contrast-card.fav {
+  border-color: var(--ar-gold-border);
+  background: linear-gradient(180deg, var(--ar-gold-bg), var(--ar-card));
+}
+
+.lk-annual-poster .ar-contrast-card.carry {
+  border-color: rgba(5, 150, 105, 0.36);
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.09), var(--ar-card));
+}
+
+.lk-annual-poster .ar-c-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 6px 0 8px;
+}
+
+.lk-annual-poster .ar-c-head img {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  border: 1px solid var(--ar-hairline-strong);
+}
+
+.lk-annual-poster .ar-c-metrics {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ar-hairline);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.lk-annual-poster .ar-trap-banner {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(217, 45, 75, 0.08);
+  border: 1px solid rgba(217, 45, 75, 0.28);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.lk-annual-poster .ar-trap-banner img {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 45, 75, 0.42);
+}
+
+/* P06 Augments */
+.lk-annual-poster .ar-aug-hero {
+  margin: 16px auto 14px;
+  width: 100px;
+  height: 100px;
+  border-radius: 24px;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle at 30% 25%, #d6a13e, #7a5416);
+  border: 1.5px solid rgba(245, 201, 122, 0.72);
+  box-shadow: 0 12px 28px rgba(180, 130, 42, 0.22);
+}
+
+.lk-annual-poster .ar-aug-hero img {
+  width: 68px;
+  height: 68px;
+  object-fit: contain;
+}
+
+.lk-annual-poster .ar-tier-bar {
+  display: flex;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  gap: 2px;
+  margin: 14px 0 6px;
+}
+
+.lk-annual-poster .ar-aug-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 16px;
+}
+
+.lk-annual-poster .ar-aug-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5.5px 0;
+}
+
+.lk-annual-poster .ar-aug-ico {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--ar-hairline);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.lk-annual-poster .ar-aug-ico img {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  background: #1e2028;
+  border-radius: 5px;
+  padding: 2px;
+}
+
+/* P07 Deviations & Items */
+.lk-annual-poster .ar-dev-row {
+  display: grid;
+  grid-template-columns: 42px 1fr 44px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 0;
+}
+
+.lk-annual-poster .ar-dev-track {
+  position: relative;
+  height: 8px;
+  background: var(--ar-hairline);
+  border-radius: 99px;
+}
+
+.lk-annual-poster .ar-dev-axis {
+  position: absolute;
+  left: 50%;
+  top: -3px;
+  bottom: -3px;
+  width: 1.5px;
+  background: var(--ar-text-3);
+  opacity: 0.55;
+}
+
+.lk-annual-poster .ar-dev-pos {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  background: var(--ar-emerald);
+  border-radius: 0 99px 99px 0;
+}
+
+.lk-annual-poster .ar-dev-neg {
+  position: absolute;
+  right: 50%;
+  top: 0;
+  bottom: 0;
+  background: var(--ar-sky);
+  border-radius: 99px 0 0 99px;
+}
+
+.lk-annual-poster .ar-items-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.lk-annual-poster .ar-item-chip {
+  background: var(--ar-card);
+  border: 1px solid var(--ar-hairline);
+  border-radius: 10px;
+  padding: 8px 4px;
+  text-align: center;
+}
+
+.lk-annual-poster .ar-item-chip img {
+  width: 38px;
+  height: 38px;
+  border-radius: 7px;
+  border: 1px solid var(--ar-gold-border);
+  display: block;
+  margin: 0 auto 5px;
+}
+
+/* P08 Quirk Dossier (Signature Obsidian Archive Card) */
+.lk-annual-poster .ar-screen-dossier {
+  background: #eae3d3;
+  padding: 26px 22px;
+}
+
+.lk-annual-poster .ar-dossier-card {
+  background: #15161b;
+  color: rgba(255, 255, 255, 0.94);
+  border-radius: 14px;
+  padding: 22px 20px 18px;
+  position: relative;
+  border: 1px solid rgba(245, 201, 122, 0.34);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.22);
+}
+
+.lk-annual-poster .ar-dossier-stamp {
+  position: absolute;
+  top: 18px;
+  right: 16px;
+  border: 2px solid #f5c97a;
+  color: #f5c97a;
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  transform: rotate(7deg);
+}
+
+.lk-annual-poster .ar-rx-item {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.14);
+}
+
+.lk-annual-poster .ar-rx-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgba(245, 201, 122, 0.16);
+  color: #fcd34d;
+}
+
+.lk-annual-poster .ar-rx-badge.red {
+  background: rgba(244, 63, 94, 0.22);
+  color: #fda4af;
+}
+
+.lk-annual-poster .ar-rx-badge.emerald {
+  background: rgba(52, 211, 153, 0.2);
+  color: #6ee7b7;
+}
+
+/* P10 Clutch & Limits */
+.lk-annual-poster .ar-limit-duo {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.lk-annual-poster .ar-limit-hero {
+  border-radius: 12px;
+  padding: 14px 13px;
+  border: 1px solid var(--ar-gold-border);
+  background: linear-gradient(155deg, var(--ar-gold-bg) 0%, var(--ar-card) 70%);
+}
+
+.lk-annual-poster .ar-limit-hero.immortal {
+  border-color: rgba(5, 150, 105, 0.34);
+  background: linear-gradient(155deg, rgba(16, 185, 129, 0.1) 0%, var(--ar-card) 70%);
+}
+
+.lk-annual-poster .ar-clutch-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.lk-annual-poster .ar-clutch-card {
+  background: var(--ar-card);
+  border: 1px solid var(--ar-hairline);
+  border-radius: 12px;
+  padding: 13px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+}
+
+.lk-annual-poster .ar-clutch-card::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 2.5px;
+  border-radius: 0 3px 3px 0;
+}
+
+.lk-annual-poster .ar-clutch-card.c-rose::before { background: var(--ar-rose); }
+.lk-annual-poster .ar-clutch-card.c-purple::before { background: var(--ar-purple); }
+.lk-annual-poster .ar-clutch-card.c-sky::before { background: var(--ar-sky); }
+.lk-annual-poster .ar-clutch-card.c-gold::before { background: var(--ar-gold); }
+
+/* P11 Keycaps */
+.lk-annual-poster .ar-keycap-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.lk-annual-poster .ar-keycap {
+  background: var(--ar-well);
+  border: 1px solid var(--ar-hairline-strong);
+  border-bottom-width: 3px;
+  border-radius: 8px;
+  padding: 8px 4px;
+  text-align: center;
+}
+
+/* P12 Feared */
+.lk-annual-poster .ar-feared-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.lk-annual-poster .ar-feared-chip {
+  background: var(--ar-card);
+  border: 1px solid rgba(217, 45, 75, 0.24);
+  border-radius: 10px;
+  padding: 9px 6px;
+  text-align: center;
+}
+
+.lk-annual-poster .ar-feared-chip img {
+  width: 38px;
+  height: 38px;
+  border-radius: 9px;
+  margin: 0 auto 5px;
+  display: block;
+}
+
+/* P13 Collectible Nameplate — Full-Bleed Cinema Poster (Obsidian Minimal) */
+.lk-annual-poster .ar-screen-nameplate {
+  padding: 0;
+  border-bottom: none;
+  background: #101116;
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.lk-annual-poster .ar-np-hero {
+  position: relative;
+  height: 236px;
+  overflow: hidden;
+  background: #101116;
+}
+
+.lk-annual-poster .ar-np-hero img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 18%;
+  display: block;
+  filter: contrast(1.04) saturate(1.05);
+}
+
+.lk-annual-poster .ar-np-hero-veil {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(16, 17, 22, 0.48) 0%,
+    rgba(16, 17, 22, 0) 28%,
+    rgba(16, 17, 22, 0.22) 54%,
+    #101116 100%
+  );
+}
+
+.lk-annual-poster .ar-np-topmeta {
+  position: absolute;
+  top: 18px;
+  left: 24px;
+  right: 24px;
+  z-index: 2;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: rgba(255, 255, 255, 0.74);
+}
+
+.lk-annual-poster .ar-np-hero-empty {
+  padding: 20px 26px 8px;
+  background:
+    radial-gradient(85% 95% at 50% 0%, rgba(245, 201, 122, 0.14), transparent 72%),
+    #101116;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: rgba(255, 255, 255, 0.68);
+}
+
+.lk-annual-poster .ar-np-brand {
+  color: #f5c97a;
+  font-weight: 700;
+}
+
+.lk-annual-poster .ar-np-body {
+  padding: 0 26px 24px;
+  margin-top: -28px;
+  position: relative;
+  z-index: 2;
+}
+
+.lk-annual-poster .ar-np-body.no-hero {
+  margin-top: 0;
+  padding-top: 10px;
+}
+
+.lk-annual-poster .ar-np-name {
+  font-size: 36px;
+  font-weight: 800;
+  color: #ffffff;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  word-break: break-word;
+}
+
+.lk-annual-poster .ar-np-name.compact {
+  font-size: 28px;
+}
+
+.lk-annual-poster .ar-np-sub {
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.58);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.lk-annual-poster .ar-np-persona {
+  color: #f5c97a;
+  font-weight: 600;
+}
+
+.lk-annual-poster .ar-np-grid {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px 12px;
+}
+
+.lk-annual-poster .ar-np-k {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.42);
+  letter-spacing: 0.03em;
+}
+
+.lk-annual-poster .ar-np-v {
+  font-size: 21px;
+  font-weight: 800;
+  color: #ffffff;
+  margin-top: 2px;
+  line-height: 1.1;
+}
+
+.lk-annual-poster .ar-np-v.gold {
+  color: #f5c97a;
+}
+
+.lk-annual-poster .ar-np-v.emerald {
+  color: #34d399;
+}
+
+.lk-annual-poster .ar-np-strip {
+  margin-top: 18px;
+  padding-top: 15px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.lk-annual-poster .ar-np-strip.single {
+  grid-template-columns: 1fr;
+}
+
+.lk-annual-poster .ar-np-strip-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lk-annual-poster .ar-np-av {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #191b22;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lk-annual-poster .ar-np-av img.face {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.lk-annual-poster .ar-np-av img.aug {
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+  display: block;
+}
+
+.lk-annual-poster .ar-np-strip-meta {
+  min-width: 0;
+}
+
+.lk-annual-poster .ar-np-strip-k {
+  font-size: 9.5px;
+  color: rgba(255, 255, 255, 0.44);
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+}
+
+.lk-annual-poster .ar-np-strip-v {
+  font-size: 12px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.92);
+  margin-top: 2px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lk-annual-poster .ar-np-foot {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.36);
+  letter-spacing: 0.06em;
+}

@@ -1,4 +1,5 @@
 pub mod analytics;
+pub mod annual_report;
 pub mod live;
 pub mod matches;
 pub mod timeline;

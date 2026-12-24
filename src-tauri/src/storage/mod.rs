@@ -3,8 +3,62 @@
 use crate::scoring::DataSourceKind;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+pub const ANNUAL_EXTRAS_SCHEMA_VER: u8 = 2;
+
+/// Extended SGP telemetry fields for Annual Report (all `#[serde(default)]` for zero-migration backward compatibility).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnualParticipantExtras {
+    #[serde(default)]
+    pub schema_ver: u8,
+    #[serde(default)]
+    pub largest_critical_strike: u32,
+    #[serde(default)]
+    pub longest_time_spent_living: u32,
+    #[serde(default)]
+    pub largest_killing_spree: u32,
+    #[serde(default)]
+    pub spell1_casts: u32,
+    #[serde(default)]
+    pub spell2_casts: u32,
+    #[serde(default)]
+    pub spell3_casts: u32,
+    #[serde(default)]
+    pub spell4_casts: u32,
+    #[serde(default)]
+    pub summoner1_casts: u32,
+    #[serde(default)]
+    pub summoner2_casts: u32,
+    #[serde(default)]
+    pub snowballs_hit: u32,
+    #[serde(default)]
+    pub skillshots_dodged: u32,
+    #[serde(default)]
+    pub skillshots_hit: u32,
+    #[serde(default)]
+    pub survived_single_digit_hp: u32,
+    #[serde(default)]
+    pub survived_three_immobilizes: u32,
+    #[serde(default)]
+    pub outnumbered_kills: u32,
+    #[serde(default)]
+    pub multikills_after_aggressive_flash: u32,
+    #[serde(default)]
+    pub flawless_aces: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnualSyncQuotaState {
+    pub last_sync_ms: Option<i64>,
+    pub last_deep_sync_ms: Option<i64>,
+    pub today_deep_sync_players: usize,
+    pub already_counted_today: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +122,8 @@ pub struct NormalizedParticipant {
     pub kills_near_enemy_turret: u32,
     #[serde(default)]
     pub kills_under_own_turret: u32,
+    #[serde(default)]
+    pub annual_extras: AnnualParticipantExtras,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +248,21 @@ impl MatchStorage {
                 puuid TEXT PRIMARY KEY,
                 note TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS annual_sync_log (
+                puuid TEXT NOT NULL,
+                year INTEGER NOT NULL,
+                last_sync_ms INTEGER NOT NULL,
+                last_deep_sync_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (puuid, year)
+            );
+
+            CREATE TABLE IF NOT EXISTS annual_daily_quota (
+                day_key TEXT NOT NULL,
+                puuid TEXT NOT NULL,
+                recorded_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (day_key, puuid)
             );
             "#,
         )
@@ -945,6 +1016,276 @@ impl MatchStorage {
         }
         Ok(())
     }
+
+    /// Load all matches for `puuid` in `queue_ids` within `[start_ms, end_ms)` and duration >= `min_duration_sec`,
+    /// ordered chronologically (`game_creation_ms ASC`), capped at `limit`.
+    pub fn list_player_matches_in_range(
+        &self,
+        puuid: &str,
+        queue_ids: &[i64],
+        start_ms: i64,
+        end_ms: i64,
+        min_duration_sec: u32,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMatch>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let lim = limit.clamp(1, 2000) as i64;
+        let mut out = Vec::new();
+
+        if queue_ids.is_empty() {
+            let mut stmt = conn
+                .prepare(
+                    r#"
+                    SELECT m.match_json
+                    FROM matches m
+                    INNER JOIN match_participants mp ON m.game_id = mp.game_id
+                    WHERE mp.puuid = ?1
+                      AND m.game_creation_ms >= ?2
+                      AND m.game_creation_ms < ?3
+                      AND m.game_duration_sec >= ?4
+                    ORDER BY m.game_creation_ms DESC
+                    LIMIT ?5
+                    "#,
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![puuid, start_ms, end_ms, min_duration_sec as i64, lim], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|e| e.to_string())?;
+            for raw in rows.flatten() {
+                if let Ok(m) = serde_json::from_str::<NormalizedMatch>(&raw) {
+                    out.push(m);
+                }
+            }
+        } else {
+            let placeholders: Vec<String> =
+                (0..queue_ids.len()).map(|i| format!("?{}", i + 6)).collect();
+            let in_clause = placeholders.join(", ");
+            let sql = format!(
+                r#"
+                SELECT m.match_json
+                FROM matches m
+                INNER JOIN match_participants mp ON m.game_id = mp.game_id
+                WHERE mp.puuid = ?1
+                  AND m.game_creation_ms >= ?2
+                  AND m.game_creation_ms < ?3
+                  AND m.game_duration_sec >= ?4
+                  AND mp.queue_id IN ({in_clause})
+                ORDER BY m.game_creation_ms DESC
+                LIMIT ?5
+                "#
+            );
+            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(queue_ids.len() + 5);
+            bind_vals.push(rusqlite::types::Value::Text(puuid.to_string()));
+            bind_vals.push(rusqlite::types::Value::Integer(start_ms));
+            bind_vals.push(rusqlite::types::Value::Integer(end_ms));
+            bind_vals.push(rusqlite::types::Value::Integer(min_duration_sec as i64));
+            bind_vals.push(rusqlite::types::Value::Integer(lim));
+            for &qid in queue_ids {
+                bind_vals.push(rusqlite::types::Value::Integer(qid));
+            }
+            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|e| e.to_string())?;
+            for raw in rows.flatten() {
+                if let Ok(m) = serde_json::from_str::<NormalizedMatch>(&raw) {
+                    out.push(m);
+                }
+            }
+        }
+        // Reverse so callers receive chronological ASC order (oldest -> newest) while LIMIT takes the most recent N matches of the year
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Lightweight scan of `(game_id, game_creation_ms, upgraded_for_annual)` for matches in range
+    /// without allocating full `NormalizedMatch` vectors when checking sync coverage.
+    pub fn list_player_year_match_meta(
+        &self,
+        puuid: &str,
+        queue_ids: &[i64],
+        start_ms: i64,
+        end_ms: i64,
+        min_duration_sec: u32,
+        limit: usize,
+    ) -> Result<Vec<(i64, i64, bool)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let lim = limit.clamp(1, 2000) as i64;
+        let mut out = Vec::new();
+
+        let placeholders: Vec<String> =
+            (0..queue_ids.len()).map(|i| format!("?{}", i + 6)).collect();
+        let in_clause = placeholders.join(", ");
+        let sql = if queue_ids.is_empty() {
+            r#"
+            SELECT m.game_id, m.game_creation_ms, m.match_json
+            FROM matches m
+            INNER JOIN match_participants mp ON m.game_id = mp.game_id
+            WHERE mp.puuid = ?1
+              AND m.game_creation_ms >= ?2
+              AND m.game_creation_ms < ?3
+              AND m.game_duration_sec >= ?4
+            ORDER BY m.game_creation_ms DESC
+            LIMIT ?5
+            "#
+            .to_string()
+        } else {
+            format!(
+                r#"
+                SELECT m.game_id, m.game_creation_ms, m.match_json
+                FROM matches m
+                INNER JOIN match_participants mp ON m.game_id = mp.game_id
+                WHERE mp.puuid = ?1
+                  AND m.game_creation_ms >= ?2
+                  AND m.game_creation_ms < ?3
+                  AND m.game_duration_sec >= ?4
+                  AND mp.queue_id IN ({in_clause})
+                ORDER BY m.game_creation_ms DESC
+                LIMIT ?5
+                "#
+            )
+        };
+
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(queue_ids.len() + 5);
+        bind_vals.push(rusqlite::types::Value::Text(puuid.to_string()));
+        bind_vals.push(rusqlite::types::Value::Integer(start_ms));
+        bind_vals.push(rusqlite::types::Value::Integer(end_ms));
+        bind_vals.push(rusqlite::types::Value::Integer(min_duration_sec as i64));
+        bind_vals.push(rusqlite::types::Value::Integer(lim));
+        for &qid in queue_ids {
+            bind_vals.push(rusqlite::types::Value::Integer(qid));
+        }
+
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let schema_needle = format!("\"schemaVer\":{ANNUAL_EXTRAS_SCHEMA_VER}");
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                let gid: i64 = row.get(0)?;
+                let cms: i64 = row.get(1)?;
+                let raw_json: String = row.get(2)?;
+                // Exact check against current ANNUAL_EXTRAS_SCHEMA_VER so schema bumps trigger clean backfill
+                let upgraded = raw_json.contains(&schema_needle);
+                Ok((gid, cms, upgraded))
+            })
+            .map_err(|e| e.to_string())?;
+        for item in rows.flatten() {
+            out.push(item);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Load all cached numeric ranked scores (puuid -> score) in one query for local MMR anchor estimation.
+    pub fn list_ranked_scores_map(&self) -> HashMap<String, f64> {
+        let Ok(conn) = self.conn.lock() else {
+            return HashMap::new();
+        };
+        let mut map = HashMap::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT puuid, numeric_score FROM ranked_tier_cache WHERE numeric_score IS NOT NULL",
+        ) else {
+            return map;
+        };
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        }) {
+            for (p, s) in rows.flatten() {
+                map.insert(p, s);
+            }
+        }
+        map
+    }
+
+    pub fn get_annual_sync_quota(
+        &self,
+        day_key: &str,
+        puuid: &str,
+        year: i32,
+    ) -> AnnualSyncQuotaState {
+        let Ok(conn) = self.conn.lock() else {
+            return AnnualSyncQuotaState::default();
+        };
+        let (last_sync_ms, last_deep_sync_ms) = conn
+            .query_row(
+                "SELECT last_sync_ms, last_deep_sync_ms FROM annual_sync_log WHERE puuid = ?1 AND year = ?2",
+                params![puuid, year],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|(s, d)| (Some(s), if d > 0 { Some(d) } else { None }))
+            .unwrap_or((None, None));
+
+        let today_deep_sync_players = conn
+            .query_row(
+                "SELECT COUNT(*) FROM annual_daily_quota WHERE day_key = ?1",
+                params![day_key],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        let already_counted_today = conn
+            .query_row(
+                "SELECT 1 FROM annual_daily_quota WHERE day_key = ?1 AND puuid = ?2",
+                params![day_key, puuid],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+
+        AnnualSyncQuotaState {
+            last_sync_ms,
+            last_deep_sync_ms,
+            today_deep_sync_players,
+            already_counted_today,
+        }
+    }
+
+    pub fn record_annual_sync(
+        &self,
+        day_key: &str,
+        puuid: &str,
+        year: i32,
+        now_ms: i64,
+        is_deep_sync: bool,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let deep_val = if is_deep_sync { now_ms } else { 0 };
+        conn.execute(
+            r#"
+            INSERT INTO annual_sync_log (puuid, year, last_sync_ms, last_deep_sync_ms)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(puuid, year) DO UPDATE SET
+                last_sync_ms = excluded.last_sync_ms,
+                last_deep_sync_ms = CASE
+                    WHEN excluded.last_deep_sync_ms > 0 THEN excluded.last_deep_sync_ms
+                    ELSE annual_sync_log.last_deep_sync_ms
+                END
+            "#,
+            params![puuid, year, now_ms, deep_val],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if is_deep_sync {
+            conn.execute(
+                r#"
+                INSERT OR IGNORE INTO annual_daily_quota (day_key, puuid, recorded_at_ms)
+                VALUES (?1, ?2, ?3)
+                "#,
+                params![day_key, puuid, now_ms],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 fn db_file_path() -> Option<PathBuf> {
@@ -1007,6 +1348,7 @@ mod tests {
                 knock_enemy_into_team_and_kill: 0,
                 kills_near_enemy_turret: 0,
                 kills_under_own_turret: 0,
+                annual_extras: AnnualParticipantExtras::default(),
             }],
         }
     }

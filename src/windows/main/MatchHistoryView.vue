@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, defineAsyncComponent, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
 import MatchRowCard from "@/components/MatchRowCard.vue";
 import DuoChemistryPanel from "@/components/DuoChemistryPanel.vue";
+
+const AnnualReportModal = defineAsyncComponent(
+  () => import("@/components/AnnualReportModal.vue")
+);
 import {
   aggregateScoreColor,
   formatAggregateScore,
@@ -34,6 +38,8 @@ const matchesStore = useMatchesStore();
 const noteDraft = ref("");
 const noteSavedFlash = ref(false);
 const rightSubView = ref<"matches" | "chemistry">("matches");
+const showAnnualReport = ref(false);
+const annualReportYear = new Date().getFullYear();
 
 const overview = computed(() => matchesStore.currentOverview);
 const player = computed(() => matchesStore.activeTab);
@@ -164,6 +170,20 @@ async function commitNote() {
             </div>
           </div>
         </div>
+
+        <!-- On-Demand KIWI Annual Report Entry (Zero idle cost until clicked) -->
+        <button
+          v-if="player && player.puuid"
+          type="button"
+          class="mt-3 flex w-full cursor-pointer items-center justify-between rounded-lg border border-[#f5c97a]/35 bg-gradient-to-r from-[#f5c97a]/15 via-[#f5c97a]/8 to-transparent px-3 py-2 text-left transition-colors hover:border-[#f5c97a]/60 hover:from-[#f5c97a]/22"
+          @click="showAnnualReport = true"
+        >
+          <span class="flex items-center gap-2 text-[12px] font-semibold text-[#fcd34d]">
+            <Sparkles class="h-3.5 w-3.5 shrink-0" />
+            <span>生成 {{ annualReportYear }} 海斗年度报告</span>
+          </span>
+          <span class="text-[10.5px] text-white/50">13 屏 · 导出长图 →</span>
+        </button>
 
         <!-- Tier & Audit Badges -->
         <div v-if="overview" class="mt-3 flex flex-wrap items-center gap-1.5">
@@ -826,4 +846,13 @@ async function commitNote() {
       </div>
     </section>
   </div>
+
+  <AnnualReportModal
+    v-if="showAnnualReport && player && player.puuid"
+    :puuid="player.puuid"
+    :game-name="player.gameName || ''"
+    :tag-line="player.tagLine || ''"
+    :year="annualReportYear"
+    @close="showAnnualReport = false"
+  />
 </template>

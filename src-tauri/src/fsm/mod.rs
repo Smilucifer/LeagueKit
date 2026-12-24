@@ -194,6 +194,8 @@ pub struct AppRuntimeState {
     pub live_http: Client,
     pub hex_http: Client,
     pub sgp_cursors: RwLock<HashMap<(String, String), SgpTagCursor>>,
+    pub annual_report_sync_lock: AsyncMutex<()>,
+    pub annual_report_cancel: Arc<AtomicBool>,
 }
 
 impl AppRuntimeState {
@@ -268,6 +270,8 @@ impl AppRuntimeState {
             live_http,
             hex_http,
             sgp_cursors: RwLock::new(HashMap::new()),
+            annual_report_sync_lock: AsyncMutex::new(()),
+            annual_report_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 

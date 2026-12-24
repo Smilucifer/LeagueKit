@@ -14,7 +14,10 @@ use crate::scoring::{
 };
 use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::HexDataSnapshot;
-use crate::storage::{MatchStorage, NormalizedMatch, NormalizedParticipant, RankedCacheEntry, UpsertOutcome};
+use crate::storage::{
+    AnnualParticipantExtras, MatchStorage, NormalizedMatch, NormalizedParticipant,
+    RankedCacheEntry, UpsertOutcome, ANNUAL_EXTRAS_SCHEMA_VER,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -296,8 +299,14 @@ fn val_i64(v: &Value, key: &str) -> i64 {
 
 fn val_u32(v: &Value, key: &str) -> u32 {
     v.get(key)
-        .and_then(|x| x.as_u64())
-        .map(|n| n as u32)
+        .and_then(|x| {
+            x.as_u64().or_else(|| {
+                x.as_f64()
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| f.round() as u64)
+            })
+        })
+        .map(|n| n.min(u32::MAX as u64) as u32)
         .unwrap_or(0)
 }
 
@@ -450,6 +459,32 @@ pub fn parse_sgp_match_history(root: &Value) -> Vec<NormalizedMatch> {
                     .get("challenges")
                     .map(|c| val_u32(c, "killsUnderOwnTurret"))
                     .unwrap_or(0),
+                annual_extras: {
+                    let ch = p.get("challenges");
+                    let ch_u32 = |key: &str| ch.map(|c| val_u32(c, key)).unwrap_or(0);
+                    AnnualParticipantExtras {
+                        schema_ver: ANNUAL_EXTRAS_SCHEMA_VER,
+                        largest_critical_strike: val_u32(p, "largestCriticalStrike"),
+                        longest_time_spent_living: val_u32(p, "longestTimeSpentLiving"),
+                        largest_killing_spree: val_u32(p, "largestKillingSpree"),
+                        spell1_casts: val_u32(p, "spell1Casts"),
+                        spell2_casts: val_u32(p, "spell2Casts"),
+                        spell3_casts: val_u32(p, "spell3Casts"),
+                        spell4_casts: val_u32(p, "spell4Casts"),
+                        summoner1_casts: val_u32(p, "summoner1Casts"),
+                        summoner2_casts: val_u32(p, "summoner2Casts"),
+                        snowballs_hit: ch_u32("snowballsHit"),
+                        skillshots_dodged: ch_u32("skillshotsDodged"),
+                        skillshots_hit: ch_u32("skillshotsHit"),
+                        survived_single_digit_hp: ch_u32("survivedSingleDigitHpCount"),
+                        survived_three_immobilizes: ch_u32("survivedThreeImmobilizesInFight"),
+                        outnumbered_kills: ch_u32("outnumberedKills"),
+                        multikills_after_aggressive_flash: ch_u32(
+                            "multikillsAfterAggressiveFlash",
+                        ),
+                        flawless_aces: ch_u32("flawlessAces"),
+                    }
+                },
             });
         }
 
@@ -603,6 +638,7 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
             knock_enemy_into_team_and_kill: 0,
             kills_near_enemy_turret: 0,
             kills_under_own_turret: 0,
+            annual_extras: AnnualParticipantExtras::default(),
         });
     }
 
@@ -2751,6 +2787,7 @@ mod tests {
             knock_enemy_into_team_and_kill: 0,
             kills_near_enemy_turret: 0,
             kills_under_own_turret: 0,
+            annual_extras: AnnualParticipantExtras::default(),
         };
 
         let mut matches = Vec::new();

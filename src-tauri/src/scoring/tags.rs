@@ -879,6 +879,7 @@ mod tests {
                 knock_enemy_into_team_and_kill: 0,
                 kills_near_enemy_turret: 0,
                 kills_under_own_turret: 0,
+                annual_extras: Default::default(),
             },
             score: None,
         }

@@ -5,6 +5,7 @@
 //! `%APPDATA%\LeagueKit\cache\icons\` in <0.2ms with immutable HTTP caching and zero network I/O.
 
 use crate::sources::atomic_write_bytes;
+use base64::Engine;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -293,6 +294,16 @@ pub async fn prewarm_icons_when_idle(urls: Vec<String>, in_progress_active: Arc<
     if warmed > 0 {
         tracing::info!("Lobby-idle icon cache pre-warm completed (+{warmed} icons cached)");
     }
+}
+
+/// Fetch an allowlisted icon/splash image (via local disk cache) and encode as a `data:` URI
+/// so WebView2 Canvas export never hits CORS taint or custom-scheme failures.
+pub async fn fetch_image_as_data_uri(url: &str) -> Result<String, String> {
+    let (bytes, mime) = load_or_fetch_icon(url)
+        .await
+        .map_err(|(status, msg)| format!("图标加载失败 ({status}): {msg}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{mime};base64,{encoded}"))
 }
 
 #[cfg(test)]
