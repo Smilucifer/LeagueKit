@@ -1,6 +1,6 @@
 //! On-demand Match Timeline / Events / Builds fetcher (SGP DETAILS primary + LCU timeline fallback).
 
-use crate::lcu::matches::fetch_sgp_context;
+use crate::lcu::matches::{fetch_sgp_context, resolve_sgp_host_from_match_key};
 use crate::lcu::{auth_header, LcuCredentials};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -271,7 +271,8 @@ pub async fn fetch_match_timeline(
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{platform_id}_{game_id}"));
-        let url = format!("{sgp_host}/match-history-query/v1/products/lol/{match_key}/DETAILS");
+        let effective_host = resolve_sgp_host_from_match_key(&match_key, sgp_host);
+        let url = format!("{effective_host}/match-history-query/v1/products/lol/{match_key}/DETAILS");
         if let Ok(resp) = sgp_http
             .get(&url)
             .header("Authorization", format!("Bearer {sgp_token}"))

@@ -16,13 +16,15 @@ use crate::sources::ddragon::DDragonCatalog;
 use crate::sources::hex101::HexDataSnapshot;
 use crate::storage::{
     AnnualParticipantExtras, MatchStorage, NormalizedMatch, NormalizedParticipant,
-    RankedCacheEntry, UpsertOutcome, ANNUAL_EXTRAS_SCHEMA_VER,
+    RankedCacheEntry, ANNUAL_EXTRAS_SCHEMA_VER,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 /// Per-(puuid, sgp_tag) continuous pagination cursor so multi-queue fetches never skip matches
@@ -190,34 +192,364 @@ pub fn sgp_tags_for_filter(filter: &str) -> Vec<(Option<i64>, Option<&'static st
 }
 
 /// Resolve SGP Match History base URL from LCU region + crash-reporting environment (e.g. TENCENT + HN1).
+pub const TENCENT_SGP_SHARDS: &[(&str, &str)] = &[
+    ("HN1", "https://hn1-k8s-sgp.lol.qq.com:21019"),
+    ("HN10", "https://hn10-k8s-sgp.lol.qq.com:21019"),
+    ("TJ100", "https://tj100-sgp.lol.qq.com:21019"),
+    ("TJ101", "https://tj101-sgp.lol.qq.com:21019"),
+    ("NJ100", "https://nj100-sgp.lol.qq.com:21019"),
+    ("GZ100", "https://gz100-sgp.lol.qq.com:21019"),
+    ("CQ100", "https://cq100-sgp.lol.qq.com:21019"),
+    ("BGP2", "https://bgp2-k8s-sgp.lol.qq.com:21019"),
+];
+
 pub fn resolve_sgp_match_history_host(
     region: &str,
     environment: Option<&str>,
 ) -> Option<&'static str> {
     let reg = region.trim().to_ascii_uppercase();
     let env = environment.unwrap_or("").trim().to_ascii_uppercase();
-    let key = if reg == "TENCENT" && !env.is_empty() {
-        format!("TENCENT_{env}")
-    } else {
-        reg
-    };
+    if reg == "TENCENT" && !env.is_empty() {
+        if let Some((_, host)) = TENCENT_SGP_SHARDS.iter().find(|(id, _)| *id == env.as_str()) {
+            return Some(*host);
+        }
+        return match env.as_str() {
+            "PBE" => Some("https://pbe-sgp.lol.qq.com:21019"),
+            "PREPBE" => Some("https://prepbe-sgp.lol.qq.com:21019"),
+            _ => None,
+        };
+    }
 
-    match key.as_str() {
-        "TENCENT_HN1" => Some("https://hn1-k8s-sgp.lol.qq.com:21019"),
-        "TENCENT_HN10" => Some("https://hn10-k8s-sgp.lol.qq.com:21019"),
-        "TENCENT_TJ100" => Some("https://tj100-sgp.lol.qq.com:21019"),
-        "TENCENT_TJ101" => Some("https://tj101-sgp.lol.qq.com:21019"),
-        "TENCENT_NJ100" => Some("https://nj100-sgp.lol.qq.com:21019"),
-        "TENCENT_GZ100" => Some("https://gz100-sgp.lol.qq.com:21019"),
-        "TENCENT_CQ100" => Some("https://cq100-sgp.lol.qq.com:21019"),
-        "TENCENT_BGP2" => Some("https://bgp2-k8s-sgp.lol.qq.com:21019"),
-        "TENCENT_PBE" => Some("https://pbe-sgp.lol.qq.com:21019"),
-        "TENCENT_PREPBE" => Some("https://prepbe-sgp.lol.qq.com:21019"),
+    match reg.as_str() {
         "TW2" | "SG2" | "PH2" | "VN2" | "OC1" => Some("https://apse1-red.pp.sgp.pvp.net"),
         "EUW" | "EUW1" | "EUN1" | "RU" | "TR1" => Some("https://euc1-red.pp.sgp.pvp.net"),
         "JP" | "JP1" | "KR" => Some("https://apne1-red.pp.sgp.pvp.net"),
         "NA1" | "BR1" | "LA1" | "LA2" | "PBE" | "PBE1" => Some("https://usw2-red.pp.sgp.pvp.net"),
         _ => None,
+    }
+}
+
+pub fn is_tencent_sgp_host(host: &str) -> bool {
+    TENCENT_SGP_SHARDS.iter().any(|(_, h)| *h == host)
+}
+
+/// Resolve Tencent SGP `(host, shard_id)` from a `platform_match_id` like `"HN10_9130345612"`.
+pub fn resolve_tencent_shard_from_match_key(match_key: &str) -> Option<(&'static str, &'static str)> {
+    let prefix = match_key.trim().split('_').next()?.trim();
+    if prefix.is_empty() {
+        return None;
+    }
+    let upper = prefix.to_ascii_uppercase();
+    TENCENT_SGP_SHARDS
+        .iter()
+        .find(|(id, _)| *id == upper.as_str())
+        .map(|(id, host)| (*host, *id))
+}
+
+/// Resolve the SGP host for a specific `match_key` (e.g. cross-shard DETAILS query on Tencent).
+pub fn resolve_sgp_host_from_match_key(match_key: &str, default_host: &'static str) -> &'static str {
+    if is_tencent_sgp_host(default_host) {
+        if let Some((host, _)) = resolve_tencent_shard_from_match_key(match_key) {
+            return host;
+        }
+    }
+    default_host
+}
+
+const MAX_PLAYER_SGP_SHARD_CACHE: usize = 512;
+const MAX_SHARD_PROBE_MISS_CACHE: usize = 256;
+const SHARD_PROBE_MISS_TTL: Duration = Duration::from_secs(180);
+
+fn player_sgp_shard_cache() -> &'static std::sync::RwLock<HashMap<String, (&'static str, &'static str)>>
+{
+    static CACHE: OnceLock<std::sync::RwLock<HashMap<String, (&'static str, &'static str)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn shard_probe_miss_cache() -> &'static std::sync::RwLock<HashMap<(String, String), Instant>> {
+    static CACHE: OnceLock<std::sync::RwLock<HashMap<(String, String), Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+pub(crate) fn is_shard_probe_miss_cached(puuid: &str, scope_key: &str) -> bool {
+    let Ok(map) = shard_probe_miss_cache().read() else {
+        return false;
+    };
+    map.get(&(puuid.to_string(), scope_key.to_string()))
+        .is_some_and(|at| at.elapsed() < SHARD_PROBE_MISS_TTL)
+}
+
+fn remember_shard_probe_miss(puuid: &str, scope_key: &str) {
+    if let Ok(mut map) = shard_probe_miss_cache().write() {
+        if map.len() >= MAX_SHARD_PROBE_MISS_CACHE {
+            map.retain(|_, at| at.elapsed() < SHARD_PROBE_MISS_TTL);
+            if map.len() >= MAX_SHARD_PROBE_MISS_CACHE {
+                map.clear();
+            }
+        }
+        map.insert((puuid.to_string(), scope_key.to_string()), Instant::now());
+    }
+}
+
+fn clear_shard_probe_misses_for_player(puuid: &str) {
+    if let Ok(mut map) = shard_probe_miss_cache().write() {
+        map.retain(|(p, _), _| p != puuid);
+    }
+}
+
+pub(crate) fn cached_player_sgp_host(puuid: &str) -> Option<(&'static str, &'static str)> {
+    player_sgp_shard_cache()
+        .read()
+        .ok()
+        .and_then(|m| m.get(puuid).copied())
+}
+
+pub(crate) fn remember_player_sgp_host(puuid: &str, host: &'static str, shard: &'static str) {
+    if let Ok(mut map) = player_sgp_shard_cache().write() {
+        if map.len() >= MAX_PLAYER_SGP_SHARD_CACHE && !map.contains_key(puuid) {
+            map.clear();
+        }
+        map.insert(puuid.to_string(), (host, shard));
+    }
+    clear_shard_probe_misses_for_player(puuid);
+}
+
+/// Resolve a previously discovered Tencent shard host for `puuid` from in-memory cache or local SQLite.
+pub(crate) fn resolve_known_player_sgp_host(
+    storage: &MatchStorage,
+    puuid: &str,
+    default_host: &'static str,
+) -> &'static str {
+    if !is_tencent_sgp_host(default_host) {
+        return default_host;
+    }
+    if let Some((host, _)) = cached_player_sgp_host(puuid) {
+        return host;
+    }
+    if let Some(match_key) = storage.latest_player_platform_match_id(puuid) {
+        if let Some((host, shard)) = resolve_tencent_shard_from_match_key(&match_key) {
+            remember_player_sgp_host(puuid, host, shard);
+            return host;
+        }
+    }
+    default_host
+}
+
+/// Async wrapper that checks the in-memory shard cache first and only offloads the SQLite fallback
+/// to Tokio's blocking pool on a cache miss.
+pub(crate) async fn resolve_known_player_sgp_host_async(
+    storage: &std::sync::Arc<MatchStorage>,
+    puuid: &str,
+    default_host: &'static str,
+) -> &'static str {
+    if !is_tencent_sgp_host(default_host) {
+        return default_host;
+    }
+    if let Some((host, _)) = cached_player_sgp_host(puuid) {
+        return host;
+    }
+    let st = std::sync::Arc::clone(storage);
+    let pid = puuid.to_string();
+    tokio::task::spawn_blocking(move || resolve_known_player_sgp_host(&st, &pid, default_host))
+        .await
+        .unwrap_or(default_host)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TencentShardProbeResult {
+    pub hit: Option<(&'static str, &'static str)>,
+    pub rate_limited: bool,
+    pub cancelled: bool,
+}
+
+enum SingleShardProbeOutcome {
+    Hit(&'static str, &'static str, i64),
+    RateLimited,
+    Miss,
+}
+
+/// Concurrently probe the remaining live Tencent SGP shards with a tiny `count=1` summary query.
+/// - Evaluates all specific queue tags (`Some(tag)`) together and picks the shard with the newest
+///   `gameCreation` meeting `min_creation_ms` (preventing stale data in one queue tag from masking
+///   newer games in a sibling queue tag such as `q_2400` vs `q_3270`).
+/// - Falls back to unfiltered (`None`) only if all specific queue tags miss.
+/// - Respects `cancel_flag`, surfaces 429 rate-limit signals, and stores a scoped short-TTL negative
+///   cache entry when all shards cleanly report empty.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn probe_tencent_sgp_shard(
+    sgp_http: &Client,
+    sgp_token: &str,
+    puuid: &str,
+    exclude_host: &str,
+    preferred_tags: &[Option<&str>],
+    min_creation_ms: Option<i64>,
+    scope_key: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> TencentShardProbeResult {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return TencentShardProbeResult {
+            cancelled: true,
+            ..Default::default()
+        };
+    }
+    if !scope_key.is_empty() && is_shard_probe_miss_cached(puuid, scope_key) {
+        return TencentShardProbeResult::default();
+    }
+    let candidates: Vec<(&'static str, &'static str)> = TENCENT_SGP_SHARDS
+        .iter()
+        .copied()
+        .filter(|(_, host)| *host != exclude_host)
+        .collect();
+    if candidates.is_empty() {
+        return TencentShardProbeResult::default();
+    }
+
+    let specific_tags: Vec<Option<&str>> = preferred_tags
+        .iter()
+        .copied()
+        .filter(|t| t.is_some())
+        .collect();
+    let has_fallback_unfiltered = preferred_tags.iter().any(|t| t.is_none());
+
+    let mut rate_limited_hits = 0usize;
+    let mut best: Option<(&'static str, &'static str, i64)> = None;
+
+    // Stage 1: compare across all specific queue tags; Stage 2: unfiltered fallback if Stage 1 misses
+    let mut stages: Vec<Vec<Option<&str>>> = Vec::new();
+    if !specific_tags.is_empty() {
+        stages.push(specific_tags);
+    }
+    if has_fallback_unfiltered {
+        stages.push(vec![None]);
+    }
+
+    for stage_tags in stages {
+        for tag_opt in stage_tags {
+            if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return TencentShardProbeResult {
+                    hit: None,
+                    rate_limited: rate_limited_hits > 0,
+                    cancelled: true,
+                };
+            }
+
+            let mut join_set = tokio::task::JoinSet::new();
+            for (shard_id, host) in candidates.iter().copied() {
+                let client = sgp_http.clone();
+                let auth = format!("Bearer {sgp_token}");
+                let mut url = format!(
+                    "{host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex=0&count=1"
+                );
+                if let Some(tag) = tag_opt {
+                    url.push_str("&tag=");
+                    url.push_str(tag);
+                }
+                join_set.spawn(async move {
+                    let resp = match client
+                        .get(&url)
+                        .header("Authorization", auth)
+                        .timeout(Duration::from_secs(4))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => return SingleShardProbeOutcome::Miss,
+                    };
+                    if resp.status().as_u16() == 429 {
+                        return SingleShardProbeOutcome::RateLimited;
+                    }
+                    if !resp.status().is_success() {
+                        return SingleShardProbeOutcome::Miss;
+                    }
+                    let Ok(root) = resp.json::<Value>().await else {
+                        return SingleShardProbeOutcome::Miss;
+                    };
+                    let Some(first) = root
+                        .get("games")
+                        .and_then(|g| g.as_array())
+                        .and_then(|a| a.first())
+                    else {
+                        return SingleShardProbeOutcome::Miss;
+                    };
+                    let newest_ms = first
+                        .get("json")
+                        .and_then(|j| j.get("gameCreation"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if let Some(min_ms) = min_creation_ms {
+                        if newest_ms < min_ms {
+                            return SingleShardProbeOutcome::Miss;
+                        }
+                    }
+                    SingleShardProbeOutcome::Hit(host, shard_id, newest_ms)
+                });
+            }
+
+            loop {
+                let next_res = if let Some(flag) = cancel_flag {
+                    tokio::select! {
+                        res = join_set.join_next() => res,
+                        _ = tokio::time::sleep(Duration::from_millis(120)) => {
+                            if flag.load(Ordering::Relaxed) {
+                                join_set.abort_all();
+                                return TencentShardProbeResult {
+                                    hit: None,
+                                    rate_limited: rate_limited_hits > 0,
+                                    cancelled: true,
+                                };
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    join_set.join_next().await
+                };
+
+                let Some(res) = next_res else {
+                    break;
+                };
+                match res {
+                    Ok(SingleShardProbeOutcome::Hit(host, shard_id, newest_ms))
+                        if best.map(|(_, _, prev)| newest_ms > prev).unwrap_or(true) =>
+                    {
+                        best = Some((host, shard_id, newest_ms));
+                    }
+                    Ok(SingleShardProbeOutcome::RateLimited) => {
+                        rate_limited_hits += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if let Some((host, shard_id, _)) = best {
+            if rate_limited_hits > 0 {
+                tracing::warn!(
+                    "Cross-shard SGP probe for {puuid} hit {shard_id} while {rate_limited_hits} shard(s) returned 429"
+                );
+            }
+            remember_player_sgp_host(puuid, host, shard_id);
+            return TencentShardProbeResult {
+                hit: Some((host, shard_id)),
+                rate_limited: rate_limited_hits > 0,
+                cancelled: false,
+            };
+        }
+    }
+
+    if rate_limited_hits > 0 {
+        tracing::warn!(
+            "Cross-shard SGP probe for {puuid} saw {rate_limited_hits} HTTP 429 response(s); skipping negative cache"
+        );
+    } else if !scope_key.is_empty() {
+        remember_shard_probe_miss(puuid, scope_key);
+    }
+
+    TencentShardProbeResult {
+        hit: None,
+        rate_limited: rate_limited_hits > 0,
+        cancelled: false,
     }
 }
 
@@ -1953,18 +2285,21 @@ pub async fn sync_latest_matches_to_storage(
         {
             Ok((games, _)) => {
                 let ts = now_ms() as i64;
-                for g in &games {
-                    match storage.upsert_match(g, ts) {
-                        Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
-                            synced_new_matches += 1;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                "post-game upsert_match failed for SGP game {}: {e}",
-                                g.game_id
-                            );
-                        }
+                let st = std::sync::Arc::clone(storage);
+                match tokio::task::spawn_blocking(move || {
+                    let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                    st.upsert_matches_batch_counts(&games, ts)
+                })
+                .await
+                {
+                    Ok(Ok((_, inserted_or_upgraded))) => {
+                        synced_new_matches += inserted_or_upgraded;
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!("post-game batch upsert failed for SGP games: {e}");
+                    }
+                    Err(e) => {
+                        tracing::warn!("post-game batch upsert join error: {e}");
                     }
                 }
                 return Ok((synced_new_matches, "sgp".to_string()));
@@ -1979,18 +2314,21 @@ pub async fn sync_latest_matches_to_storage(
     match fetch_via_lcu_fallback(lcu_http, creds, storage, puuid).await {
         Ok(games) => {
             let ts = now_ms() as i64;
-            for g in &games {
-                match storage.upsert_match(g, ts) {
-                    Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
-                        synced_new_matches += 1;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(
-                            "post-game upsert_match failed for LCU game {}: {e}",
-                            g.game_id
-                        );
-                    }
+            let st = std::sync::Arc::clone(storage);
+            match tokio::task::spawn_blocking(move || {
+                let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                st.upsert_matches_batch_counts(&games, ts)
+            })
+            .await
+            {
+                Ok(Ok((_, inserted_or_upgraded))) => {
+                    synced_new_matches += inserted_or_upgraded;
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("post-game batch upsert failed for LCU games: {e}");
+                }
+                Err(e) => {
+                    tracing::warn!("post-game batch upsert join error: {e}");
                 }
             }
             Ok((synced_new_matches, "lcu-fallback".to_string()))
@@ -2009,8 +2347,8 @@ pub async fn sync_and_score_player(
     sgp_cursors: &RwLock<HashMap<(String, String), SgpTagCursor>>,
     creds: Option<&LcuCredentials>,
     storage: &std::sync::Arc<MatchStorage>,
-    catalog: &DDragonCatalog,
-    hex_data: &HexDataSnapshot,
+    catalog: &std::sync::Arc<DDragonCatalog>,
+    hex_data: &std::sync::Arc<HexDataSnapshot>,
     puuid: &str,
     is_self: bool,
     queue_filter: &str,
@@ -2034,7 +2372,17 @@ pub async fn sync_and_score_player(
     let mut can_load_more = false;
 
     let queue_ids = queue_ids_for_filter(queue_filter);
-    let existing_count = storage.count_player_matches(puuid, &queue_ids);
+    let existing_count = {
+        let st = std::sync::Arc::clone(storage);
+        let p = puuid.to_string();
+        let qids = queue_ids.clone();
+        tokio::task::spawn_blocking(move || {
+            let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+            st.count_player_matches(&p, &qids)
+        })
+        .await
+        .unwrap_or(0)
+    };
     let want_pages = pages.clamp(1, 20);
     let want_limit = display_limit.clamp(30, 1000);
     let read_limit = want_limit.max(40);
@@ -2043,10 +2391,15 @@ pub async fn sync_and_score_player(
         if !cache_only && (force_refresh || start_index > 0 || existing_count < 40) {
             let mut sgp_ok = false;
             if let Some((sgp_host, sgp_token, _platform_id)) = fetch_sgp_context(lcu_http, c).await {
-                match fetch_via_sgp(
+                let effective_host = if is_self {
+                    sgp_host
+                } else {
+                    resolve_known_player_sgp_host_async(storage, puuid, sgp_host).await
+                };
+                let mut fetch_res = fetch_via_sgp(
                     sgp_http,
                     sgp_cursors,
-                    sgp_host,
+                    effective_host,
                     &sgp_token,
                     storage,
                     puuid,
@@ -2058,25 +2411,89 @@ pub async fn sync_and_score_player(
                         page_size: None,
                     },
                 )
-                .await
-                {
+                .await;
+
+                if let Ok((ref games, _)) = fetch_res {
+                    if games.is_empty()
+                        && start_index == 0
+                        && !is_self
+                        && is_tencent_sgp_host(sgp_host)
+                    {
+                        let mut probe_tags: Vec<Option<&str>> = sgp_tags_for_filter(queue_filter)
+                            .into_iter()
+                            .filter_map(|(_, t)| t.map(Some))
+                            .collect();
+                        probe_tags.push(None);
+                        let probe = probe_tencent_sgp_shard(
+                            sgp_http,
+                            &sgp_token,
+                            puuid,
+                            effective_host,
+                            &probe_tags,
+                            None,
+                            queue_filter,
+                            None,
+                        )
+                        .await;
+                        if let Some((alt_host, alt_shard)) = probe.hit {
+                            tracing::info!(
+                                "Cross-shard Tencent SGP hit for {puuid}: {alt_shard} ({alt_host})"
+                            );
+                            {
+                                let mut map = sgp_cursors.write().await;
+                                map.retain(|(p, _), _| p != puuid);
+                            }
+                            fetch_res = fetch_via_sgp(
+                                sgp_http,
+                                sgp_cursors,
+                                alt_host,
+                                &sgp_token,
+                                storage,
+                                puuid,
+                                queue_filter,
+                                SgpFetchOptions {
+                                    start_index,
+                                    max_pages: want_pages,
+                                    stop_on_known_page: start_index == 0 && !force_refresh,
+                                    page_size: None,
+                                },
+                            )
+                            .await;
+                        } else if probe.rate_limited && channel_notice.is_none() {
+                            channel_notice = Some(
+                                "跨区 SGP 探测触发限流保护，暂展示当前已缓存战绩".to_string(),
+                            );
+                        }
+                    }
+                }
+
+                match fetch_res {
                     Ok((games, any_can_load_more)) => {
                         let ts = now_ms() as i64;
-                        let mut db_err_cnt = 0usize;
-                        for g in &games {
-                            match storage.upsert_match(g, ts) {
-                                Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
-                                    synced_new_matches += 1;
+                        if !games.is_empty() {
+                            let st = std::sync::Arc::clone(storage);
+                            match tokio::task::spawn_blocking(move || {
+                                let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                                st.upsert_matches_batch_counts(&games, ts)
+                            })
+                            .await
+                            {
+                                Ok(Ok((_, inserted_or_upgraded))) => {
+                                    synced_new_matches += inserted_or_upgraded;
                                 }
-                                Ok(_) => {}
+                                Ok(Err(e)) => {
+                                    tracing::warn!("batch upsert failed for SGP games: {e}");
+                                    if channel_notice.is_none() {
+                                        channel_notice = Some("部分 SGP 战绩写入本地缓存失败".to_string());
+                                    }
+                                }
                                 Err(e) => {
-                                    db_err_cnt += 1;
-                                    tracing::warn!("upsert_match failed for SGP game {}: {e}", g.game_id);
+                                    tracing::warn!("batch upsert join error for SGP games: {e}");
+                                    if channel_notice.is_none() {
+                                        channel_notice = Some("部分 SGP 战绩写入本地缓存失败".to_string());
+                                    }
                                 }
                             }
-                        }
-                        if db_err_cnt > 0 && channel_notice.is_none() {
-                            channel_notice = Some(format!("有 {db_err_cnt} 场战绩写入本地缓存失败"));
                         }
                         channel_used = "sgp".to_string();
                         can_load_more = any_can_load_more;
@@ -2093,21 +2510,30 @@ pub async fn sync_and_score_player(
                 match fetch_via_lcu_fallback(lcu_http, c, storage, puuid).await {
                     Ok(games) => {
                         let ts = now_ms() as i64;
-                        let mut db_err_cnt = 0usize;
-                        for g in &games {
-                            match storage.upsert_match(g, ts) {
-                                Ok(UpsertOutcome::Inserted | UpsertOutcome::Upgraded) => {
-                                    synced_new_matches += 1;
+                        if !games.is_empty() {
+                            let st = std::sync::Arc::clone(storage);
+                            match tokio::task::spawn_blocking(move || {
+                                let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                                st.upsert_matches_batch_counts(&games, ts)
+                            })
+                            .await
+                            {
+                                Ok(Ok((_, inserted_or_upgraded))) => {
+                                    synced_new_matches += inserted_or_upgraded;
                                 }
-                                Ok(_) => {}
+                                Ok(Err(e)) => {
+                                    tracing::warn!("batch upsert failed for LCU games: {e}");
+                                    if channel_notice.is_none() {
+                                        channel_notice = Some("部分 LCU 战绩写入本地缓存失败".to_string());
+                                    }
+                                }
                                 Err(e) => {
-                                    db_err_cnt += 1;
-                                    tracing::warn!("upsert_match failed for LCU game {}: {e}", g.game_id);
+                                    tracing::warn!("batch upsert join error for LCU games: {e}");
+                                    if channel_notice.is_none() {
+                                        channel_notice = Some("部分 LCU 战绩写入本地缓存失败".to_string());
+                                    }
                                 }
                             }
-                        }
-                        if db_err_cnt > 0 && channel_notice.is_none() {
-                            channel_notice = Some(format!("有 {db_err_cnt} 场战绩写入本地缓存失败"));
                         }
                         channel_used = "lcu-fallback".to_string();
                         if channel_notice.is_none() {
@@ -2135,70 +2561,106 @@ pub async fn sync_and_score_player(
         channel_notice = Some("客户端未连接，仅展示本地 SQLite 已缓存战绩".to_string());
     }
 
-    let raw_matches = storage.list_player_matches(puuid, &queue_ids, read_limit)?;
-    let total_stored_in_queue = storage.count_player_matches(puuid, &queue_ids);
+    // Offload SQLite reads, JSON deserialization, and up to 1,000-match scoring to blocking EcoQoS pool
+    let (
+        total_stored_in_queue,
+        scored_matches,
+        recent_wins,
+        recent_losses,
+        profile_stats,
+        evaluation,
+        kiwi_raw,
+        player_note,
+    ) = {
+        let st = std::sync::Arc::clone(storage);
+        let cat = std::sync::Arc::clone(catalog);
+        let hex = std::sync::Arc::clone(hex_data);
+        let p_owned = puuid.to_string();
+        let qf_owned = queue_filter.to_string();
+        let qids = queue_ids.clone();
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+            let raw_matches = st.list_player_matches(&p_owned, &qids, read_limit)?;
+            let total_stored_in_queue = st.count_player_matches(&p_owned, &qids);
 
-    let mut scored_matches: Vec<ScoredMatchItem> = raw_matches
-        .iter()
-        .filter_map(|m| score_match(m, puuid, catalog))
-        .collect();
+            let mut scored_matches: Vec<ScoredMatchItem> = raw_matches
+                .iter()
+                .filter_map(|m| score_match(m, &p_owned, &cat))
+                .collect();
 
-    let mut recent_scores = Vec::new();
-    let mut flash_spells = Vec::new();
-    let mut recent_wins = 0usize;
-    let mut recent_losses = 0usize;
+            let mut recent_scores = Vec::new();
+            let mut flash_spells = Vec::new();
+            let mut recent_wins = 0usize;
+            let mut recent_losses = 0usize;
 
-    for m in &scored_matches {
-        if m.is_remake {
-            continue;
-        }
-        if recent_scores.len() < AGGREGATION_WINDOW {
-            if let Some(ref sc) = m.me.score {
-                flash_spells.push((m.me.participant.spell1_id, m.me.participant.spell2_id));
-                recent_scores.push(sc.clone());
-                if m.me.participant.win {
-                    recent_wins += 1;
-                } else {
-                    recent_losses += 1;
+            for m in &scored_matches {
+                if m.is_remake {
+                    continue;
+                }
+                if recent_scores.len() < AGGREGATION_WINDOW {
+                    if let Some(ref sc) = m.me.score {
+                        flash_spells.push((m.me.participant.spell1_id, m.me.participant.spell2_id));
+                        recent_scores.push(sc.clone());
+                        if m.me.participant.win {
+                            recent_wins += 1;
+                        } else {
+                            recent_losses += 1;
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    let mut profile_stats = compute_recent_profile_stats(queue_filter, &scored_matches, puuid, catalog, hex_data);
-    profile_stats.weakness_profile = compute_weakness_profile(&scored_matches, catalog);
-    let personal_aug_map = if queue_filter == "kiwi" {
-        compute_personal_augment_map(storage, puuid)
-    } else {
-        HashMap::new()
+            let mut profile_stats =
+                compute_recent_profile_stats(&qf_owned, &scored_matches, &p_owned, &cat, &hex);
+            profile_stats.weakness_profile = compute_weakness_profile(&scored_matches, &cat);
+            let personal_aug_map = if qf_owned == "kiwi" {
+                compute_personal_augment_map(&st, &p_owned)
+            } else {
+                HashMap::new()
+            };
+            scored_matches.truncate(want_limit);
+            for item in &mut scored_matches {
+                item.insights =
+                    compute_single_match_insights(item, &cat, &hex, &personal_aug_map);
+            }
+            let max_mate_games = profile_stats
+                .recent_teammates
+                .first()
+                .map(|m| m.games)
+                .unwrap_or(0);
+            let evaluation = aggregate_player_score(
+                ScoringMode::from_queue_filter(&qf_owned),
+                &recent_scores,
+                &flash_spells,
+                max_mate_games,
+            );
+
+            let kiwi_raw = if qf_owned == "kiwi" {
+                raw_matches
+            } else {
+                st.list_player_matches(&p_owned, &[2400, 3270], 40)
+                    .unwrap_or_default()
+            };
+            let player_note = st.get_player_note(&p_owned);
+
+            Ok((
+                total_stored_in_queue,
+                scored_matches,
+                recent_wins,
+                recent_losses,
+                profile_stats,
+                evaluation,
+                kiwi_raw,
+                player_note,
+            ))
+        })
+        .await
+        .map_err(|e| format!("本地战绩聚合任务失败: {e}"))??
     };
-    scored_matches.truncate(want_limit);
-    for item in &mut scored_matches {
-        item.insights = compute_single_match_insights(item, catalog, hex_data, &personal_aug_map);
-    }
-    let max_mate_games = profile_stats
-        .recent_teammates
-        .first()
-        .map(|m| m.games)
-        .unwrap_or(0);
-    let evaluation = aggregate_player_score(
-        ScoringMode::from_queue_filter(queue_filter),
-        &recent_scores,
-        &flash_spells,
-        max_mate_games,
-    );
 
     let ranked_summary = match creds {
         Some(c) => fetch_player_ranked_summary(lcu_http, c, puuid).await,
         None => None,
-    };
-
-    let kiwi_raw = if queue_filter == "kiwi" {
-        raw_matches.clone()
-    } else {
-        storage
-            .list_player_matches(puuid, &[2400, 3270], 40)
-            .unwrap_or_default()
     };
     let kiwi_perf_score = if queue_filter == "kiwi" {
         evaluation.shrunk_score
@@ -2221,8 +2683,6 @@ pub async fn sync_and_score_player(
     } else {
         None
     };
-
-    let player_note = storage.get_player_note(puuid);
 
     Ok(PlayerMatchOverview {
         puuid: puuid.to_string(),
@@ -2403,6 +2863,7 @@ pub async fn sync_and_score_live_player(
     catalog: &std::sync::Arc<DDragonCatalog>,
     hex_data: &std::sync::Arc<HexDataSnapshot>,
     puuid: &str,
+    is_self: bool,
     queue_filter: &str,
     force_refresh: bool,
 ) -> LivePlayerScoredBundle {
@@ -2428,10 +2889,15 @@ pub async fn sync_and_score_live_player(
     if should_fetch {
         let mut sgp_ok = false;
         if let Some((sgp_host, sgp_token)) = sgp_ctx {
+            let effective_host = if is_self {
+                sgp_host
+            } else {
+                resolve_known_player_sgp_host_async(storage, puuid, sgp_host).await
+            };
             if let Ok((games, _)) = fetch_via_sgp(
                 sgp_http,
                 sgp_cursors,
-                sgp_host,
+                effective_host,
                 sgp_token,
                 storage,
                 puuid,
@@ -2610,6 +3076,54 @@ mod tests {
             Some("https://apse1-red.pp.sgp.pvp.net")
         );
         assert_eq!(resolve_sgp_match_history_host("UNKNOWN", None), None);
+    }
+
+    #[test]
+    fn resolves_tencent_shard_and_host_from_match_key() {
+        assert_eq!(
+            resolve_tencent_shard_from_match_key("HN10_9130345612"),
+            Some(("https://hn10-k8s-sgp.lol.qq.com:21019", "HN10"))
+        );
+        assert_eq!(
+            resolve_tencent_shard_from_match_key("tj100_12345"),
+            Some(("https://tj100-sgp.lol.qq.com:21019", "TJ100"))
+        );
+        assert_eq!(resolve_tencent_shard_from_match_key("TW2_12345"), None);
+        assert_eq!(
+            resolve_sgp_host_from_match_key(
+                "HN10_9130345612",
+                "https://hn1-k8s-sgp.lol.qq.com:21019"
+            ),
+            "https://hn10-k8s-sgp.lol.qq.com:21019"
+        );
+        // Non-Tencent default host should never be redirected to a Tencent shard
+        assert_eq!(
+            resolve_sgp_host_from_match_key(
+                "HN10_9130345612",
+                "https://apse1-red.pp.sgp.pvp.net"
+            ),
+            "https://apse1-red.pp.sgp.pvp.net"
+        );
+        assert!(is_tencent_sgp_host("https://hn1-k8s-sgp.lol.qq.com:21019"));
+        assert!(!is_tencent_sgp_host("https://pbe-sgp.lol.qq.com:21019"));
+        assert!(!is_tencent_sgp_host("https://apse1-red.pp.sgp.pvp.net"));
+    }
+
+    #[test]
+    fn shard_probe_negative_cache_is_scoped_and_clears_on_hit() {
+        let pid = "test-neg-cache-puuid-1";
+        clear_shard_probe_misses_for_player(pid);
+        assert!(!is_shard_probe_miss_cached(pid, "annual:2026"));
+        remember_shard_probe_miss(pid, "annual:2026");
+        assert!(is_shard_probe_miss_cached(pid, "annual:2026"));
+        assert!(!is_shard_probe_miss_cached(pid, "ranked"));
+
+        remember_player_sgp_host(pid, "https://hn10-k8s-sgp.lol.qq.com:21019", "HN10");
+        assert!(!is_shard_probe_miss_cached(pid, "annual:2026"));
+        assert_eq!(
+            cached_player_sgp_host(pid),
+            Some(("https://hn10-k8s-sgp.lol.qq.com:21019", "HN10"))
+        );
     }
 
     #[test]

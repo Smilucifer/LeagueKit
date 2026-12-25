@@ -152,24 +152,15 @@ pub async fn sync_and_build_annual_report(
 ) -> Result<AnnualReportPayload, String> {
     let target_year =
         year.unwrap_or_else(|| lcu::annual_report::current_year_cst(lcu::now_ms() as i64));
+    // Monotonic epoch preempts any in-flight sync cleanly without concurrent cancel/reset races
+    let my_epoch = state.0.annual_report_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+    state.0.annual_report_cancel.store(true, Ordering::Release);
     let _sync_guard = state.0.annual_report_sync_lock.lock().await;
-    state.0.annual_report_cancel.store(false, Ordering::Relaxed);
+    if state.0.annual_report_epoch.load(Ordering::Acquire) != my_epoch {
+        return Err("年度报告请求已被新的查询替代".to_string());
+    }
+    state.0.annual_report_cancel.store(false, Ordering::Release);
     let creds = state.0.resolve_lcu_creds().await;
-
-    let sync_meta = lcu::annual_report::sync_annual_kiwi_matches(
-        &app,
-        &state.0.lcu_http,
-        &state.0.sgp_http,
-        creds.as_ref(),
-        Arc::clone(&state.0.storage),
-        &state.0.annual_report_cancel,
-        &puuid,
-        target_year,
-        force_deep_rescan.unwrap_or(false),
-        cache_only.unwrap_or(false),
-    )
-    .await;
-
     let is_self = state
         .0
         .connection
@@ -179,6 +170,22 @@ pub async fn sync_and_build_annual_report(
         .as_ref()
         .map(|s| s.puuid == puuid)
         .unwrap_or(false);
+
+    let sync_meta = lcu::annual_report::sync_annual_kiwi_matches(
+        &app,
+        &state.0.lcu_http,
+        &state.0.sgp_http,
+        creds.as_ref(),
+        Arc::clone(&state.0.storage),
+        &state.0.annual_report_cancel,
+        &puuid,
+        is_self,
+        target_year,
+        force_deep_rescan.unwrap_or(false),
+        cache_only.unwrap_or(false),
+    )
+    .await;
+
     if is_self && sync_meta.synced_count > 0 {
         state.0.bump_match_db_write_gen();
     }
@@ -210,7 +217,8 @@ pub async fn sync_and_build_annual_report(
 
 #[tauri::command]
 pub async fn cancel_annual_report_sync(state: State<'_, ManagedState>) -> Result<(), String> {
-    state.0.annual_report_cancel.store(true, Ordering::Relaxed);
+    state.0.annual_report_epoch.fetch_add(1, Ordering::AcqRel);
+    state.0.annual_report_cancel.store(true, Ordering::Release);
     Ok(())
 }
 

@@ -9,6 +9,7 @@ export interface AnnualReportStatus {
   todayDeepSyncUsed: number;
   dailyDeepSyncLimit: number;
   canDeepSyncToday: boolean;
+  quotaUnlimited?: boolean;
 }
 
 export interface AnnualSyncProgressEvent {
@@ -28,6 +29,7 @@ export interface AnnualSyncMeta {
   mode: "deep" | "incremental" | "cache_only" | "quota_limited" | "cancelled" | "offline" | string;
   syncedCount: number;
   quotaLimited: boolean;
+  quotaUnlimited?: boolean;
   cancelled: boolean;
   hitMatchCap: boolean;
   notice: string | null;

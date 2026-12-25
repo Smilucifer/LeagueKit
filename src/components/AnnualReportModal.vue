@@ -67,6 +67,7 @@ const scrollBodyRef = ref<HTMLElement | null>(null);
 
 let unlistenProgress: (() => void) | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let scrollRafId: number | null = null;
 let isUnmounted = false;
 let generateSeq = 0;
 
@@ -329,9 +330,6 @@ watch(
   () => props.puuid,
   (next, prev) => {
     if (next && next !== prev) {
-      if (loading.value) {
-        void safeInvoke("cancel_annual_report_sync");
-      }
       report.value = null;
       void runGenerate();
     }
@@ -396,17 +394,21 @@ function jumpTo(id: string) {
 }
 
 function onScrollBody() {
-  if (!scrollBodyRef.value || !posterRef.value) return;
-  const containerTop = scrollBodyRef.value.getBoundingClientRect().top;
-  const secs = Array.from(posterRef.value.querySelectorAll<HTMLElement>("section[data-ar-screen]"));
-  for (const s of secs) {
-    const r = s.getBoundingClientRect();
-    if (r.top - containerTop <= 180 && r.bottom - containerTop > 120) {
-      const id = s.getAttribute("data-ar-screen");
-      if (id) activeSection.value = id;
-      break;
+  if (scrollRafId !== null) return;
+  scrollRafId = requestAnimationFrame(() => {
+    scrollRafId = null;
+    if (isUnmounted || !scrollBodyRef.value || !posterRef.value) return;
+    const containerTop = scrollBodyRef.value.getBoundingClientRect().top;
+    const secs = posterRef.value.querySelectorAll<HTMLElement>("section[data-ar-screen]");
+    for (const s of secs) {
+      const r = s.getBoundingClientRect();
+      if (r.top - containerTop <= 180 && r.bottom - containerTop > 120) {
+        const id = s.getAttribute("data-ar-screen");
+        if (id) activeSection.value = id;
+        break;
+      }
     }
-  }
+  });
 }
 
 async function handleExport(preset: AnnualExportPreset) {
@@ -463,6 +465,10 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   isUnmounted = true;
   window.removeEventListener("keydown", onWindowKeydown);
+  if (scrollRafId !== null) {
+    cancelAnimationFrame(scrollRafId);
+    scrollRafId = null;
+  }
   if (loading.value) {
     void safeInvoke("cancel_annual_report_sync");
   }
@@ -500,8 +506,13 @@ onBeforeUnmount(() => {
           <div class="num text-[11px] text-white/45">
             {{ report?.gameName || gameName }} {{ displayTagLine }} ·
             <template v-if="report">
-              {{ report.overview.games }} 场有效海斗（{{ report.overview.dateRange }}）·
-              今日深度配额 {{ report.syncMeta.todayDeepSyncUsed }}/{{ report.syncMeta.dailyDeepSyncLimit }}
+              {{ report.overview.games }} 场有效海斗（{{ report.overview.dateRange }}）<template
+                v-if="!report.syncMeta.quotaUnlimited"
+              >
+                · 今日深度配额 {{ report.syncMeta.todayDeepSyncUsed }}/{{
+                  report.syncMeta.dailyDeepSyncLimit
+                }}
+              </template>
             </template>
             <template v-else> {{ targetYear }}.01.01 – 12.31（上限 1,000 场） </template>
           </div>

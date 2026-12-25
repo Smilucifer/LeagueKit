@@ -1629,6 +1629,7 @@ pub async fn enrich_snapshot_network(
         .map(|(host, tok, _)| (*host, tok.as_str()));
 
     let mut bundles: HashMap<String, LivePlayerScoredBundle> = HashMap::new();
+    let local_puuid_ref = snap.local_puuid.as_deref();
     let mut cursor = 0usize;
     while cursor < puuids.len() {
         if let Some((gen_atom, expected)) = cancel_gen {
@@ -1650,6 +1651,7 @@ pub async fn enrich_snapshot_network(
         let futs = chunk.iter().map(|puuid| {
             let p = puuid.clone();
             let q = qf.clone();
+            let is_self = local_puuid_ref == Some(puuid.as_str());
             async move {
                 let b = sync_and_score_live_player(
                     lcu_http,
@@ -1661,6 +1663,7 @@ pub async fn enrich_snapshot_network(
                     catalog,
                     hex_data,
                     &p,
+                    is_self,
                     &q,
                     force_refresh,
                 )

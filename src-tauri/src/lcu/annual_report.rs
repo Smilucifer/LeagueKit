@@ -1,7 +1,10 @@
 //! On-demand 2026 KIWI Annual Report sync, 13-screen pure-local analytics engine,
 //! and lossless vertical PNG slice stitcher (avoids WebView2 16,384px texture limits).
 
-use crate::lcu::matches::{fetch_sgp_context, parse_sgp_match_history};
+use crate::lcu::matches::{
+    fetch_sgp_context, is_tencent_sgp_host, parse_sgp_match_history, probe_tencent_sgp_shard,
+    resolve_known_player_sgp_host_async,
+};
 use crate::lcu::{now_ms, LcuCredentials};
 use crate::scoring::{score_match_participants, REMAKE_DURATION_SEC};
 use crate::sources::ddragon::{base_item_id, DDragonCatalog};
@@ -13,6 +16,7 @@ use base64::Engine;
 use image::{GenericImage, ImageFormat, RgbaImage};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +30,47 @@ const ANNUAL_DEEP_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
 const SGP_PAGE_SIZE: usize = 40;
 const PAGE_THROTTLE_MS: u64 = 300;
 const CST_OFFSET_MS: i64 = 8 * 3600 * 1000;
+const ANNUAL_OWNER_KEY_FILE: &str = "annual_owner.key";
+const ANNUAL_OWNER_KEY_SALT: &str = "leaguekit:annual:v1:";
+const ANNUAL_OWNER_UNLOCK_SHA256: [u8; 32] = [
+    0xcd, 0x6e, 0x3e, 0x09, 0x79, 0x40, 0xa0, 0x03, 0xcd, 0x11, 0x2d, 0xcd, 0x79, 0x35, 0x5a,
+    0x99, 0x70, 0x2a, 0x29, 0xef, 0x62, 0xc4, 0xd3, 0x28, 0x20, 0xdf, 0xe5, 0x09, 0x45, 0x31,
+    0x71, 0x90,
+];
+
+fn verify_key_against_digest(raw: &str, expected: &[u8; 32]) -> bool {
+    let key = raw.trim();
+    if key.is_empty() || key.len() > 256 {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(ANNUAL_OWNER_KEY_SALT.as_bytes());
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut diff = 0u8;
+    for (a, b) in digest.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Check whether the local config directory contains a valid owner unlock key,
+/// verified against a salted SHA-256 digest without embedding secrets or PII in source.
+pub fn is_annual_quota_unlimited() -> bool {
+    let Some(path) = dirs::config_dir().map(|d| d.join("LeagueKit").join(ANNUAL_OWNER_KEY_FILE))
+    else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if meta.len() == 0 || meta.len() > 512 {
+        return false;
+    }
+    std::fs::read_to_string(&path)
+        .map(|s| verify_key_against_digest(&s, &ANNUAL_OWNER_UNLOCK_SHA256))
+        .unwrap_or(false)
+}
 
 const GRIEVOUS_BASE_IDS: [u32; 8] = [3123, 3033, 3165, 3916, 3075, 3076, 6609, 3011];
 const SERPENT_FANG_BASE_ID: u32 = 6695;
@@ -150,6 +195,7 @@ pub struct AnnualReportStatus {
     pub today_deep_sync_used: usize,
     pub daily_deep_sync_limit: usize,
     pub can_deep_sync_today: bool,
+    pub quota_unlimited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +219,7 @@ pub struct AnnualSyncMeta {
     pub mode: String, // "deep" | "incremental" | "cache_only" | "quota_limited" | "cancelled" | "offline"
     pub synced_count: usize,
     pub quota_limited: bool,
+    pub quota_unlimited: bool,
     pub cancelled: bool,
     pub hit_match_cap: bool,
     pub notice: Option<String>,
@@ -501,12 +548,18 @@ pub fn inspect_annual_status(storage: &MatchStorage, puuid: &str, year: i32) -> 
     let upgraded_games = meta_rows.iter().filter(|(_, _, upg)| *upg).count();
 
     let quota = storage.get_annual_sync_quota(&day_key, puuid, year);
-    let cooldown_rem = quota
-        .last_deep_sync_ms
-        .map(|ts| ((ts + ANNUAL_DEEP_COOLDOWN_MS) - now).max(0) as u64 / 1000)
-        .unwrap_or(0);
-    let can_deep_sync_today =
-        quota.already_counted_today || quota.today_deep_sync_players < ANNUAL_DAILY_DEEP_LIMIT;
+    let quota_unlimited = is_annual_quota_unlimited();
+    let cooldown_rem = if quota_unlimited {
+        0
+    } else {
+        quota
+            .last_deep_sync_ms
+            .map(|ts| ((ts + ANNUAL_DEEP_COOLDOWN_MS) - now).max(0) as u64 / 1000)
+            .unwrap_or(0)
+    };
+    let can_deep_sync_today = quota_unlimited
+        || quota.already_counted_today
+        || quota.today_deep_sync_players < ANNUAL_DAILY_DEEP_LIMIT;
 
     AnnualReportStatus {
         puuid: puuid.to_string(),
@@ -519,6 +572,7 @@ pub fn inspect_annual_status(storage: &MatchStorage, puuid: &str, year: i32) -> 
         today_deep_sync_used: quota.today_deep_sync_players,
         daily_deep_sync_limit: ANNUAL_DAILY_DEEP_LIMIT,
         can_deep_sync_today,
+        quota_unlimited,
     }
 }
 
@@ -531,6 +585,7 @@ pub async fn sync_annual_kiwi_matches(
     storage: Arc<MatchStorage>,
     cancel_flag: &AtomicBool,
     puuid: &str,
+    is_self: bool,
     year: i32,
     force_deep_rescan: bool,
     cache_only: bool,
@@ -538,13 +593,18 @@ pub async fn sync_annual_kiwi_matches(
     let now = now_ms() as i64;
     let day_key = today_day_key_cst(now);
     let (start_ms, end_ms) = year_range_cst_ms(year);
-    let quota = {
+    let (quota, quota_unlimited) = {
         let st = Arc::clone(&storage);
         let dk = day_key.clone();
         let pid = puuid.to_string();
-        tokio::task::spawn_blocking(move || st.get_annual_sync_quota(&dk, &pid, year))
-            .await
-            .unwrap_or_default()
+        tokio::task::spawn_blocking(move || {
+            (
+                st.get_annual_sync_quota(&dk, &pid, year),
+                is_annual_quota_unlimited(),
+            )
+        })
+        .await
+        .unwrap_or_default()
     };
 
     let emit_prog = |stage: &str,
@@ -578,6 +638,7 @@ pub async fn sync_annual_kiwi_matches(
             mode: "cache_only".to_string(),
             synced_count: 0,
             quota_limited: false,
+            quota_unlimited,
             cancelled: false,
             hit_match_cap: false,
             notice: None,
@@ -593,6 +654,7 @@ pub async fn sync_annual_kiwi_matches(
             mode: "offline".to_string(),
             synced_count: 0,
             quota_limited: false,
+            quota_unlimited,
             cancelled: false,
             hit_match_cap: false,
             notice: Some(msg),
@@ -625,17 +687,23 @@ pub async fn sync_annual_kiwi_matches(
         .collect();
 
     // Determine incremental vs deep sync (auto-trigger backfill when cached matches lag behind current schema_ver)
-    let has_done_deep_before = quota.last_deep_sync_ms.is_some();
+    // Treat a historical deep sync that yielded 0 local matches as incomplete so cross-shard/empty misses self-heal
+    let has_done_deep_before = quota.last_deep_sync_ms.is_some() && !existing_meta.is_empty();
     let needs_schema_upgrade =
         !existing_meta.is_empty() && upgraded_ids.len() < existing_meta.len();
-    let cooldown_active = quota
-        .last_deep_sync_ms
-        .map(|ts| now - ts < ANNUAL_DEEP_COOLDOWN_MS)
-        .unwrap_or(false);
+    let cooldown_active = if quota_unlimited {
+        false
+    } else {
+        quota
+            .last_deep_sync_ms
+            .map(|ts| now - ts < ANNUAL_DEEP_COOLDOWN_MS)
+            .unwrap_or(false)
+    };
     let want_deep =
         !has_done_deep_before || needs_schema_upgrade || (force_deep_rescan && !cooldown_active);
 
     if want_deep
+        && !quota_unlimited
         && !needs_schema_upgrade
         && !quota.already_counted_today
         && quota.today_deep_sync_players >= ANNUAL_DAILY_DEEP_LIMIT
@@ -658,6 +726,7 @@ pub async fn sync_annual_kiwi_matches(
             mode: "quota_limited".to_string(),
             synced_count: 0,
             quota_limited: true,
+            quota_unlimited: false,
             cancelled: false,
             hit_match_cap: false,
             notice: Some(msg),
@@ -688,6 +757,7 @@ pub async fn sync_annual_kiwi_matches(
             mode: "offline".to_string(),
             synced_count: 0,
             quota_limited: false,
+            quota_unlimited,
             cancelled: false,
             hit_match_cap: false,
             notice: Some(msg),
@@ -707,8 +777,15 @@ pub async fn sync_annual_kiwi_matches(
 
     // Fetch q_2400 (primary KIWI, up to 25 pages = 1000) and q_3270 (secondary KIWI, up to 5 pages = 200)
     let tags: [(&str, usize); 2] = [("q_2400", 25), ("q_3270", 5)];
+    let mut active_sgp_host = if is_self {
+        sgp_host
+    } else {
+        resolve_known_player_sgp_host_async(&storage, puuid, sgp_host).await
+    };
+    let mut tried_cross_shard_probe = is_self;
 
-    'outer: for (tag, max_pages) in tags {
+    'shard_loop: loop {
+        'outer: for (tag, max_pages) in tags {
         for page in 0..max_pages {
             if cancel_flag.load(Ordering::Relaxed) {
                 cancelled = true;
@@ -717,7 +794,7 @@ pub async fn sync_annual_kiwi_matches(
 
             let offset = page * SGP_PAGE_SIZE;
             let url = format!(
-                "{sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex={offset}&count={SGP_PAGE_SIZE}&tag={tag}"
+                "{active_sgp_host}/match-history-query/v1/products/lol/player/{puuid}/SUMMARY?startIndex={offset}&count={SGP_PAGE_SIZE}&tag={tag}"
             );
 
             // Gentle inter-page throttle to protect user's SGP token from 429
@@ -729,7 +806,7 @@ pub async fn sync_annual_kiwi_matches(
                 break 'outer;
             }
 
-            let mut resp_json: Option<serde_json::Value> = None;
+            let mut parsed_page: Option<Vec<NormalizedMatch>> = None;
             for attempt in 0..3u32 {
                 match sgp_http
                     .get(&url)
@@ -738,8 +815,39 @@ pub async fn sync_annual_kiwi_matches(
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
-                        if let Ok(v) = resp.json::<serde_json::Value>().await {
-                            resp_json = Some(v);
+                        match resp.bytes().await {
+                            Ok(raw_bytes) => {
+                                match tokio::task::spawn_blocking(move || {
+                                    let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                                    let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                                        .map_err(|e| format!("JSON parse error: {e}"))?;
+                                    Ok::<_, String>(parse_sgp_match_history(&val))
+                                })
+                                .await
+                                {
+                                    Ok(Ok(games)) => {
+                                        parsed_page = Some(games);
+                                    }
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(
+                                            "Annual SGP page parse failed ({tag} offset={offset}): {e}"
+                                        );
+                                        transport_aborted = true;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "Annual SGP parse task join error ({tag} offset={offset}): {e}"
+                                        );
+                                        transport_aborted = true;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Annual SGP response body read failed ({tag} offset={offset}): {e}"
+                                );
+                                transport_aborted = true;
+                            }
                         }
                         break;
                     }
@@ -776,18 +884,18 @@ pub async fn sync_annual_kiwi_matches(
                 }
             }
 
-            let Some(root) = resp_json else {
+            let Some(parsed) = parsed_page else {
                 break;
             };
             pages_fetched += 1;
 
-            let parsed = parse_sgp_match_history(&root);
             let page_len = parsed.len();
             if page_len == 0 {
                 break;
             }
 
             let mut to_upsert = Vec::new();
+            let mut pending_upsert_valid_ids = Vec::new();
             let mut reached_before_year = false;
             let mut saw_in_year_valid = false;
             let mut all_already_upgraded = true;
@@ -806,16 +914,21 @@ pub async fn sync_annual_kiwi_matches(
                 let is_valid_duration = m.game_duration_sec >= REMAKE_DURATION_SEC;
                 if is_valid_duration {
                     saw_in_year_valid = true;
-                    in_year_valid_seen.insert(m.game_id);
                 }
                 if !upgraded_ids.contains(&m.game_id) {
                     if is_valid_duration {
                         all_already_upgraded = false;
+                        pending_upsert_valid_ids.push(m.game_id);
                     }
                     to_upsert.push(m);
                 } else if want_deep && force_deep_rescan {
                     // Explicit deep rescan refreshes records too
+                    if is_valid_duration {
+                        pending_upsert_valid_ids.push(m.game_id);
+                    }
                     to_upsert.push(m);
+                } else if is_valid_duration {
+                    in_year_valid_seen.insert(m.game_id);
                 }
             }
 
@@ -823,13 +936,32 @@ pub async fn sync_annual_kiwi_matches(
                 let batch_len = to_upsert.len();
                 let fetched_ts = now_ms() as i64;
                 let st = Arc::clone(&storage);
-                let ok = tokio::task::spawn_blocking(move || {
-                    st.upsert_matches_batch(&to_upsert, fetched_ts).is_ok()
+                let res = tokio::task::spawn_blocking(move || {
+                    let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+                    st.upsert_matches_batch(&to_upsert, fetched_ts)
                 })
-                .await
-                .unwrap_or(false);
-                if ok {
-                    synced_total += batch_len;
+                .await;
+                match res {
+                    Ok(Ok(_)) => {
+                        synced_total += batch_len;
+                        for gid in pending_upsert_valid_ids {
+                            in_year_valid_seen.insert(gid);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "Annual SQLite batch upsert failed ({tag} offset={offset}): {e}"
+                        );
+                        transport_aborted = true;
+                        break 'outer;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Annual SQLite batch upsert join error ({tag} offset={offset}): {e}"
+                        );
+                        transport_aborted = true;
+                        break 'outer;
+                    }
                 }
             }
 
@@ -866,17 +998,83 @@ pub async fn sync_annual_kiwi_matches(
                 break 'outer;
             }
         }
+        }
+
+        // Tencent cross-shard auto-discovery: if active shard yielded 0 valid in-year KIWI matches,
+        // probe remaining CN shards (including local shard when a stale cached shard returned empty)
+        if !tried_cross_shard_probe
+            && !cancelled
+            && rate_limited_notice.is_none()
+            && !transport_aborted
+            && in_year_valid_seen.is_empty()
+            && is_tencent_sgp_host(sgp_host)
+        {
+            tried_cross_shard_probe = true;
+            emit_prog(
+                "本大区未找到该玩家海斗对局，正在自动探测其他国服大区...",
+                pages_fetched,
+                synced_total,
+                0,
+                None,
+                12,
+                false,
+                None,
+            );
+            let scope_key = format!("annual:{year}");
+            let probe = probe_tencent_sgp_shard(
+                sgp_http,
+                &sgp_token,
+                puuid,
+                active_sgp_host,
+                &[Some("q_2400"), Some("q_3270")],
+                Some(start_ms),
+                &scope_key,
+                Some(cancel_flag),
+            )
+            .await;
+            if probe.cancelled {
+                cancelled = true;
+                break 'shard_loop;
+            }
+            if let Some((alt_host, alt_shard)) = probe.hit {
+                tracing::info!(
+                    "Annual report cross-shard SGP hit for {puuid}: {alt_shard} ({alt_host})"
+                );
+                emit_prog(
+                    &format!("已定位跨区大区 {alt_shard}，正在回填全年海斗数据..."),
+                    pages_fetched,
+                    synced_total,
+                    0,
+                    None,
+                    16,
+                    false,
+                    None,
+                );
+                active_sgp_host = alt_host;
+                continue 'shard_loop;
+            } else if probe.rate_limited {
+                rate_limited_notice = Some(
+                    "跨区 SGP 探测触发限流保护，稍后可重试生成年度报告".to_string(),
+                );
+            }
+        }
+        break 'shard_loop;
     }
 
-    let deep_completed =
-        want_deep && !cancelled && rate_limited_notice.is_none() && !transport_aborted;
-    if !cancelled && pages_fetched > 0 {
+    let has_any_valid_matches = !in_year_valid_seen.is_empty();
+    let deep_completed = want_deep
+        && has_any_valid_matches
+        && !cancelled
+        && rate_limited_notice.is_none()
+        && !transport_aborted;
+    if !cancelled && pages_fetched > 0 && has_any_valid_matches {
         let st = Arc::clone(&storage);
         let dk = day_key.clone();
         let pid = puuid.to_string();
         let ts = now_ms() as i64;
+        let count_daily_quota = !quota_unlimited;
         let _ = tokio::task::spawn_blocking(move || {
-            st.record_annual_sync(&dk, &pid, year, ts, deep_completed)
+            st.record_annual_sync(&dk, &pid, year, ts, deep_completed, count_daily_quota)
         })
         .await;
     }
@@ -896,6 +1094,8 @@ pub async fn sync_annual_kiwi_matches(
         ))
     } else if let Some(rl) = rate_limited_notice {
         Some(rl)
+    } else if transport_aborted {
+        Some("部分 SGP 分页读取或写入本地缓存失败，已用已同步战绩生成报告，稍后可重试补齐".to_string())
     } else if hit_cap {
         Some(format!(
             "已达到年度拉取上限（最近 {ANNUAL_MAX_MATCHES} 场海斗对局）"
@@ -927,6 +1127,7 @@ pub async fn sync_annual_kiwi_matches(
         },
         synced_count: synced_total,
         quota_limited: false,
+        quota_unlimited,
         cancelled,
         hit_match_cap: hit_cap,
         notice,
@@ -3229,6 +3430,7 @@ mod tests {
                 mode: "cache_only".into(),
                 synced_count: 0,
                 quota_limited: false,
+                quota_unlimited: false,
                 cancelled: false,
                 hit_match_cap: false,
                 notice: None,
@@ -3357,6 +3559,7 @@ mod tests {
                 mode: "cache_only".into(),
                 synced_count: 0,
                 quota_limited: false,
+                quota_unlimited: false,
                 cancelled: false,
                 hit_match_cap: false,
                 notice: None,
@@ -3592,5 +3795,24 @@ mod tests {
         assert_eq!(q_zero_gw.entries[0].badge, "高额伤害信仰者");
         assert!(!q_zero_gw.entries[0].copy.contains("逆风救火"));
         assert!(q_zero_gw.entries[0].copy.contains("1 件未出"));
+    }
+
+    #[test]
+    fn owner_unlock_key_verification_uses_salted_sha256() {
+        let mut hasher = Sha256::new();
+        hasher.update(ANNUAL_OWNER_KEY_SALT.as_bytes());
+        hasher.update(b"synthetic-test-secret-key");
+        let expected: [u8; 32] = hasher.finalize().into();
+
+        assert!(verify_key_against_digest("synthetic-test-secret-key", &expected));
+        assert!(verify_key_against_digest("  synthetic-test-secret-key\r\n", &expected));
+        assert!(!verify_key_against_digest("wrong-key", &expected));
+        assert!(!verify_key_against_digest("", &expected));
+        assert!(!verify_key_against_digest("   \n", &expected));
+        assert!(!verify_key_against_digest(&"a".repeat(257), &expected));
+        assert!(!verify_key_against_digest(
+            "synthetic-test-secret-key",
+            &ANNUAL_OWNER_UNLOCK_SHA256
+        ));
     }
 }

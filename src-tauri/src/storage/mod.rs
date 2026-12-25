@@ -233,6 +233,9 @@ impl MatchStorage {
             CREATE INDEX IF NOT EXISTS idx_mp_puuid_queue_time
                 ON match_participants (puuid, queue_id, game_creation_ms DESC);
 
+            CREATE INDEX IF NOT EXISTS idx_mp_puuid_time
+                ON match_participants (puuid, game_creation_ms DESC);
+
             CREATE TABLE IF NOT EXISTS ranked_tier_cache (
                 puuid TEXT PRIMARY KEY,
                 tier TEXT NOT NULL,
@@ -435,8 +438,18 @@ impl MatchStorage {
         games: &[NormalizedMatch],
         fetched_at_ms: i64,
     ) -> Result<usize, String> {
+        let (written, _) = self.upsert_matches_batch_counts(games, fetched_at_ms)?;
+        Ok(written)
+    }
+
+    /// Like [`Self::upsert_matches_batch`], returning `(written_total, inserted_or_upgraded)`.
+    pub fn upsert_matches_batch_counts(
+        &self,
+        games: &[NormalizedMatch],
+        fetched_at_ms: i64,
+    ) -> Result<(usize, usize), String> {
         if games.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let prepared: Vec<(&NormalizedMatch, &'static str, String)> = games
             .iter()
@@ -449,12 +462,13 @@ impl MatchStorage {
             })
             .collect();
         if prepared.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
 
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let mut written = 0usize;
+        let mut inserted_or_upgraded = 0usize;
 
         {
             let mut check_stmt = tx
@@ -558,11 +572,14 @@ impl MatchStorage {
                         .map_err(|e| e.to_string())?;
                 }
                 written += 1;
+                if matches!(outcome, UpsertOutcome::Inserted | UpsertOutcome::Upgraded) {
+                    inserted_or_upgraded += 1;
+                }
             }
         }
 
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(written)
+        Ok((written, inserted_or_upgraded))
     }
 
     /// Check whether all given `game_id`s already exist as `sgp` in a single lock acquisition.
@@ -826,6 +843,28 @@ impl MatchStorage {
         Ok(out)
     }
 
+    /// Return the newest non-empty SGP `platformMatchId` (e.g. `HN10_9130345612`) for a player across all queues.
+    /// Uses `idx_mp_puuid_time` and skips LCU fallback records whose `platformMatchId` is empty.
+    pub fn latest_player_platform_match_id(&self, puuid: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        let mut stmt = conn
+            .prepare_cached(
+                r#"
+                SELECT json_extract(m.match_json, '$.platformMatchId')
+                FROM match_participants mp
+                JOIN matches m ON m.game_id = mp.game_id
+                WHERE mp.puuid = ?1
+                  AND m.data_source = 'sgp'
+                  AND COALESCE(json_extract(m.match_json, '$.platformMatchId'), '') != ''
+                ORDER BY mp.game_creation_ms DESC
+                LIMIT 1
+                "#,
+            )
+            .ok()?;
+        let raw: Option<String> = stmt.query_row(params![puuid], |r| r.get(0)).ok().flatten();
+        raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
     fn build_queue_filter_binds(
         puuid: &str,
         queue_ids: &[i64],
@@ -1028,73 +1067,77 @@ impl MatchStorage {
         min_duration_sec: u32,
         limit: usize,
     ) -> Result<Vec<NormalizedMatch>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let lim = limit.clamp(1, 2000) as i64;
-        let mut out = Vec::new();
 
-        if queue_ids.is_empty() {
-            let mut stmt = conn
-                .prepare(
+        // Hold SQLite mutex ONLY while reading raw JSON strings; deserialize after releasing lock.
+        // Filter/order on `mp.game_creation_ms` so SQLite uses `idx_mp_puuid_queue_time` / `idx_mp_puuid_time`.
+        let raw_jsons: Vec<String> = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            if queue_ids.is_empty() {
+                let mut stmt = conn
+                    .prepare_cached(
+                        r#"
+                        SELECT m.match_json
+                        FROM match_participants mp
+                        INNER JOIN matches m ON m.game_id = mp.game_id
+                        WHERE mp.puuid = ?1
+                          AND mp.game_creation_ms >= ?2
+                          AND mp.game_creation_ms < ?3
+                          AND mp.game_duration_sec >= ?4
+                        ORDER BY mp.game_creation_ms DESC
+                        LIMIT ?5
+                        "#,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![puuid, start_ms, end_ms, min_duration_sec as i64, lim],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                rows.flatten().collect()
+            } else {
+                let placeholders: Vec<String> =
+                    (0..queue_ids.len()).map(|i| format!("?{}", i + 6)).collect();
+                let in_clause = placeholders.join(", ");
+                let sql = format!(
                     r#"
                     SELECT m.match_json
-                    FROM matches m
-                    INNER JOIN match_participants mp ON m.game_id = mp.game_id
+                    FROM match_participants mp
+                    INNER JOIN matches m ON m.game_id = mp.game_id
                     WHERE mp.puuid = ?1
-                      AND m.game_creation_ms >= ?2
-                      AND m.game_creation_ms < ?3
-                      AND m.game_duration_sec >= ?4
-                    ORDER BY m.game_creation_ms DESC
+                      AND mp.queue_id IN ({in_clause})
+                      AND mp.game_creation_ms >= ?2
+                      AND mp.game_creation_ms < ?3
+                      AND mp.game_duration_sec >= ?4
+                    ORDER BY mp.game_creation_ms DESC
                     LIMIT ?5
-                    "#,
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![puuid, start_ms, end_ms, min_duration_sec as i64, lim], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|e| e.to_string())?;
-            for raw in rows.flatten() {
-                if let Ok(m) = serde_json::from_str::<NormalizedMatch>(&raw) {
-                    out.push(m);
+                    "#
+                );
+                let mut bind_vals: Vec<rusqlite::types::Value> =
+                    Vec::with_capacity(queue_ids.len() + 5);
+                bind_vals.push(rusqlite::types::Value::Text(puuid.to_string()));
+                bind_vals.push(rusqlite::types::Value::Integer(start_ms));
+                bind_vals.push(rusqlite::types::Value::Integer(end_ms));
+                bind_vals.push(rusqlite::types::Value::Integer(min_duration_sec as i64));
+                bind_vals.push(rusqlite::types::Value::Integer(lim));
+                for &qid in queue_ids {
+                    bind_vals.push(rusqlite::types::Value::Integer(qid));
                 }
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(|e| e.to_string())?;
+                rows.flatten().collect()
             }
-        } else {
-            let placeholders: Vec<String> =
-                (0..queue_ids.len()).map(|i| format!("?{}", i + 6)).collect();
-            let in_clause = placeholders.join(", ");
-            let sql = format!(
-                r#"
-                SELECT m.match_json
-                FROM matches m
-                INNER JOIN match_participants mp ON m.game_id = mp.game_id
-                WHERE mp.puuid = ?1
-                  AND m.game_creation_ms >= ?2
-                  AND m.game_creation_ms < ?3
-                  AND m.game_duration_sec >= ?4
-                  AND mp.queue_id IN ({in_clause})
-                ORDER BY m.game_creation_ms DESC
-                LIMIT ?5
-                "#
-            );
-            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(queue_ids.len() + 5);
-            bind_vals.push(rusqlite::types::Value::Text(puuid.to_string()));
-            bind_vals.push(rusqlite::types::Value::Integer(start_ms));
-            bind_vals.push(rusqlite::types::Value::Integer(end_ms));
-            bind_vals.push(rusqlite::types::Value::Integer(min_duration_sec as i64));
-            bind_vals.push(rusqlite::types::Value::Integer(lim));
-            for &qid in queue_ids {
-                bind_vals.push(rusqlite::types::Value::Integer(qid));
-            }
-            let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bind_vals), |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|e| e.to_string())?;
-            for raw in rows.flatten() {
-                if let Ok(m) = serde_json::from_str::<NormalizedMatch>(&raw) {
-                    out.push(m);
-                }
+        };
+
+        let mut out = Vec::with_capacity(raw_jsons.len());
+        for raw in raw_jsons {
+            if let Ok(m) = serde_json::from_str::<NormalizedMatch>(&raw) {
+                out.push(m);
             }
         }
         // Reverse so callers receive chronological ASC order (oldest -> newest) while LIMIT takes the most recent N matches of the year
@@ -1116,59 +1159,58 @@ impl MatchStorage {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let lim = limit.clamp(1, 2000) as i64;
         let mut out = Vec::new();
+        let schema_needle = format!("\"schemaVer\":{ANNUAL_EXTRAS_SCHEMA_VER}");
 
         let placeholders: Vec<String> =
-            (0..queue_ids.len()).map(|i| format!("?{}", i + 6)).collect();
+            (0..queue_ids.len()).map(|i| format!("?{}", i + 7)).collect();
         let in_clause = placeholders.join(", ");
         let sql = if queue_ids.is_empty() {
             r#"
-            SELECT m.game_id, m.game_creation_ms, m.match_json
-            FROM matches m
-            INNER JOIN match_participants mp ON m.game_id = mp.game_id
+            SELECT mp.game_id, mp.game_creation_ms, INSTR(m.match_json, ?6) > 0
+            FROM match_participants mp
+            INNER JOIN matches m ON m.game_id = mp.game_id
             WHERE mp.puuid = ?1
-              AND m.game_creation_ms >= ?2
-              AND m.game_creation_ms < ?3
-              AND m.game_duration_sec >= ?4
-            ORDER BY m.game_creation_ms DESC
+              AND mp.game_creation_ms >= ?2
+              AND mp.game_creation_ms < ?3
+              AND mp.game_duration_sec >= ?4
+            ORDER BY mp.game_creation_ms DESC
             LIMIT ?5
             "#
             .to_string()
         } else {
             format!(
                 r#"
-                SELECT m.game_id, m.game_creation_ms, m.match_json
-                FROM matches m
-                INNER JOIN match_participants mp ON m.game_id = mp.game_id
+                SELECT mp.game_id, mp.game_creation_ms, INSTR(m.match_json, ?6) > 0
+                FROM match_participants mp
+                INNER JOIN matches m ON m.game_id = mp.game_id
                 WHERE mp.puuid = ?1
-                  AND m.game_creation_ms >= ?2
-                  AND m.game_creation_ms < ?3
-                  AND m.game_duration_sec >= ?4
                   AND mp.queue_id IN ({in_clause})
-                ORDER BY m.game_creation_ms DESC
+                  AND mp.game_creation_ms >= ?2
+                  AND mp.game_creation_ms < ?3
+                  AND mp.game_duration_sec >= ?4
+                ORDER BY mp.game_creation_ms DESC
                 LIMIT ?5
                 "#
             )
         };
 
-        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(queue_ids.len() + 5);
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(queue_ids.len() + 6);
         bind_vals.push(rusqlite::types::Value::Text(puuid.to_string()));
         bind_vals.push(rusqlite::types::Value::Integer(start_ms));
         bind_vals.push(rusqlite::types::Value::Integer(end_ms));
         bind_vals.push(rusqlite::types::Value::Integer(min_duration_sec as i64));
         bind_vals.push(rusqlite::types::Value::Integer(lim));
+        bind_vals.push(rusqlite::types::Value::Text(schema_needle));
         for &qid in queue_ids {
             bind_vals.push(rusqlite::types::Value::Integer(qid));
         }
 
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let schema_needle = format!("\"schemaVer\":{ANNUAL_EXTRAS_SCHEMA_VER}");
         let rows = stmt
             .query_map(rusqlite::params_from_iter(bind_vals), |row| {
                 let gid: i64 = row.get(0)?;
                 let cms: i64 = row.get(1)?;
-                let raw_json: String = row.get(2)?;
-                // Exact check against current ANNUAL_EXTRAS_SCHEMA_VER so schema bumps trigger clean backfill
-                let upgraded = raw_json.contains(&schema_needle);
+                let upgraded: bool = row.get::<_, i64>(2)? != 0;
                 Ok((gid, cms, upgraded))
             })
             .map_err(|e| e.to_string())?;
@@ -1256,6 +1298,7 @@ impl MatchStorage {
         year: i32,
         now_ms: i64,
         is_deep_sync: bool,
+        count_daily_quota: bool,
     ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let deep_val = if is_deep_sync { now_ms } else { 0 };
@@ -1274,7 +1317,7 @@ impl MatchStorage {
         )
         .map_err(|e| e.to_string())?;
 
-        if is_deep_sync {
+        if is_deep_sync && count_daily_quota {
             conn.execute(
                 r#"
                 INSERT OR IGNORE INTO annual_daily_quota (day_key, puuid, recorded_at_ms)
@@ -1416,13 +1459,20 @@ mod tests {
 
         let mut m2 = m1.clone();
         m2.game_id = 2002;
-        m2.game_creation_ms = 1_700_000_001_000;
+        m2.platform_match_id = "HN10_2002".to_string();
+        m2.game_creation_ms = m1.game_creation_ms + 1_000;
         m2.participants[0].champion_id = 99; // Lux in game 2
 
         let written = store.upsert_matches_batch(&[m1, m2], 500).unwrap();
         assert_eq!(written, 2);
+
         assert!(store.are_all_known_sgp(&[2001, 2002]));
         assert!(!store.are_all_known_sgp(&[2001, 9999]));
+        assert_eq!(
+            store.latest_player_platform_match_id("p-1").as_deref(),
+            Some("HN10_2002")
+        );
+        assert_eq!(store.latest_player_platform_match_id("unknown"), None);
 
         let fam = store
             .query_familiar_encounters_sql(
@@ -1464,5 +1514,100 @@ mod tests {
             )
             .unwrap();
         assert_eq!(mates_empty_q.get("p-ally").copied(), Some(2));
+    }
+
+    #[test]
+    fn latest_platform_id_skips_lcu_and_range_queries_use_index() {
+        let store = MatchStorage::open_in_memory().unwrap();
+        let mut m1 = mk_match(3001, 2400, DataSourceKind::SgpFull);
+        m1.platform_match_id = "HN10_3001".to_string();
+        m1.game_creation_ms = 1_750_000_000_000;
+        m1.game_duration_sec = 900;
+        m1.participants[0].annual_extras.schema_ver = ANNUAL_EXTRAS_SCHEMA_VER;
+
+        let mut m2_lcu = mk_match(3002, 2400, DataSourceKind::LcuDetailFallback);
+        m2_lcu.platform_match_id = String::new();
+        m2_lcu.game_creation_ms = 1_750_000_010_000;
+        m2_lcu.game_duration_sec = 900;
+
+        let (w1, ins1) = store
+            .upsert_matches_batch_counts(&[m1.clone(), m2_lcu.clone()], 500)
+            .unwrap();
+        assert_eq!((w1, ins1), (2, 2));
+        // Re-upserting same SGP row updates without counting as inserted/upgraded
+        let (w2, ins2) = store.upsert_matches_batch_counts(&[m1.clone()], 600).unwrap();
+        assert_eq!((w2, ins2), (1, 0));
+
+        // Newer LCU fallback match with empty platformMatchId must not mask earlier SGP shard prefix
+        assert_eq!(
+            store.latest_player_platform_match_id("p-1").as_deref(),
+            Some("HN10_3001")
+        );
+
+        // Range queries return chronological ASC and accurately detect schemaVer upgrade via SQL INSTR
+        let matches = store
+            .list_player_matches_in_range(
+                "p-1",
+                &[2400, 3270],
+                1_749_000_000_000,
+                1_760_000_000_000,
+                300,
+                100,
+            )
+            .unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].game_id, 3001);
+        assert_eq!(matches[1].game_id, 3002);
+
+        let meta = store
+            .list_player_year_match_meta(
+                "p-1",
+                &[2400, 3270],
+                1_749_000_000_000,
+                1_760_000_000_000,
+                300,
+                100,
+            )
+            .unwrap();
+        assert_eq!(meta.len(), 2);
+        // Ordered chronological ASC by game_creation_ms (so existing_meta.first() yields earliest_ms)
+        assert_eq!(meta[0], (3001, 1_750_000_000_000, true));
+        assert_eq!(meta[1], (3002, 1_750_000_010_000, false));
+
+        // Verify EXPLAIN QUERY PLAN uses idx_mp_puuid_time without TEMP B-TREE for empty-queue range & latest platform ID
+        let conn = store.conn.lock().unwrap();
+        let mut explain = conn
+            .prepare(
+                r#"
+                EXPLAIN QUERY PLAN
+                SELECT m.match_json
+                FROM match_participants mp
+                INNER JOIN matches m ON m.game_id = mp.game_id
+                WHERE mp.puuid = ?1
+                  AND mp.game_creation_ms >= ?2
+                  AND mp.game_creation_ms < ?3
+                  AND mp.game_duration_sec >= ?4
+                ORDER BY mp.game_creation_ms DESC
+                LIMIT ?5
+                "#,
+            )
+            .unwrap();
+        let details: Vec<String> = explain
+            .query_map(
+                params!["p-1", 1_749_000_000_000i64, 1_760_000_000_000i64, 300i64, 100i64],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .flatten()
+            .collect();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("idx_mp_puuid_time"),
+            "expected idx_mp_puuid_time in plan: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "unexpected TEMP B-TREE in plan: {joined}"
+        );
     }
 }
