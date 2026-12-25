@@ -6,7 +6,7 @@ use crate::lcu::matches::{
     resolve_known_player_sgp_host_async,
 };
 use crate::lcu::{now_ms, LcuCredentials};
-use crate::scoring::{score_match_participants, REMAKE_DURATION_SEC};
+use crate::scoring::{score_match_participants, SingleMatchScore, REMAKE_DURATION_SEC};
 use crate::sources::ddragon::{base_item_id, DDragonCatalog};
 use crate::sources::hex101::HexDataSnapshot;
 use crate::storage::{
@@ -273,6 +273,7 @@ pub struct AnnualOverview {
     pub max_win_streak: usize,
     pub date_range: String,
     pub avg_score: Option<f64>,
+    pub avg_kp: Option<f64>,
     pub low_sample: bool,
 }
 
@@ -372,6 +373,34 @@ pub struct AnnualItemUsage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AnnualPlaystyleSpotlight {
+    pub mode: String,   // "dmg" | "hs" | "tank"
+    pub accent: String, // "gold" | "emerald" | "sky"
+    pub games: usize,
+    pub sample_games: usize,
+    pub win_rate: f64,
+    pub title_suffix: String,
+    pub metric_label: String,
+    pub compare_badge: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnualRoleStat {
+    pub role: String,
+    pub games: usize,
+    pub share_pct: f64,
+    pub win_rate: f64,
+    pub avg_score: f64,
+    pub avg_kp: f64,
+    pub primary_metric_text: String,
+    pub top_champs: Vec<String>,
+    pub tag: Option<String>,
+    pub tag_tone: Option<String>, // "emerald" | "gold" | "rose"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AnnualPlaystyleSection {
     pub persona_title: String,
     pub persona_subtitle: String,
@@ -380,6 +409,8 @@ pub struct AnnualPlaystyleSection {
     pub rel_dmg_pct: i32,
     pub rel_tank_pct: i32,
     pub rel_death_pct: i32,
+    pub spotlight: AnnualPlaystyleSpotlight,
+    pub roles: Vec<AnnualRoleStat>,
     pub top_items: Vec<AnnualItemUsage>,
 }
 
@@ -427,6 +458,7 @@ pub struct AnnualHighlightsSection {
     pub max_dmg: Option<SingleMatchRecord>,
     pub max_tank: Option<SingleMatchRecord>,
     pub max_assists: Option<SingleMatchRecord>,
+    pub max_ally_hs: Option<SingleMatchRecord>,
     pub max_turret: Option<SingleMatchRecord>,
 }
 
@@ -1168,7 +1200,11 @@ fn champ_brief(cid: i64, catalog: &DDragonCatalog) -> AnnualChampBrief {
     }
 }
 
-fn score_self_v3(m: &NormalizedMatch, puuid: &str, catalog: &DDragonCatalog) -> Option<f64> {
+fn score_self_v3(
+    m: &NormalizedMatch,
+    puuid: &str,
+    catalog: &DDragonCatalog,
+) -> Option<SingleMatchScore> {
     if m.participants.is_empty() || m.game_duration_sec < REMAKE_DURATION_SEC {
         return None;
     }
@@ -1178,7 +1214,119 @@ fn score_self_v3(m: &NormalizedMatch, puuid: &str, catalog: &DDragonCatalog) -> 
         .iter()
         .zip(scored)
         .find(|(p, _)| p.puuid == puuid)
-        .and_then(|(_, sc)| sc.map(|s| s.final_score))
+        .and_then(|(_, sc)| sc)
+}
+
+fn fmt_wan_or_int(v: f64) -> String {
+    if !v.is_finite() || v <= 0.0 {
+        "0".to_string()
+    } else if v >= 10_000.0 {
+        format!("{:.2} 万", v / 10_000.0)
+    } else {
+        format!("{}", v.round() as u64)
+    }
+}
+
+#[derive(Default)]
+struct RoleAgg {
+    games: usize,
+    wins: usize,
+    score_sum: f64,
+    kp_sum: f64,
+    dmg_sum: f64,
+    tank_sum: f64,
+    hs_sum: f64,
+    hs_present_games: usize,
+    assists_sum: u64,
+    champs: HashMap<String, usize>,
+}
+
+const HIGHLIGHT_MIN_ALLY_HS: f64 = 8_000.0;
+
+struct SpotlightInput<'a> {
+    total_games: usize,
+    hs_sample_games: usize,
+    dmg_top_games: usize,
+    dmg_top_wins: usize,
+    tank_top_games: usize,
+    tank_top_wins: usize,
+    hs_top_games: usize,
+    hs_top_wins: usize,
+    top_role: Option<&'a str>,
+    persona_title: &'a str,
+}
+
+fn select_playstyle_spotlight(s: &SpotlightInput<'_>) -> AnnualPlaystyleSpotlight {
+    let wr_of = |w: usize, g: usize| -> f64 {
+        if g == 0 {
+            0.0
+        } else {
+            round1((w as f64 / g as f64) * 100.0)
+        }
+    };
+    let min_gate = if s.total_games >= 20 { 5 } else { 2 };
+
+    let enchanter_led = s.hs_top_games >= min_gate
+        && (((s.top_role == Some("软辅功能") || s.persona_title == "团队奶盾后勤官")
+            && s.hs_top_games * 2 >= s.tank_top_games
+            && s.hs_top_games * 2 >= s.dmg_top_games)
+            || (s.hs_top_games > s.dmg_top_games && s.hs_top_games >= s.tank_top_games));
+    if enchanter_led {
+        let compare_badge = if s.dmg_top_games == 0 {
+            Some("团队核心奶盾".to_string())
+        } else if s.hs_top_games > s.dmg_top_games {
+            Some(format!("多于伤害第一 {} 场", s.dmg_top_games))
+        } else {
+            None
+        };
+        return AnnualPlaystyleSpotlight {
+            mode: "hs".to_string(),
+            accent: "emerald".to_string(),
+            games: s.hs_top_games,
+            sample_games: s.hs_sample_games.max(s.hs_top_games),
+            win_rate: wr_of(s.hs_top_wins, s.hs_top_games),
+            title_suffix: "全队奶盾第一".to_string(),
+            metric_label: "你当主奶盾时".to_string(),
+            compare_badge,
+        };
+    }
+
+    let frontline_led = s.tank_top_games >= min_gate
+        && s.tank_top_games >= s.dmg_top_games
+        && (s.top_role == Some("前排开团")
+            || s.persona_title == "不死钢铁城墙"
+            || s.persona_title == "前排冲锋永动机"
+            || s.dmg_top_games == 0);
+    if frontline_led {
+        let compare_badge = if s.dmg_top_games == 0 {
+            Some("团队铁壁前排".to_string())
+        } else if s.tank_top_games > s.dmg_top_games {
+            Some(format!("多于伤害第一 {} 场", s.dmg_top_games))
+        } else {
+            None
+        };
+        return AnnualPlaystyleSpotlight {
+            mode: "tank".to_string(),
+            accent: "sky".to_string(),
+            games: s.tank_top_games,
+            sample_games: s.total_games,
+            win_rate: wr_of(s.tank_top_wins, s.tank_top_games),
+            title_suffix: "承伤全队第一".to_string(),
+            metric_label: "你扛最高承伤时".to_string(),
+            compare_badge,
+        };
+    }
+
+    AnnualPlaystyleSpotlight {
+        mode: "dmg".to_string(),
+        accent: "gold".to_string(),
+        games: s.dmg_top_games,
+        sample_games: s.total_games,
+        win_rate: wr_of(s.dmg_top_wins, s.dmg_top_games),
+        title_suffix: "伤害全队第一".to_string(),
+        metric_label: "你打主输出时".to_string(),
+        compare_badge: None,
+    }
 }
 
 fn mmr_to_tier_label_and_step(score: i32) -> (&'static str, usize) {
@@ -1291,8 +1439,12 @@ pub fn aggregate_annual_report_from_matches(
     let mut game_name = fallback_game_name.to_string();
     let mut tag_line = fallback_tag_line.to_string();
 
-    let mut valid_entries: Vec<(&NormalizedMatch, &NormalizedParticipant, CstDateTime, Option<f64>)> =
-        Vec::with_capacity(matches.len());
+    let mut valid_entries: Vec<(
+        &NormalizedMatch,
+        &NormalizedParticipant,
+        CstDateTime,
+        Option<SingleMatchScore>,
+    )> = Vec::with_capacity(matches.len());
 
     for m in matches {
         if m.game_duration_sec < REMAKE_DURATION_SEC {
@@ -1366,6 +1518,8 @@ pub fn aggregate_annual_report_from_matches(
     let mut double = 0u32;
     let mut all_score_sum = 0.0f64;
     let mut all_score_cnt = 0usize;
+    let mut all_kp_sum = 0.0f64;
+    let mut all_kp_cnt = 0usize;
 
     // Lobby MMR anchors
     let mut lobby_scores: Vec<f64> = Vec::new();
@@ -1381,6 +1535,11 @@ pub fn aggregate_annual_report_from_matches(
     // Playstyle & Deviations & Duration
     let mut dmg_top_games = 0usize;
     let mut dmg_top_wins = 0usize;
+    let mut tank_top_games = 0usize;
+    let mut tank_top_wins = 0usize;
+    let mut hs_top_games = 0usize;
+    let mut hs_top_wins = 0usize;
+    let mut role_map: HashMap<String, RoleAgg> = HashMap::new();
     let mut rel_dmg_sum = 0.0f64;
     let mut rel_dmg_cnt = 0usize;
     let mut rel_tank_sum = 0.0f64;
@@ -1396,7 +1555,10 @@ pub fn aggregate_annual_report_from_matches(
     let mut turret_share_sum = 0.0f64;
     let mut turret_share_cnt = 0usize;
     let mut ally_heal_shield_sum = 0.0f64;
+    let mut ally_hs_present_games = 0usize;
     let mut ally_hs_ge2k_games = 0usize;
+    let mut ally_hs_ge10k_games = 0usize;
+    let mut ally_hs_ge15k_games = 0usize;
 
     // Quirks (analytics.rs + tags.rs unified rules)
     let mut gw_needed = 0usize;
@@ -1418,6 +1580,7 @@ pub fn aggregate_annual_report_from_matches(
     let mut max_dmg: Option<(f64, String, String)> = None;
     let mut max_tank: Option<(f64, String, String)> = None;
     let mut max_assists: Option<(u32, String, String)> = None;
+    let mut max_ally_hs: Option<(f64, String, String)> = None;
     let mut max_turret: Option<(f64, String, String)> = None;
 
     // Clutch & Mechanics (SGP Extended)
@@ -1449,7 +1612,11 @@ pub fn aggregate_annual_report_from_matches(
     let mut enemy_player_map: HashMap<String, EnemyPlayerAgg> = HashMap::new();
     let mut enemy_champ_map: HashMap<i64, (usize, usize)> = HashMap::new();
 
-    for &(m, me, dt, sc) in &valid_entries {
+    for (m, me, dt, sc_obj) in &valid_entries {
+        let m = *m;
+        let me = *me;
+        let dt = *dt;
+        let sc = sc_obj.as_ref().map(|s| s.final_score);
         // Streak
         if me.win {
             cur_w += 1;
@@ -1490,6 +1657,10 @@ pub fn aggregate_annual_report_from_matches(
             m_score_cnt[m_idx] += 1;
             all_score_sum += score_val;
             all_score_cnt += 1;
+        }
+        if let Some(s_obj) = sc_obj.as_ref() {
+            all_kp_sum += s_obj.kill_participation;
+            all_kp_cnt += 1;
         }
 
         let d_entry = daily.entry((dt.month, dt.day)).or_insert((0, 0));
@@ -1607,6 +1778,45 @@ pub fn aggregate_annual_report_from_matches(
                 dmg_top_wins += 1;
             }
         }
+        let max_ally_tank = allies
+            .iter()
+            .map(|a| a.damage_taken)
+            .fold(0.0f64, f64::max);
+        if me.damage_taken >= max_ally_tank && max_ally_tank > 0.0 {
+            tank_top_games += 1;
+            if me.win {
+                tank_top_wins += 1;
+            }
+        }
+        let ally_hs_of = |p: &NormalizedParticipant| {
+            p.heals_on_teammates.unwrap_or(0.0).max(0.0)
+                + p.shielded_on_teammates.unwrap_or(0.0).max(0.0)
+        };
+        let max_ally_hs_team = allies.iter().map(|a| ally_hs_of(a)).fold(0.0f64, f64::max);
+        let ally_hs = ally_hs_of(me);
+        if ally_hs >= 2_000.0 && ally_hs >= max_ally_hs_team {
+            hs_top_games += 1;
+            if me.win {
+                hs_top_wins += 1;
+            }
+        }
+        if let Some(s_obj) = sc_obj.as_ref() {
+            let ra = role_map.entry(s_obj.dominant_role.clone()).or_default();
+            ra.games += 1;
+            if me.win {
+                ra.wins += 1;
+            }
+            ra.score_sum += s_obj.final_score;
+            ra.kp_sum += s_obj.kill_participation;
+            ra.dmg_sum += me.damage_to_champions.max(0.0);
+            ra.tank_sum += me.damage_taken.max(0.0);
+            ra.hs_sum += ally_hs;
+            if me.heals_on_teammates.is_some() || me.shielded_on_teammates.is_some() {
+                ra.hs_present_games += 1;
+            }
+            ra.assists_sum += me.assists as u64;
+            *ra.champs.entry(c_brief.name.clone()).or_insert(0) += 1;
+        }
 
         // Deviations vs lobby average
         let n_parts = m.participants.len().max(1) as f64;
@@ -1642,11 +1852,18 @@ pub fn aggregate_annual_report_from_matches(
             kill_share_sum += me.kills as f64 / team_kills as f64;
             kill_share_cnt += 1;
         }
-        let ally_hs =
-            me.heals_on_teammates.unwrap_or(0.0) + me.shielded_on_teammates.unwrap_or(0.0);
         ally_heal_shield_sum += ally_hs;
+        if me.heals_on_teammates.is_some() || me.shielded_on_teammates.is_some() {
+            ally_hs_present_games += 1;
+        }
         if ally_hs >= 2_000.0 {
             ally_hs_ge2k_games += 1;
+        }
+        if ally_hs >= 10_000.0 {
+            ally_hs_ge10k_games += 1;
+        }
+        if ally_hs >= 15_000.0 {
+            ally_hs_ge15k_games += 1;
         }
 
         // Completed items (gold >= 2000)
@@ -1808,6 +2025,11 @@ pub fn aggregate_annual_report_from_matches(
             .unwrap_or(true)
         {
             max_assists = Some((me.assists, c_brief.name.clone(), date_mmdd.clone()));
+        }
+        if ally_hs >= HIGHLIGHT_MIN_ALLY_HS
+            && max_ally_hs.as_ref().map(|x| ally_hs > x.0).unwrap_or(true)
+        {
+            max_ally_hs = Some((ally_hs, c_brief.name.clone(), date_mmdd.clone()));
         }
         if max_turret
             .as_ref()
@@ -2203,6 +2425,14 @@ pub fn aggregate_annual_report_from_matches(
         0.20
     };
 
+    let enchanter_agg = role_map.get("软辅功能");
+    let enchanter_games = enchanter_agg.map(|r| r.games).unwrap_or(0);
+    let enchanter_wins = enchanter_agg.map(|r| r.wins).unwrap_or(0);
+    let enchanter_hs_sum = enchanter_agg.map(|r| r.hs_sum).unwrap_or(0.0);
+    let enchanter_hs_present_games = enchanter_agg.map(|r| r.hs_present_games).unwrap_or(0);
+    let enchanter_kp_sum = enchanter_agg.map(|r| r.kp_sum).unwrap_or(0.0);
+
+    let hs_denom_all = ally_hs_present_games.max(1) as f64;
     let (persona_title, persona_subtitle) = derive_persona(&PersonaInput {
         total_games: total,
         overall_wr: win_rate,
@@ -2216,12 +2446,108 @@ pub fn aggregate_annual_report_from_matches(
         kill_share,
         penta,
         quadra,
-        avg_ally_heal_shield: ally_heal_shield_sum / total.max(1) as f64,
-        ally_hs_rate: ally_hs_ge2k_games as f64 / total.max(1) as f64,
+        ally_hs_present_games,
+        avg_ally_heal_shield: ally_heal_shield_sum / hs_denom_all,
+        ally_hs_rate: ally_hs_ge2k_games as f64 / hs_denom_all,
+        enchanter_ratio: enchanter_games as f64 / total.max(1) as f64,
         turret_share_avg,
         snowball_games,
         avg_snowballs,
         snowball_rate: snowball_pick_games as f64 / total.max(1) as f64,
+    });
+
+    // P07 Role Breakdown (single source of truth from scoring::aram dominant_role)
+    let mut role_entries: Vec<(String, RoleAgg)> = role_map.into_iter().collect();
+    role_entries.sort_by(|a, b| {
+        b.1.games
+            .cmp(&a.1.games)
+            .then_with(|| b.1.wins.cmp(&a.1.wins))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let top_role_name = role_entries.first().map(|(r, _)| r.clone());
+    let role_total_games: usize = role_entries.iter().map(|(_, ra)| ra.games).sum::<usize>().max(1);
+    const WR_EPS: f64 = 1e-6;
+    let roles: Vec<AnnualRoleStat> = role_entries
+        .into_iter()
+        .filter(|(_, ra)| ra.games >= 1)
+        .map(|(role_name, ra)| {
+            let g_f = ra.games.max(1) as f64;
+            let share_pct = round1((ra.games as f64 / role_total_games as f64) * 100.0);
+            let r_wr = round1((ra.wins as f64 / g_f) * 100.0);
+            let r_sc = round2(ra.score_sum / g_f);
+            let r_kp = round1((ra.kp_sum / g_f) * 100.0);
+            let primary_metric_text = match role_name.as_str() {
+                "软辅功能" => {
+                    if ra.hs_present_games > 0 {
+                        format!(
+                            "场均奶盾 {} · 参团 {:.1}%",
+                            fmt_wan_or_int(ra.hs_sum / ra.hs_present_games as f64),
+                            r_kp
+                        )
+                    } else {
+                        format!(
+                            "参团 {:.1}% · 场均助攻 {:.1}",
+                            r_kp,
+                            ra.assists_sum as f64 / g_f
+                        )
+                    }
+                }
+                "前排开团" | "战士半肉" => format!(
+                    "场均承伤 {} · 参团 {:.1}%",
+                    fmt_wan_or_int(ra.tank_sum / g_f),
+                    r_kp
+                ),
+                _ => format!(
+                    "场均输出 {} · 参团 {:.1}%",
+                    fmt_wan_or_int(ra.dmg_sum / g_f),
+                    r_kp
+                ),
+            };
+            let mut ch_vec: Vec<(String, usize)> = ra.champs.into_iter().collect();
+            ch_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_champs: Vec<String> = ch_vec.into_iter().take(2).map(|(n, _)| n).collect();
+            let can_tag = (ra.games >= 8 && total >= 25) || ra.games >= 12;
+            let (tag, tag_tone) = if !can_tag {
+                (None, None)
+            } else if r_wr + WR_EPS >= win_rate + 6.0 && r_wr + WR_EPS >= 56.0 {
+                (Some("高胜率".to_string()), Some("gold".to_string()))
+            } else if (role_name == "软辅功能"
+                && r_wr + WR_EPS >= win_rate + 2.0
+                && r_wr + WR_EPS >= 52.0)
+                || (r_wr + WR_EPS >= win_rate + 3.0 && r_wr + WR_EPS >= 54.0)
+            {
+                (Some("上分密码".to_string()), Some("emerald".to_string()))
+            } else if r_wr - WR_EPS <= win_rate - 6.0 && r_wr - WR_EPS <= 45.0 {
+                (Some("短板".to_string()), Some("rose".to_string()))
+            } else {
+                (None, None)
+            };
+            AnnualRoleStat {
+                role: role_name,
+                games: ra.games,
+                share_pct,
+                win_rate: r_wr,
+                avg_score: r_sc,
+                avg_kp: r_kp,
+                primary_metric_text,
+                top_champs,
+                tag,
+                tag_tone,
+            }
+        })
+        .collect();
+
+    let spotlight = select_playstyle_spotlight(&SpotlightInput {
+        total_games: total,
+        hs_sample_games: ally_hs_present_games,
+        dmg_top_games,
+        dmg_top_wins,
+        tank_top_games,
+        tank_top_wins,
+        hs_top_games,
+        hs_top_wins,
+        top_role: top_role_name.as_deref(),
+        persona_title: &persona_title,
     });
 
     let mut top_items_raw: Vec<(u32, usize, usize)> =
@@ -2242,7 +2568,7 @@ pub fn aggregate_annual_report_from_matches(
         })
         .collect();
 
-    // P08 Quirk Dossier (7-rule empirically calibrated Top 3 + dynamic stamp)
+    // P08 Quirk Dossier (8-rule empirically calibrated Top 3 + dynamic stamp)
     let quirks = build_quirks_dossier(&QuirksInput {
         total_games: total,
         overall_wr: win_rate,
@@ -2264,6 +2590,14 @@ pub fn aggregate_annual_report_from_matches(
         avg_snowballs,
         late_night_games,
         late_night_wins,
+        ally_hs_present_games,
+        hs_ge10k_games: ally_hs_ge10k_games,
+        hs_ge15k_games: ally_hs_ge15k_games,
+        enchanter_games,
+        enchanter_wins,
+        enchanter_hs_sum,
+        enchanter_hs_present_games,
+        enchanter_kp_sum,
     });
 
     // P12 Social Bonds
@@ -2405,6 +2739,11 @@ pub fn aggregate_annual_report_from_matches(
             } else {
                 None
             },
+            avg_kp: if all_kp_cnt > 0 {
+                Some(round1((all_kp_sum / all_kp_cnt as f64) * 100.0))
+            } else {
+                None
+            },
             low_sample: total < 15,
         },
         rhythm: AnnualRhythmSection {
@@ -2457,10 +2796,16 @@ pub fn aggregate_annual_report_from_matches(
             persona_title,
             persona_subtitle,
             dmg_top_games,
-            dmg_top_wr: round1((dmg_top_wins as f64 / dmg_top_games.max(1) as f64) * 100.0),
+            dmg_top_wr: if dmg_top_games > 0 {
+                round1((dmg_top_wins as f64 / dmg_top_games as f64) * 100.0)
+            } else {
+                0.0
+            },
             rel_dmg_pct,
             rel_tank_pct,
             rel_death_pct,
+            spotlight,
+            roles,
             top_items,
         },
         quirks,
@@ -2487,6 +2832,12 @@ pub fn aggregate_annual_report_from_matches(
             max_assists: max_assists.map(|(v, c, d)| SingleMatchRecord {
                 value: v as f64,
                 display_value: format!("{v} 次"),
+                champ_name: c,
+                date: d,
+            }),
+            max_ally_hs: max_ally_hs.map(|(v, c, d)| SingleMatchRecord {
+                value: v,
+                display_value: format!("{:.2} 万", v / 10_000.0),
                 champ_name: c,
                 date: d,
             }),
@@ -2560,8 +2911,10 @@ struct PersonaInput {
     kill_share: f64,
     penta: u32,
     quadra: u32,
+    ally_hs_present_games: usize,
     avg_ally_heal_shield: f64,
     ally_hs_rate: f64,
+    enchanter_ratio: f64,
     turret_share_avg: f64,
     snowball_games: usize,
     avg_snowballs: f64,
@@ -2628,9 +2981,17 @@ fn derive_persona(p: &PersonaInput) -> (String, String) {
         cands.push(("幕后控场大师", s));
     }
     // 9. 团队奶盾后勤官 (requires BOTH high mean AND consistent support frequency to avoid outlier skew)
-    if p.total_games >= 10 && p.avg_ally_heal_shield >= 2_400.0 && p.ally_hs_rate >= 0.22 {
-        let s = 0.55 * norm(p.avg_ally_heal_shield, 2_400.0, 4_200.0)
-            + 0.45 * norm(p.ally_hs_rate, 0.22, 0.36);
+    if p.ally_hs_present_games >= 10
+        && p.avg_ally_heal_shield >= 2_400.0
+        && p.ally_hs_rate >= 0.22
+    {
+        // Enchanter mains naturally carry high KDA & low deaths as a side-effect of the role;
+        // give genuine high-share enchanters a proportional identity bonus so 精致保命艺术家 doesn't overshadow them.
+        let role_bonus = ((p.enchanter_ratio - 0.25).max(0.0) * 2.2).min(0.45);
+        let s = (0.55 * norm(p.avg_ally_heal_shield, 2_400.0, 4_200.0)
+            + 0.45 * norm(p.ally_hs_rate, 0.22, 0.36)
+            + role_bonus)
+            .min(2.5);
         cands.push(("团队奶盾后勤官", s));
     }
     // 10. 精致保命艺术家 (low deaths + silky KDA)
@@ -2719,11 +3080,17 @@ fn derive_persona(p: &PersonaInput) -> (String, String) {
             "控制时长高出同场 +{}%（年度 KDA {:.2}），用连环控制把对面按在原地打。",
             p.rel_cc, p.kda
         ),
-        "团队奶盾后勤官" => format!(
-            "场均给队友提供 {:.0} 点治疗与护盾，{:.0}% 的对局奶盾 ≥2,000，队友续命全靠你兜底。",
-            p.avg_ally_heal_shield,
-            p.ally_hs_rate * 100.0
-        ),
+        "团队奶盾后勤官" => {
+            let hs_txt = if p.avg_ally_heal_shield >= 10_000.0 {
+                format!("{}治疗与护盾", fmt_wan_or_int(p.avg_ally_heal_shield))
+            } else {
+                format!("{} 点治疗与护盾", fmt_wan_or_int(p.avg_ally_heal_shield))
+            };
+            format!(
+                "全对局场均给队友提供 {hs_txt}，{:.0}% 的对局奶盾 ≥2,000，队友续命全靠你兜底。",
+                p.ally_hs_rate * 100.0
+            )
+        }
         "精致保命艺术家" => format!(
             "阵亡比同场少 {}%，年度 KDA 高达 {:.2}，懂得拉扯与止损，绝不白给一个多余人头。",
             -p.rel_death, p.kda
@@ -2769,6 +3136,14 @@ struct QuirksInput {
     avg_snowballs: f64,
     late_night_games: usize,
     late_night_wins: usize,
+    ally_hs_present_games: usize,
+    hs_ge10k_games: usize,
+    hs_ge15k_games: usize,
+    enchanter_games: usize,
+    enchanter_wins: usize,
+    enchanter_hs_sum: f64,
+    enchanter_hs_present_games: usize,
+    enchanter_kp_sum: f64,
 }
 
 struct QuirkCandidate {
@@ -2781,6 +3156,7 @@ struct QuirkCandidate {
 fn build_quirks_dossier(q: &QuirksInput) -> AnnualQuirksSection {
     let mut cands: Vec<QuirkCandidate> = Vec::new();
     let total_f = q.total_games.max(1) as f64;
+    let ench_ratio = q.enchanter_games as f64 / total_f;
 
     // 1. Grievous Wounds (conscientious vs pure-DPS faith)
     if q.gw_needed >= 5 {
@@ -2804,7 +3180,11 @@ fn build_quirks_dossier(q: &QuirksInput) -> AnnualQuirksSection {
                     ),
                 },
             });
-        } else if q.gw_zero_team >= 4 && zero_ratio >= 0.48 && me_buy_ratio <= 0.15 {
+        } else if q.gw_zero_team >= 4
+            && zero_ratio >= 0.48
+            && me_buy_ratio <= 0.15
+            && ench_ratio < 0.35
+        {
             let copy = if zero_wr >= q.overall_wr {
                 if q.gw_me_bought == 0 {
                     format!(
@@ -2859,7 +3239,7 @@ fn build_quirks_dossier(q: &QuirksInput) -> AnnualQuirksSection {
                 entry: QuirkDossierEntry {
                     badge: "直面厚盾的勇者".to_string(),
                     tone: "gold".to_string(),
-                    stat_text: format!("全年仅购 {} 次巨蛇之牙", q.shield_me_bought),
+                    stat_text: format!("{} / {} 场全队 0 破盾", q.shield_zero_team, q.shield_needed),
                     copy: format!(
                         "面对 {} 场敌方狂套 1.5 万+ 队友护盾的对局，有 {} 场全队 0 破盾，主打“护盾面前众生平等，一拳一拳纯手工砸穿”。",
                         q.shield_needed, q.shield_zero_team
@@ -3023,6 +3403,68 @@ fn build_quirks_dossier(q: &QuirksInput) -> AnnualQuirksSection {
         });
     }
 
+    // 8. Walking Fountain (团战移动泉水 — calibrated dual-gate for true enchanter / high-HS players)
+    let hs_sample_f = q.ally_hs_present_games.max(1) as f64;
+    let hs15_ratio = q.hs_ge15k_games as f64 / hs_sample_f;
+    if q.total_games >= 15
+        && ((q.hs_ge15k_games >= 8 && hs15_ratio >= 0.05)
+            || (q.enchanter_games >= 10 && ench_ratio >= 0.22 && q.hs_ge10k_games >= 6))
+    {
+        let stat_text = if q.hs_ge15k_games >= 8 {
+            format!("{} 场奶盾 1.5 万+", q.hs_ge15k_games)
+        } else {
+            format!("{} 场奶盾破万", q.hs_ge10k_games)
+        };
+        let copy = if q.enchanter_games >= 3 {
+            let ench_wr = round1((q.enchanter_wins as f64 / q.enchanter_games as f64) * 100.0);
+            let ench_kp = round1((q.enchanter_kp_sum / q.enchanter_games as f64) * 100.0);
+            if q.enchanter_hs_present_games > 0 {
+                let ench_hs = fmt_wan_or_int(
+                    q.enchanter_hs_sum / q.enchanter_hs_present_games as f64,
+                );
+                if q.hs_ge15k_games >= 5 {
+                    format!(
+                        "全年 {} 场单局队友奶盾破万、{} 场突破 1.5 万；{} 场软辅局场均奶盾 {}、参团率 {:.1}%（胜率 {ench_wr}%）。",
+                        q.hs_ge10k_games, q.hs_ge15k_games, q.enchanter_games, ench_hs, ench_kp
+                    )
+                } else {
+                    format!(
+                        "全年 {} 场单局队友奶盾破万；{} 场软辅局场均奶盾 {}、参团率 {:.1}%（胜率 {ench_wr}%）。",
+                        q.hs_ge10k_games, q.enchanter_games, ench_hs, ench_kp
+                    )
+                }
+            } else if q.hs_ge15k_games >= 5 {
+                format!(
+                    "全年 {} 场单局队友奶盾破万、{} 场突破 1.5 万；{} 场软辅局参团率 {:.1}%（胜率 {ench_wr}%）。",
+                    q.hs_ge10k_games, q.hs_ge15k_games, q.enchanter_games, ench_kp
+                )
+            } else {
+                format!(
+                    "全年 {} 场单局队友奶盾破万；{} 场软辅局参团率 {:.1}%（胜率 {ench_wr}%）。",
+                    q.hs_ge10k_games, q.enchanter_games, ench_kp
+                )
+            }
+        } else {
+            format!(
+                "全年 {} 场单局给队友提供破万奶盾、{} 场突破 1.5 万，团战续命全靠你兜底。",
+                q.hs_ge10k_games, q.hs_ge15k_games
+            )
+        };
+        cands.push(QuirkCandidate {
+            score: 0.84
+                + ((hs15_ratio - 0.05).max(0.0) * 3.8).min(0.45)
+                + ((ench_ratio - 0.10).max(0.0) * 0.8).min(0.25),
+            stamp: "团战移动泉水",
+            headline: "队友残血别慌\n你的奶盾永远在路上",
+            entry: QuirkDossierEntry {
+                badge: "移动泉水".to_string(),
+                tone: "emerald".to_string(),
+                stat_text,
+                copy,
+            },
+        });
+    }
+
     cands.sort_by(|a, b| b.score.total_cmp(&a.score));
     let (stamp, headline) = cands
         .first()
@@ -3063,6 +3505,7 @@ fn empty_annual_report(
             max_win_streak: 0,
             date_range: format!("{year}.01.01 – {year}.12.31"),
             avg_score: None,
+            avg_kp: None,
             low_sample: true,
         },
         rhythm: AnnualRhythmSection {
@@ -3127,6 +3570,17 @@ fn empty_annual_report(
             rel_dmg_pct: 0,
             rel_tank_pct: 0,
             rel_death_pct: 0,
+            spotlight: AnnualPlaystyleSpotlight {
+                mode: "dmg".to_string(),
+                accent: "gold".to_string(),
+                games: 0,
+                sample_games: 0,
+                win_rate: 0.0,
+                title_suffix: "伤害全队第一".to_string(),
+                metric_label: "你打主输出时".to_string(),
+                compare_badge: None,
+            },
+            roles: Vec::new(),
             top_items: Vec::new(),
         },
         quirks: AnnualQuirksSection {
@@ -3140,6 +3594,7 @@ fn empty_annual_report(
             max_dmg: None,
             max_tank: None,
             max_assists: None,
+            max_ally_hs: None,
             max_turret: None,
         },
         clutch: AnnualClutchSection {
@@ -3649,8 +4104,10 @@ mod tests {
             kill_share: 0.20,
             penta: 0,
             quadra: 1,
+            ally_hs_present_games: 120,
             avg_ally_heal_shield: 600.0,
             ally_hs_rate: 0.05,
+            enchanter_ratio: 0.05,
             turret_share_avg: 0.20,
             snowball_games: 40,
             avg_snowballs: 4.0,
@@ -3681,11 +4138,43 @@ mod tests {
         let (t_sup, sub_sup) = derive_persona(&PersonaInput {
             avg_ally_heal_shield: 3_600.0,
             ally_hs_rate: 0.30,
+            enchanter_ratio: 0.35,
             rel_dmg: -12,
             ..base
         });
         assert_eq!(t_sup, "团队奶盾后勤官");
+        assert!(sub_sup.contains("全对局场均"));
         assert!(sub_sup.contains("治疗与护盾"));
+
+        // Enchanter with naturally low deaths & high KDA still wins 团队奶盾后勤官 over 精致保命艺术家
+        let (t_sup_kda, _) = derive_persona(&PersonaInput {
+            avg_ally_heal_shield: 4_500.0,
+            ally_hs_rate: 0.35,
+            enchanter_ratio: 0.42,
+            rel_death: -18,
+            kda: 5.0,
+            ..base
+        });
+        assert_eq!(t_sup_kda, "团队奶盾后勤官");
+
+        // Pure enchanter with >= 10k overall avg HS formats cleanly in 万 units
+        let (t_sup_wan, sub_sup_wan) = derive_persona(&PersonaInput {
+            avg_ally_heal_shield: 14_250.0,
+            ally_hs_rate: 0.65,
+            enchanter_ratio: 0.70,
+            ..base
+        });
+        assert_eq!(t_sup_wan, "团队奶盾后勤官");
+        assert!(sub_sup_wan.contains("1.43 万治疗与护盾"));
+
+        // Insufficient SGP HS sample (<10 present games) must not trigger 团队奶盾后勤官
+        let (t_low_sgp, _) = derive_persona(&PersonaInput {
+            ally_hs_present_games: 4,
+            avg_ally_heal_shield: 5_000.0,
+            ally_hs_rate: 0.50,
+            ..base
+        });
+        assert_ne!(t_low_sgp, "团队奶盾后勤官");
 
         // Outlier-skewed ranged player (avg 2501 from rare Soraka games, only 18.8% freq)
         // must NOT be misclassified as 团队奶盾后勤官; low deaths + high KDA wins 精致保命艺术家
@@ -3756,6 +4245,14 @@ mod tests {
             avg_snowballs: 8.2,
             late_night_games: 8,
             late_night_wins: 4,
+            ally_hs_present_games: 100,
+            hs_ge10k_games: 1,
+            hs_ge15k_games: 0,
+            enchanter_games: 2,
+            enchanter_wins: 1,
+            enchanter_hs_sum: 20_000.0,
+            enchanter_hs_present_games: 2,
+            enchanter_kp_sum: 1.6,
         };
 
         // Median player with no extreme quirks falls back cleanly with 0 false positives
@@ -3795,6 +4292,223 @@ mod tests {
         assert_eq!(q_zero_gw.entries[0].badge, "高额伤害信仰者");
         assert!(!q_zero_gw.entries[0].copy.contains("逆风救火"));
         assert!(q_zero_gw.entries[0].copy.contains("1 件未出"));
+
+        // Enchanter walking fountain quirk triggers cleanly for high-HS support players
+        let q_ench = build_quirks_dossier(&QuirksInput {
+            total_games: 54,
+            hs_ge10k_games: 18,
+            hs_ge15k_games: 12,
+            enchanter_games: 24,
+            enchanter_wins: 14,
+            enchanter_hs_sum: 420_000.0,
+            enchanter_hs_present_games: 20,
+            enchanter_kp_sum: 19.8,
+            ..base
+        });
+        assert_eq!(q_ench.stamp, "团战移动泉水");
+        assert_eq!(q_ench.entries[0].badge, "移动泉水");
+        assert!(q_ench.entries[0].copy.contains("24 场软辅局"));
+        // Average HS uses hs_present_games (420_000 / 20 = 2.10 万), matching P07 role breakdown
+        assert!(q_ench.entries[0].copy.contains("2.10 万"));
+
+        // High-HS non-enchanter edge case (enchanter_games == 0) must not divide by zero
+        let q_hs_no_ench = build_quirks_dossier(&QuirksInput {
+            total_games: 100,
+            hs_ge10k_games: 12,
+            hs_ge15k_games: 9,
+            enchanter_games: 0,
+            enchanter_wins: 0,
+            enchanter_hs_sum: 0.0,
+            enchanter_hs_present_games: 0,
+            enchanter_kp_sum: 0.0,
+            ..base
+        });
+        assert!(q_hs_no_ench.entries.iter().any(|e| e.badge == "移动泉水"));
+        assert!(!q_hs_no_ench.entries[0].copy.contains("NaN"));
+
+        // Pure LCU enchanter rows (enchanter_hs_present_games == 0) must not emit fake "场均奶盾 0"
+        let q_lcu_ench = build_quirks_dossier(&QuirksInput {
+            total_games: 100,
+            hs_ge10k_games: 12,
+            hs_ge15k_games: 9,
+            enchanter_games: 5,
+            enchanter_wins: 3,
+            enchanter_hs_sum: 0.0,
+            enchanter_hs_present_games: 0,
+            enchanter_kp_sum: 4.1,
+            ..base
+        });
+        let fountain = q_lcu_ench
+            .entries
+            .iter()
+            .find(|e| e.badge == "移动泉水")
+            .expect("expected 移动泉水 quirk");
+        assert!(!fountain.copy.contains("场均奶盾 0"));
+        assert!(fountain.copy.contains("5 场软辅局参团率"));
+
+        // Heavy enchanter (>=35% enchanter games) with 0 team GW must not be labeled 纯输出原教旨
+        let q_ench_no_gw = build_quirks_dossier(&QuirksInput {
+            total_games: 60,
+            gw_needed: 10,
+            gw_zero_team: 8,
+            gw_zero_team_wins: 6,
+            gw_me_bought: 0,
+            gw_me_bought_wins: 0,
+            enchanter_games: 25,
+            enchanter_wins: 14,
+            hs_ge10k_games: 14,
+            hs_ge15k_games: 10,
+            ..base
+        });
+        assert!(!q_ench_no_gw.entries.iter().any(|e| e.badge == "高额伤害信仰者"));
+
+        // Serpent's Fang quirk reports team-level 0-shield-break count instead of blaming personal purchases
+        let q_shield = build_quirks_dossier(&QuirksInput {
+            shield_needed: 8,
+            shield_zero_team: 7,
+            shield_me_bought: 0,
+            ..base
+        });
+        let sf = q_shield
+            .entries
+            .iter()
+            .find(|e| e.badge == "直面厚盾的勇者")
+            .expect("expected 直面厚盾的勇者 quirk");
+        assert_eq!(sf.stat_text, "7 / 8 场全队 0 破盾");
+
+        // Mixed SGP/LCU (200 total, 50 SGP, 9 games >=15k HS -> 18% of SGP) still triggers 移动泉水
+        let q_mixed_sgp = build_quirks_dossier(&QuirksInput {
+            total_games: 200,
+            ally_hs_present_games: 50,
+            hs_ge10k_games: 12,
+            hs_ge15k_games: 9,
+            enchanter_games: 6,
+            enchanter_wins: 4,
+            enchanter_hs_sum: 96_000.0,
+            enchanter_hs_present_games: 6,
+            enchanter_kp_sum: 4.8,
+            ..base
+        });
+        assert!(q_mixed_sgp.entries.iter().any(|e| e.badge == "移动泉水"));
+    }
+
+    #[test]
+    fn playstyle_spotlight_adapts_by_role_and_handles_zero_games() {
+        // Pure enchanter with 0 top-damage games -> switches to HS spotlight with non-awkward badge
+        let sp_ench = select_playstyle_spotlight(&SpotlightInput {
+            total_games: 54,
+            hs_sample_games: 54,
+            dmg_top_games: 0,
+            dmg_top_wins: 0,
+            tank_top_games: 2,
+            tank_top_wins: 1,
+            hs_top_games: 26,
+            hs_top_wins: 15,
+            top_role: Some("软辅功能"),
+            persona_title: "团队奶盾后勤官",
+        });
+        assert_eq!(sp_ench.mode, "hs");
+        assert_eq!(sp_ench.games, 26);
+        assert_eq!(sp_ench.sample_games, 54);
+        assert_eq!(sp_ench.compare_badge.as_deref(), Some("团队核心奶盾"));
+
+        // Hybrid player whose HS-top exceeds DMG-top -> highlights HS and compares against DMG-top
+        let sp_hyb = select_playstyle_spotlight(&SpotlightInput {
+            total_games: 607,
+            hs_sample_games: 607,
+            dmg_top_games: 85,
+            dmg_top_wins: 41,
+            tank_top_games: 63,
+            tank_top_wins: 27,
+            hs_top_games: 103,
+            hs_top_wins: 57,
+            top_role: Some("输出位"),
+            persona_title: "精致保命艺术家",
+        });
+        assert_eq!(sp_hyb.mode, "hs");
+        assert_eq!(sp_hyb.compare_badge.as_deref(), Some("多于伤害第一 85 场"));
+        assert_eq!(sp_hyb.win_rate, 55.3);
+
+        // Frontline main -> switches to tank spotlight
+        let sp_tank = select_playstyle_spotlight(&SpotlightInput {
+            total_games: 80,
+            hs_sample_games: 80,
+            dmg_top_games: 8,
+            dmg_top_wins: 4,
+            tank_top_games: 30,
+            tank_top_wins: 17,
+            hs_top_games: 1,
+            hs_top_wins: 1,
+            top_role: Some("前排开团"),
+            persona_title: "不死钢铁城墙",
+        });
+        assert_eq!(sp_tank.mode, "tank");
+        assert_eq!(sp_tank.games, 30);
+
+        // Heavy frontline tank with incidental HS-top games (35 tank vs 6 HS vs 4 DMG) must NOT be hijacked by HS mode
+        let sp_tank_vs_hs = select_playstyle_spotlight(&SpotlightInput {
+            total_games: 80,
+            hs_sample_games: 80,
+            dmg_top_games: 4,
+            dmg_top_wins: 2,
+            tank_top_games: 35,
+            tank_top_wins: 19,
+            hs_top_games: 6,
+            hs_top_wins: 4,
+            top_role: Some("前排开团"),
+            persona_title: "不死钢铁城墙",
+        });
+        assert_eq!(sp_tank_vs_hs.mode, "tank");
+        assert_eq!(sp_tank_vs_hs.games, 35);
+
+        // Mixed LCU/SGP enchanter whose DMG-top far outweighs SGP-only HS-top (18 vs 6) stays dmg
+        let sp_ench_vs_dmg = select_playstyle_spotlight(&SpotlightInput {
+            total_games: 60,
+            hs_sample_games: 20,
+            dmg_top_games: 18,
+            dmg_top_wins: 10,
+            tank_top_games: 3,
+            tank_top_wins: 1,
+            hs_top_games: 6,
+            hs_top_wins: 4,
+            top_role: Some("软辅功能"),
+            persona_title: "团队奶盾后勤官",
+        });
+        assert_eq!(sp_ench_vs_dmg.mode, "dmg");
+        assert_eq!(sp_ench_vs_dmg.games, 18);
+
+        // Low-sample pure enchanter (8 games, 3 HS-top, 0 DMG-top) must still get HS spotlight
+        let sp_low_ench = select_playstyle_spotlight(&SpotlightInput {
+            total_games: 8,
+            hs_sample_games: 8,
+            dmg_top_games: 0,
+            dmg_top_wins: 0,
+            tank_top_games: 0,
+            tank_top_wins: 0,
+            hs_top_games: 3,
+            hs_top_wins: 2,
+            top_role: Some("软辅功能"),
+            persona_title: "海斗乐子发明家",
+        });
+        assert_eq!(sp_low_ench.mode, "hs");
+        assert_eq!(sp_low_ench.games, 3);
+
+        // Low-sample 0-top edge case -> stays dmg with 0.0 win_rate, no NaN
+        let sp_zero = select_playstyle_spotlight(&SpotlightInput {
+            total_games: 5,
+            hs_sample_games: 5,
+            dmg_top_games: 0,
+            dmg_top_wins: 0,
+            tank_top_games: 0,
+            tank_top_wins: 0,
+            hs_top_games: 0,
+            hs_top_wins: 0,
+            top_role: Some("输出位"),
+            persona_title: "海斗乐子发明家",
+        });
+        assert_eq!(sp_zero.mode, "dmg");
+        assert_eq!(sp_zero.games, 0);
+        assert_eq!(sp_zero.win_rate, 0.0);
     }
 
     #[test]

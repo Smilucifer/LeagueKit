@@ -122,6 +122,44 @@ function augRarityCls(level?: string): string {
   return "ar-aug-silver";
 }
 
+function roleBarColor(role: string): string {
+  if (role === "输出位") return "#d99b26";
+  if (role === "刺客收割") return "#7c3aed";
+  if (role === "软辅功能") return "#059669";
+  if (role === "前排开团") return "#0284c7";
+  if (role === "战士半肉") return "#b47b22";
+  return "#64748b";
+}
+
+function spotlightTextCls(accent?: string): string {
+  if (accent === "emerald") return "ar-emerald";
+  if (accent === "sky") return "ar-sky";
+  return "ar-gold";
+}
+
+function spotlightBarBg(accent?: string): string {
+  if (accent === "emerald") return "linear-gradient(90deg, #059669, #34d399)";
+  if (accent === "sky") return "linear-gradient(90deg, #0284c7, #38bdf8)";
+  return "linear-gradient(90deg, #b47b22, #eab308)";
+}
+
+function spotlightPanelCls(mode?: string): string {
+  if (mode === "hs") return "ar-panel-emerald";
+  if (mode === "tank") return "ar-panel-sky";
+  return "";
+}
+
+function roleWrCls(tagTone?: string | null): string {
+  if (tagTone === "emerald" || tagTone === "gold") return "ar-emerald";
+  if (tagTone === "rose") return "ar-rose";
+  return "";
+}
+
+const roleTagMinGames = computed(() => ((report.value?.overview.games ?? 0) >= 25 ? 8 : 12));
+const hasLowSampleRole = computed(() =>
+  (report.value?.playstyle.roles ?? []).some((r) => r.games < roleTagMinGames.value)
+);
+
 function formatSecMinSec(sec: number): { mins: number; secs: string } {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
@@ -557,7 +595,7 @@ onBeforeUnmount(() => {
           >
             <Loader2 v-if="exporting" class="h-3.5 w-3.5 animate-spin" />
             <Download v-else class="h-3.5 w-3.5" />
-            <span>{{ exporting ? exportProgressText : "导出精华长图 (7屏)" }}</span>
+            <span>{{ exporting ? exportProgressText : "导出精华长图 (8屏)" }}</span>
           </button>
 
           <button
@@ -1371,19 +1409,64 @@ onBeforeUnmount(() => {
             <h2 class="ar-h2" style="font-size: 30px">{{ report.playstyle.personaTitle }}</h2>
             <p class="ar-lead">{{ report.playstyle.personaSubtitle }}</p>
 
-            <div class="ar-panel">
-              <div style="font-size: 11.5px; color: var(--ar-text-2); margin-bottom: 10px">
-                {{ report.overview.games }} 场里，有
-                <strong class="ar-num" style="color: var(--ar-text)">{{ report.playstyle.dmgTopGames }}</strong> 场你伤害全队第一
+            <div class="ar-panel" :class="spotlightPanelCls(report.playstyle.spotlight.mode)">
+              <div
+                style="
+                  font-size: 11.5px;
+                  color: var(--ar-text-2);
+                  margin-bottom: 10px;
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  gap: 6px;
+                "
+              >
+                <span>
+                  <template
+                    v-if="
+                      report.playstyle.spotlight.mode === 'hs' &&
+                      report.playstyle.spotlight.sampleGames > 0 &&
+                      report.playstyle.spotlight.sampleGames < report.overview.games
+                    "
+                  >
+                    有奶盾记录的 {{ report.playstyle.spotlight.sampleGames }} 场里
+                  </template>
+                  <template v-else>{{ report.overview.games }} 场里</template>
+                  <strong class="ar-num" style="color: var(--ar-text)">{{ report.playstyle.spotlight.games }}</strong>
+                  场{{ report.playstyle.spotlight.titleSuffix }}
+                </span>
+                <span
+                  v-if="report.playstyle.spotlight.compareBadge"
+                  class="ar-role-pill"
+                  :class="report.playstyle.spotlight.accent"
+                  style="margin-left: 0"
+                >
+                  {{ report.playstyle.spotlight.compareBadge }}
+                </span>
               </div>
               <div style="display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 4px">
-                <span class="ar-muted">你打主输出时</span>
-                <strong class="ar-gold ar-num">{{ report.playstyle.dmgTopWr }}%</strong>
+                <span class="ar-muted">{{ report.playstyle.spotlight.metricLabel }}</span>
+                <strong class="ar-num" :class="spotlightTextCls(report.playstyle.spotlight.accent)">
+                  <template v-if="report.playstyle.spotlight.games > 0">
+                    {{ report.playstyle.spotlight.winRate }}%<template
+                      v-if="Math.round((report.playstyle.spotlight.winRate - report.overview.winRate) * 10) >= 10"
+                    >
+                      (+{{ (report.playstyle.spotlight.winRate - report.overview.winRate).toFixed(1) }}%)
+                    </template>
+                  </template>
+                  <template v-else>暂无单局登顶</template>
+                </strong>
               </div>
               <div style="height: 6px; background: var(--ar-hairline); border-radius: 99px; overflow: hidden; margin-bottom: 10px">
                 <div
-                  style="height: 100%; background: linear-gradient(90deg, #b47b22, #eab308)"
-                  :style="{ width: Math.min(100, report.playstyle.dmgTopWr) + '%' }"
+                  style="height: 100%"
+                  :style="{
+                    background: spotlightBarBg(report.playstyle.spotlight.accent),
+                    width:
+                      (report.playstyle.spotlight.games > 0
+                        ? Math.min(100, report.playstyle.spotlight.winRate)
+                        : 0) + '%',
+                  }"
                 />
               </div>
               <div style="display: flex; justify-content: space-between; font-size: 11.5px; margin-bottom: 4px">
@@ -1398,7 +1481,52 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div class="ar-panel">
+            <div v-if="report.playstyle.roles && report.playstyle.roles.length > 0" class="ar-panel">
+              <div
+                style="
+                  display: flex;
+                  justify-content: space-between;
+                  font-size: 11px;
+                  color: var(--ar-text-3);
+                  margin-bottom: 4px;
+                "
+              >
+                <span>定位真实战绩（v3 引擎同源）</span>
+                <span>胜率 · 均分</span>
+              </div>
+              <div v-for="r in report.playstyle.roles" :key="r.role" class="ar-role-row">
+                <div class="ar-role-top">
+                  <span>
+                    <strong style="color: var(--ar-text)">{{ r.role }}</strong>
+                    <span class="ar-muted ar-num"> {{ r.games }}场 · {{ r.sharePct }}%</span>
+                    <span v-if="r.tag" class="ar-role-pill" :class="r.tagTone || 'gold'">{{ r.tag }}</span>
+                  </span>
+                  <span class="ar-num" style="white-space: nowrap">
+                    <strong :class="roleWrCls(r.tagTone)">{{ r.winRate }}%</strong>
+                    <span class="ar-muted"> · </span>
+                    <strong class="ar-gold">{{ r.avgScore.toFixed(2) }}</strong>
+                  </span>
+                </div>
+                <div class="ar-role-track">
+                  <div
+                    class="ar-role-fill"
+                    :style="{ width: Math.max(2, Math.min(100, r.sharePct)) + '%', background: roleBarColor(r.role) }"
+                  />
+                </div>
+                <div class="ar-role-sub">
+                  <span class="ar-num" style="flex-shrink: 0">{{ r.primaryMetricText }}</span>
+                  <span
+                    style="min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis"
+                  >
+                    {{ r.topChamps.join(" / ") }}
+                  </span>
+                </div>
+              </div>
+              <div v-if="hasLowSampleRole" class="ar-role-footnote">
+                注：不足 {{ roleTagMinGames }} 场的定位仅计入全量分布，不参与胜率标签评定。
+              </div>
+            </div>
+            <div v-else class="ar-panel">
               <div style="font-size: 11px; color: var(--ar-text-3); margin-bottom: 6px">和同场玩家相比（零轴为同场均值）</div>
               <div
                 v-for="row in [
@@ -1547,6 +1675,13 @@ onBeforeUnmount(() => {
                   <span class="ar-list-sub">{{ report.highlights.maxAssists.champName }} · {{ report.highlights.maxAssists.date }}</span>
                 </span>
                 <span class="ar-list-v ar-num">{{ report.highlights.maxAssists.displayValue }}</span>
+              </div>
+              <div v-if="report.highlights.maxAllyHs" class="ar-list-row">
+                <span class="ar-list-k">
+                  单局最高奶盾
+                  <span class="ar-list-sub">{{ report.highlights.maxAllyHs.champName }} · {{ report.highlights.maxAllyHs.date }}</span>
+                </span>
+                <span class="ar-list-v ar-emerald ar-num">{{ report.highlights.maxAllyHs.displayValue }}</span>
               </div>
               <div v-if="report.highlights.maxTurret" class="ar-list-row">
                 <span class="ar-list-k">
@@ -1907,8 +2042,16 @@ onBeforeUnmount(() => {
                   <div class="ar-np-v ar-num">{{ report.overview.kda }}</div>
                 </div>
                 <div>
-                  <div class="ar-np-k">五杀次数</div>
-                  <div class="ar-np-v ar-num">{{ report.overview.penta }}</div>
+                  <div class="ar-np-k">{{ report.overview.penta > 0 ? "五杀次数" : "场均参团率" }}</div>
+                  <div class="ar-np-v ar-num">
+                    {{
+                      report.overview.penta > 0
+                        ? report.overview.penta
+                        : report.overview.avgKp !== null && report.overview.avgKp !== undefined
+                          ? report.overview.avgKp + "%"
+                          : "—"
+                    }}
+                  </div>
                 </div>
                 <div>
                   <div class="ar-np-k">最长连胜</div>

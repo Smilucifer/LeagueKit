@@ -8,6 +8,7 @@ const ESSENCE_SECTION_IDS = new Set([
   "ar-p03",
   "ar-p05",
   "ar-p06",
+  "ar-p07",
   "ar-p08",
   "ar-p10",
   "ar-p13",

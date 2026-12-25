@@ -75,6 +75,7 @@ export interface AnnualOverview {
   maxWinStreak: number;
   dateRange: string;
   avgScore: number | null;
+  avgKp: number | null;
   lowSample: boolean;
 }
 
@@ -156,6 +157,30 @@ export interface AnnualItemUsage {
   winRate: number;
 }
 
+export interface AnnualPlaystyleSpotlight {
+  mode: "dmg" | "hs" | "tank" | string;
+  accent: "gold" | "emerald" | "sky" | string;
+  games: number;
+  sampleGames: number;
+  winRate: number;
+  titleSuffix: string;
+  metricLabel: string;
+  compareBadge: string | null;
+}
+
+export interface AnnualRoleStat {
+  role: string;
+  games: number;
+  sharePct: number;
+  winRate: number;
+  avgScore: number;
+  avgKp: number;
+  primaryMetricText: string;
+  topChamps: string[];
+  tag: string | null;
+  tagTone: "emerald" | "gold" | "rose" | string | null;
+}
+
 export interface AnnualPlaystyleSection {
   personaTitle: string;
   personaSubtitle: string;
@@ -164,6 +189,8 @@ export interface AnnualPlaystyleSection {
   relDmgPct: number;
   relTankPct: number;
   relDeathPct: number;
+  spotlight: AnnualPlaystyleSpotlight;
+  roles: AnnualRoleStat[];
   topItems: AnnualItemUsage[];
 }
 
@@ -201,6 +228,7 @@ export interface AnnualHighlightsSection {
   maxDmg: SingleMatchRecord | null;
   maxTank: SingleMatchRecord | null;
   maxAssists: SingleMatchRecord | null;
+  maxAllyHs: SingleMatchRecord | null;
   maxTurret: SingleMatchRecord | null;
 }
 

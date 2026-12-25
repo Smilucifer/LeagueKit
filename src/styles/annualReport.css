@@ -261,6 +261,16 @@
   border-color: var(--ar-gold-border);
 }
 
+.lk-annual-poster .ar-panel-emerald {
+  background: linear-gradient(180deg, rgba(5, 150, 105, 0.09), var(--ar-card));
+  border-color: rgba(5, 150, 105, 0.3);
+}
+
+.lk-annual-poster .ar-panel-sky {
+  background: linear-gradient(180deg, rgba(2, 132, 199, 0.09), var(--ar-card));
+  border-color: rgba(2, 132, 199, 0.3);
+}
+
 /* Stat List Rows */
 .lk-annual-poster .ar-list {
   margin-top: 16px;
@@ -564,6 +574,86 @@
   bottom: 0;
   background: var(--ar-sky);
   border-radius: 99px 0 0 99px;
+}
+
+.lk-annual-poster .ar-role-row {
+  padding: 7.5px 0;
+  border-bottom: 1px solid var(--ar-hairline);
+}
+
+.lk-annual-poster .ar-role-row:last-child {
+  border-bottom: none;
+  padding-bottom: 1px;
+}
+
+.lk-annual-poster .ar-role-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.lk-annual-poster .ar-role-track {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--ar-hairline);
+  overflow: hidden;
+}
+
+.lk-annual-poster .ar-role-fill {
+  height: 100%;
+  border-radius: 99px;
+}
+
+.lk-annual-poster .ar-role-sub {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--ar-text-3);
+  margin-top: 3px;
+}
+
+.lk-annual-poster .ar-role-pill {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 99px;
+  margin-left: 5px;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
+.lk-annual-poster .ar-role-pill.emerald {
+  background: rgba(5, 150, 105, 0.12);
+  color: var(--ar-emerald);
+}
+
+.lk-annual-poster .ar-role-pill.rose {
+  background: rgba(217, 45, 75, 0.11);
+  color: var(--ar-rose);
+}
+
+.lk-annual-poster .ar-role-pill.gold {
+  background: rgba(184, 134, 42, 0.16);
+  color: var(--ar-gold);
+}
+
+.lk-annual-poster .ar-role-pill.sky {
+  background: rgba(2, 132, 199, 0.12);
+  color: var(--ar-sky);
+}
+
+.lk-annual-poster .ar-role-footnote {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--ar-hairline);
+  font-size: 9.5px;
+  color: var(--ar-text-3);
+  line-height: 1.4;
 }
 
 .lk-annual-poster .ar-items-row {
