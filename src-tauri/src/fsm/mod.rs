@@ -1386,6 +1386,13 @@ fn spawn_augment_ocr_watcher_with_sig(
                     *last_click = Some((Instant::now(), slot_opt));
                 }
                 Some(ocr::CardClickEvent::FlickedAway) => {
+                    // Never overwrite a confirmed slot click within 2s (e.g. player picked card 0
+                    // then immediately left-clicked shop or minimap before the watcher dismissed).
+                    if last_click
+                        .is_some_and(|(t, s)| s.is_some() && t.elapsed() <= Duration::from_secs(2))
+                    {
+                        return;
+                    }
                     // Fast click-and-flick: require a tight <=350ms hover window so hovering a card
                     // earlier and then clicking Reroll/Hide never misattributes a pick.
                     let tight_hover = last_hovered
