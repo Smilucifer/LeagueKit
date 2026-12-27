@@ -119,6 +119,12 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "resources": [
+      "resources/models/ch_PP-OCRv5_rec_mobile.onnx",
+      "resources/models/ppocrv5_dict.txt",
+      "resources/models/ch_PP-OCRv4_rec_mobile.onnx",
+      "resources/models/ppocr_keys_v1.txt"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

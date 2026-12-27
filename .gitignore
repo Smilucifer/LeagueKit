@@ -6,3 +6,6 @@ src-tauri/gen/schemas/
 *.log
 .DS_Store
 Thumbs.db
+src-tauri/resources/models/*.onnx
+src-tauri/resources/models/*.txt
+src-tauri/resources/models/*.tmp

@@ -50,6 +50,18 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache bundled PaddleOCR models
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources/models
+          key: ocr-models-${{ hashFiles('scripts/fetch-ocr-models.ps1') }}
+          restore-keys: |
+            ocr-models-
+
+      - name: Fetch & verify bundled PP-OCRv5 + v4 ONNX models
+        shell: pwsh
+        run: ./scripts/fetch-ocr-models.ps1
+
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
