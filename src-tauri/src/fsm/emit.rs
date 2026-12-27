@@ -200,7 +200,7 @@ impl OverlaySyncTracker {
             self.sync_hide(app, label);
             return false;
         }
-        let target_rect = overlay::compute_overlay_rect(anchor, norm);
+        let target_rect = overlay::compute_overlay_rect_for_label(label, anchor, norm);
         let key = Some((target_rect, layout_ver));
         if self.applied.get(label) == Some(&key) {
             return true;

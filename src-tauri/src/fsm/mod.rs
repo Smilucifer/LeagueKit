@@ -1242,7 +1242,7 @@ pub fn spawn_live_roster_refresh(
 }
 
 /// Launch OCR scan + presence watcher for the 3-choice augment overlay:
-/// - Runs an immediate native WinRT OCR scan on the 3 augment title boxes (or consumes a precomputed
+/// - Runs an immediate PaddleOCR ONNX scan on the 3/4 augment title boxes (or consumes a precomputed
 ///   silent auto-probe hit with 0ms extra delay).
 /// - While >= 2 augment names remain recognized on screen, keeps the overlay open indefinitely
 ///   (no fixed timeout!) and automatically re-emits whenever card IDs change (reroll).
@@ -1356,25 +1356,47 @@ fn spawn_augment_ocr_watcher_with_sig(
         let mut last_had_build: bool = hero_build.is_some();
         let mut scan_idx: usize = 0;
         let mut current_card_count: usize = 3;
-        let mut last_hovered_slot: Option<usize> = None;
+        let mut last_hovered_slot: Option<(Instant, usize)> = None;
         let mut last_card_click: Option<(Instant, Option<usize>)> = None;
+        let mut clean_zero_match_streak: u8 = 0;
         let mut dismissed_by_tracker = false;
 
         fn record_click(
             last_click: &mut Option<(Instant, Option<usize>)>,
-            detail: Option<(usize, bool)>,
+            last_hovered: Option<(Instant, usize)>,
+            ev: Option<ocr::CardClickEvent>,
         ) {
-            if let Some((slot, is_realtime_down)) = detail {
-                // Only attribute concrete slot on realtime press (`0x8000`); latched-only (`0x0001`)
-                // preserves any recent realtime slot (or None) so moved cursors don't poison picked_augments.
-                let slot_opt = if is_realtime_down {
-                    Some(slot)
-                } else {
-                    last_click
-                        .filter(|(t, _)| t.elapsed() <= Duration::from_secs(2))
-                        .and_then(|(_, s)| s)
-                };
-                *last_click = Some((Instant::now(), slot_opt));
+            let recent_hover = last_hovered
+                .filter(|(t, _)| t.elapsed() <= Duration::from_millis(1500))
+                .map(|(_, s)| s);
+            match ev {
+                Some(ocr::CardClickEvent::OnSlot {
+                    slot,
+                    is_realtime_down,
+                }) => {
+                    let slot_opt = if is_realtime_down {
+                        Some(slot)
+                    } else {
+                        last_click
+                            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(2))
+                            .and_then(|(_, s)| s)
+                            .or(recent_hover)
+                            .or(Some(slot))
+                    };
+                    *last_click = Some((Instant::now(), slot_opt));
+                }
+                Some(ocr::CardClickEvent::FlickedAway) => {
+                    // Fast click-and-flick: only treat as a confirmed card pick if the cursor was
+                    // actively hovering a card slot within the last 1.5s.
+                    if let Some(hovered_slot) = recent_hover {
+                        let slot_opt = last_click
+                            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(2))
+                            .and_then(|(_, s)| s)
+                            .or(Some(hovered_slot));
+                        *last_click = Some((Instant::now(), slot_opt));
+                    }
+                }
+                None => {}
             }
         }
 
@@ -1385,13 +1407,21 @@ fn spawn_augment_ocr_watcher_with_sig(
             rect: Option<ScreenRect>,
             card_count: usize,
             last_click: &mut Option<(Instant, Option<usize>)>,
+            last_hovered: &mut Option<(Instant, usize)>,
         ) {
             let prev_ts = last_click.map(|(t, _)| t);
             let steps = (total_ms / 50).max(1);
             let mut post_click_steps = 0u32;
             for _ in 0..steps {
                 if let Some(r) = rect {
-                    record_click(last_click, ocr::detect_card_body_click_detail(r, card_count));
+                    if let Some(slot) = ocr::detect_cursor_card_slot_n(r, card_count) {
+                        *last_hovered = Some((Instant::now(), slot));
+                    }
+                    record_click(
+                        last_click,
+                        *last_hovered,
+                        ocr::detect_card_click_event(r, card_count),
+                    );
                 }
                 let clicked_now = last_click.map(|(t, _)| t) != prev_ts;
                 if clicked_now {
@@ -1413,7 +1443,7 @@ fn spawn_augment_ocr_watcher_with_sig(
             if first_ev.slots.iter().filter(|s| s.matched).count() >= 2 {
                 if let Some(rect) = initial_game_rect.or_else(overlay::find_riot_game_client_rect) {
                     if let Some(slot) = ocr::detect_cursor_card_slot_n(rect, current_card_count) {
-                        last_hovered_slot = Some(slot);
+                        last_hovered_slot = Some((Instant::now(), slot));
                     }
                 }
             }
@@ -1424,7 +1454,14 @@ fn spawn_augment_ocr_watcher_with_sig(
             }
             emit_ocr_result_targeted(&app, &first_ev);
             scan_idx = 1;
-            sleep_sampling_clicks(400, initial_game_rect, current_card_count, &mut last_card_click).await;
+            sleep_sampling_clicks(
+                400,
+                initial_game_rect,
+                current_card_count,
+                &mut last_card_click,
+                &mut last_hovered_slot,
+            )
+            .await;
         }
 
         loop {
@@ -1444,7 +1481,8 @@ fn spawn_augment_ocr_watcher_with_sig(
             if let Some(r) = rect {
                 record_click(
                     &mut last_card_click,
-                    ocr::detect_card_body_click_detail(r, current_card_count),
+                    last_hovered_slot,
+                    ocr::detect_card_click_event(r, current_card_count),
                 );
             }
             let cursor_slot_before_scan =
@@ -1498,13 +1536,20 @@ fn spawn_augment_ocr_watcher_with_sig(
             }
             let Some(mut event) = maybe_event else {
                 // Inner card title pixels are perceptually unchanged while all cards are cleanly matched:
-                // skip PaddleOCR + WinRT bonus OCR + IPC emit (0ms CPU), widening idle cadence to 850ms
+                // skip PaddleOCR title/bonus inference + IPC emit (0ms CPU), widening idle cadence to 850ms
                 // while 50ms click sampling wakes early on any fresh click.
                 if let Some(slot) = cursor_slot_before_scan {
-                    last_hovered_slot = Some(slot);
+                    last_hovered_slot = Some((Instant::now(), slot));
                 }
                 scan_idx += 1;
-                sleep_sampling_clicks(850, rect, current_card_count, &mut last_card_click).await;
+                sleep_sampling_clicks(
+                    850,
+                    rect,
+                    current_card_count,
+                    &mut last_card_click,
+                    &mut last_hovered_slot,
+                )
+                .await;
                 continue;
             };
             if event.card_count == 3 || event.card_count == 4 {
@@ -1514,13 +1559,19 @@ fn spawn_augment_ocr_watcher_with_sig(
             if let Some(r) = rect {
                 record_click(
                     &mut last_card_click,
-                    ocr::detect_card_body_click_detail(r, current_card_count),
+                    last_hovered_slot,
+                    ocr::detect_card_click_event(r, current_card_count),
                 );
             }
 
             // Evaluate watch_tracker on RAW unhealed slots FIRST so a single post-pick background
             // false positive can NEVER be healed into a fake 3-card match that keeps the overlay stuck!
             let raw_matched_count = event.slots.iter().filter(|s| s.matched).count();
+            if raw_matched_count == 0 && !tab_held && ocr::is_riot_game_foreground() {
+                clean_zero_match_streak = clean_zero_match_streak.saturating_add(1);
+            } else if !tab_held {
+                clean_zero_match_streak = 0;
+            }
             if raw_matched_count >= 2 {
                 if next_fp.is_some() {
                     last_strip_fp = next_fp;
@@ -1529,7 +1580,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                     last_strip_sig = next_sig;
                 }
                 if let Some(slot) = cursor_slot_before_scan {
-                    last_hovered_slot = Some(slot);
+                    last_hovered_slot = Some((Instant::now(), slot));
                 }
             }
 
@@ -1564,7 +1615,14 @@ fn spawn_augment_ocr_watcher_with_sig(
                 emit_ocr_result_targeted(&app, &event);
 
                 if !watch_tracker.has_seen_modal {
-                    sleep_sampling_clicks(650, rect, current_card_count, &mut last_card_click).await;
+                    sleep_sampling_clicks(
+                        650,
+                        rect,
+                        current_card_count,
+                        &mut last_card_click,
+                        &mut last_hovered_slot,
+                    )
+                    .await;
                     scan_idx += 1;
                     continue;
                 }
@@ -1597,56 +1655,53 @@ fn spawn_augment_ocr_watcher_with_sig(
             } else {
                 400
             };
-            sleep_sampling_clicks(wait_ms, rect, current_card_count, &mut last_card_click).await;
+            sleep_sampling_clicks(
+                wait_ms,
+                rect,
+                current_card_count,
+                &mut last_card_click,
+                &mut last_hovered_slot,
+            )
+            .await;
         }
 
         // Only clean up if this watcher generation is still the active one
         if state.augments_watch_gen.load(Ordering::SeqCst) == my_gen {
             state.augments_active.store(false, Ordering::SeqCst);
             if watch_tracker.has_seen_modal {
-                let (is_dead_now, game_time_now) = {
-                    let lc = state.live_client.read().await;
-                    (lc.is_dead, lc.game_time)
-                };
-                if !dismissed_by_tracker {
-                    // Abnormal exit (e.g. game minimized or capture error): never advance rounds or poison picked_augments
+                let is_dead_now = state.live_client.read().await.is_dead;
+                let recent_click =
+                    last_card_click.filter(|(t, _)| t.elapsed() <= Duration::from_secs(6));
+                let recent_hover = last_hovered_slot
+                    .filter(|(t, _)| t.elapsed() <= Duration::from_secs(6))
+                    .map(|(_, s)| s);
+                let decision = ocr::resolve_watcher_dismiss(&ocr::WatcherDismissContext {
+                    dismissed_by_tracker,
+                    confirmed_click: recent_click.is_some(),
+                    clicked_slot: recent_click.and_then(|(_, s)| s),
+                    recent_hovered_slot: recent_hover,
+                    clean_zero_match_streak,
+                    riot_foreground: ocr::is_riot_game_foreground(),
+                    last_ids: &watch_tracker.last_ids,
+                });
+                {
                     let mut ad = state.auto_detect.write().await;
-                    ad.on_unconfirmed_dismiss(Instant::now(), is_dead_now);
-                } else {
-                    let confirmed_click = last_card_click
-                        .map(|(t, _)| t.elapsed() <= Duration::from_secs(6))
-                        .unwrap_or(false);
-                    {
-                        let mut ad = state.auto_detect.write().await;
-                        if confirmed_click || game_time_now > 90.0 {
-                            ad.on_round_dismissed(Instant::now(), is_dead_now);
-                        } else {
-                            // In opening fountain without a confirmed click (e.g. long Tab hold),
-                            // don't permanently close Round 1 auto-detect.
-                            ad.on_unconfirmed_dismiss(Instant::now(), is_dead_now);
-                        }
+                    if decision.advance_round {
+                        ad.on_round_dismissed(Instant::now(), is_dead_now);
+                    } else {
+                        ad.on_unconfirmed_dismiss(Instant::now(), is_dead_now);
                     }
-                    // Record inferred picked augment ONLY on confirmed click or post-opening rounds (>90s)
-                    // so unconfirmed opening-fountain alt-tab/hover never poisons picked_augments.
-                    let mut added_pick = false;
-                    if confirmed_click || game_time_now > 90.0 {
-                        let chosen_slot = last_card_click
-                            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(6))
-                            .and_then(|(_, s)| s)
-                            .or(last_hovered_slot);
-                        if let Some(slot_idx) = chosen_slot {
-                            if let Some(aug_id) = watch_tracker.last_ids.get(slot_idx).copied().flatten() {
-                                let mut picked = state.picked_augments.write().await;
-                                if !picked.contains(&aug_id) {
-                                    picked.push(aug_id);
-                                    added_pick = true;
-                                }
-                            }
-                        }
+                }
+                let mut added_pick = false;
+                if let Some(aug_id) = decision.picked_augment_id {
+                    let mut picked = state.picked_augments.write().await;
+                    if !picked.contains(&aug_id) {
+                        picked.push(aug_id);
+                        added_pick = true;
                     }
-                    if added_pick {
-                        state.refresh_live_client_advisories(&app).await;
-                    }
+                }
+                if added_pick {
+                    state.refresh_live_client_advisories(&app).await;
                 }
             }
             {
@@ -1713,10 +1768,10 @@ fn spawn_silent_augment_auto_probe(
         .await;
 
         if let Ok((maybe_event, next_fp, next_sig, probe_bonus_cache)) = res {
-            if let Some(fp) = next_fp {
-                if let Ok(mut g) = last_fp_slot.lock() {
-                    *g = Some(fp);
-                }
+            // Always sync `last_fp_slot` (including clearing to `None` when a card-like frame
+            // failed OCR) so a failed animation/hover frame never deadlocks subsequent probes.
+            if let Ok(mut g) = last_fp_slot.lock() {
+                *g = next_fp;
             }
             if let Some(mut event) = maybe_event {
                 let matched_count = event.slots.iter().filter(|s| s.matched).count();
@@ -1971,7 +2026,7 @@ pub fn spawn_fsm_loop(
                                         preview: preview_active,
                                     },
                                 );
-                                // Trigger native WinRT OCR + presence watcher (auto-updates on reroll, stays open while thinking)
+                                // Trigger PaddleOCR + presence watcher (auto-updates on reroll, stays open while thinking)
                                 if has_game_win {
                                     spawn_augment_ocr_watcher(
                                         app.clone(),
@@ -2555,7 +2610,7 @@ pub fn spawn_fsm_loop(
 
                         let lobby_anchor = overlay::find_riot_lobby_client_rect();
 
-                        // Pre-pick ARAM/KIWI Champion Cards: fast LCU poll + native WinRT OCR directly on
+                        // Pre-pick ARAM/KIWI Champion Cards: fast LCU poll + PaddleOCR directly on
                         // RCLIENT «选择你的英雄» cards while local_champion_id == 0 (0% CPU after picking!).
                         let is_aram_or_kiwi = matches!(
                             effective_snap.queue_id,
@@ -2652,10 +2707,8 @@ pub fn spawn_fsm_loop(
                                             })
                                             .await;
                                             if let Ok((ids, next_fp)) = res {
-                                                if let Some(fp) = next_fp {
-                                                    if let Ok(mut g) = fp_c.lock() {
-                                                        *g = Some(fp);
-                                                    }
+                                                if let Ok(mut g) = fp_c.lock() {
+                                                    *g = next_fp;
                                                 }
                                                 let has_any_valid = ids.iter().any(|&id| id > 0);
                                                 if has_any_valid

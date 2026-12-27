@@ -313,7 +313,7 @@ function goldTooltip(slot: OcrAugmentSlot): string {
     <!-- Error Banner -->
     <div
       v-if="liveStore.ocrResult?.error"
-      class="flex flex-1 items-center justify-center gap-1.5 text-[13.5px] font-semibold text-[#fda4af]"
+      class="flex min-h-0 flex-1 items-center justify-center gap-1.5 overflow-hidden px-2 text-[13px] font-semibold text-[#fda4af]"
     >
       <svg class="h-4 w-4 shrink-0" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
         <path
@@ -322,7 +322,7 @@ function goldTooltip(slot: OcrAugmentSlot): string {
           clip-rule="evenodd"
         />
       </svg>
-      <span>{{ liveStore.ocrResult.error }}</span>
+      <span class="line-clamp-2 min-w-0 break-words leading-snug">{{ liveStore.ocrResult.error }}</span>
     </div>
 
     <!-- 3 or 4 Aligned Hextech Recommendation Cards -->

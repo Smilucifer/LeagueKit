@@ -70,12 +70,29 @@ pub async fn get_last_ocr_result(
 }
 
 #[tauri::command]
-pub async fn get_ocr_engine_status() -> Result<ocr::paddle::OcrEngineStatus, String> {
+pub async fn get_ocr_engine_status(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+) -> Result<ocr::paddle::OcrEngineStatus, String> {
+    if !ocr::paddle::is_ready() {
+        if let Some(permit) = ocr::paddle::try_begin_init() {
+            let client = state.0.hex_http.clone();
+            let ah = app.clone();
+            tauri::async_runtime::spawn(async move {
+                ocr::paddle::run_init_with_permit(permit, client, move || {
+                    let _ = ah.emit(
+                        "ocr:engine-status",
+                        ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
+                    );
+                })
+                .await;
+            });
+        }
+    }
     Ok(ocr::paddle::status_snapshot(
         ocr::icon_match::loaded_template_count(),
     ))
 }
-
 
 #[tauri::command]
 pub async fn trigger_augment_ocr(

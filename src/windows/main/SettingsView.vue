@@ -292,7 +292,7 @@ onUnmounted(() => {
           <span
             class="rounded-full border border-[#5eead4]/30 bg-[#5eead4]/10 px-2 py-0.5 text-[11px] font-medium text-[#5eead4]"
           >
-            自动适配 16:9 / 21:9
+            自动适配全比例屏幕
           </span>
         </div>
         <p class="mt-0.5 text-[12px] text-[#8d98ab]">
@@ -347,20 +347,31 @@ onUnmounted(() => {
         <span
           class="inline-flex items-center gap-1.5 font-medium"
           :class="
-            store.ocrEngineStatus?.paddleReady
+            !store.ocrEngineStatus
+              ? 'text-[#9aa5b8]'
+              : store.ocrEngineStatus.paddleReady
               ? 'text-[#6ee7b7]'
               : store.ocrEngineStatus?.downloading
                 ? 'text-[#fde68a]'
-                : 'text-[#93c5fd]'
+                : 'text-[#fda4af]'
           "
+          :title="store.ocrEngineStatus?.lastError ?? undefined"
         >
           <Sparkles class="h-3.5 w-3.5" />
           {{
-            store.ocrEngineStatus?.paddleReady
-              ? `PaddleOCR 就绪${store.ocrEngineStatus.iconTemplatesCount ? ` · ${store.ocrEngineStatus.iconTemplatesCount} 图标双校验` : ""}`
+            !store.ocrEngineStatus
+              ? "PaddleOCR 状态检测中…"
+              : store.ocrEngineStatus.paddleReady
+              ? `PaddleOCR ${
+                  store.ocrEngineStatus.v5Ready && store.ocrEngineStatus.v4Ready
+                    ? "v5+v4"
+                    : store.ocrEngineStatus.v5Ready
+                      ? "v5"
+                      : "v4"
+                } 就绪${store.ocrEngineStatus.iconTemplatesCount ? ` · ${store.ocrEngineStatus.iconTemplatesCount} 图标双校验` : ""}`
               : store.ocrEngineStatus?.downloading
-                ? "WinRT 备选（PaddleOCR 模型后台下载中）"
-                : "WinRT 本地 OCR 就绪"
+                ? "PaddleOCR 模型初始化中…"
+                : "PaddleOCR 未就绪（点右侧重新体检重试）"
           }}
         </span>
 
@@ -379,6 +390,20 @@ onUnmounted(() => {
         <RefreshCw class="h-3 w-3" :class="checkingHealth ? 'animate-spin' : ''" />
         重新体检
       </button>
+    </div>
+
+    <!-- Conditional Warning Banner: PaddleOCR Init Error -->
+    <div
+      v-if="store.ocrEngineStatus && !store.ocrEngineStatus.paddleReady && !store.ocrEngineStatus.downloading && store.ocrEngineStatus.lastError"
+      class="flex items-start gap-2.5 rounded-[10px] border border-[#fb7185]/40 bg-[#f43f5e]/10 px-3.5 py-2.5 text-[12px] text-[#fda4af]"
+    >
+      <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-[#fb7185]" />
+      <div class="min-w-0 flex-1">
+        <div class="font-semibold">PaddleOCR 引擎初始化失败</div>
+        <div class="mt-0.5 break-words text-[11.5px] opacity-90">
+          {{ store.ocrEngineStatus.lastError }}
+        </div>
+      </div>
     </div>
 
     <!-- Conditional Warning Banner: Elevated LoL / WeGame -->

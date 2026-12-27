@@ -1,5 +1,20 @@
 use crate::overlay::ScreenRect;
 
+/// Authoritative vertical band of the augment card selection body inside the centered 16:9 safe box.
+/// Strictly excludes the bottom Reroll button strip (`ny > 0.73`).
+pub const AUGMENT_CARD_BODY_Y_MIN: f64 = 0.20;
+pub const AUGMENT_CARD_BODY_Y_MAX: f64 = 0.73;
+const REROLL_BUTTON_Y_MAX: f64 = 0.86;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardClickEvent {
+    /// Left click observed inside a concrete augment card body slot (`0.20..=0.73`).
+    OnSlot { slot: usize, is_realtime_down: bool },
+    /// Latched (`0x0001`) edge click observed after cursor already flicked outside the card body
+    /// (and NOT inside the bottom Reroll button strip). Safe to pair with a recent hover slot.
+    FlickedAway,
+}
+
 /// Read-only check for whether the Tab scoreboard key is currently held down.
 #[cfg(windows)]
 pub fn is_scoreboard_tab_held() -> bool {
@@ -34,6 +49,38 @@ fn map_nx_to_card_slot(nx: f64, card_count: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+pub fn classify_card_click_point(
+    game_rect: ScreenRect,
+    card_count: usize,
+    px: i32,
+    py: i32,
+    is_realtime_down: bool,
+) -> Option<CardClickEvent> {
+    let safe = game_rect.centered_16_9_safe_box();
+    if safe.width <= 0 || safe.height <= 0 {
+        return None;
+    }
+    let nx = (px - safe.x) as f64 / (safe.width as f64);
+    let ny = (py - safe.y) as f64 / (safe.height as f64);
+    if (AUGMENT_CARD_BODY_Y_MIN..=AUGMENT_CARD_BODY_Y_MAX).contains(&ny) {
+        if let Some(slot) = map_nx_to_card_slot(nx, card_count) {
+            return Some(CardClickEvent::OnSlot {
+                slot,
+                is_realtime_down,
+            });
+        }
+    }
+    // Exclude the bottom Reroll button strip right below the cards so clicking Reroll is never
+    // misclassified as a card-pick flick.
+    if ny > AUGMENT_CARD_BODY_Y_MAX && ny <= REROLL_BUTTON_Y_MAX && map_nx_to_card_slot(nx, card_count).is_some() {
+        return None;
+    }
+    if !is_realtime_down {
+        return Some(CardClickEvent::FlickedAway);
+    }
+    None
 }
 
 /// Read-only check for whether the left mouse button is currently pressed inside one of the
@@ -72,13 +119,14 @@ pub fn is_riot_game_foreground() -> bool {
     false
 }
 
-/// Detect left mouse clicks on an augment card body or confirm button (supports both 3-card & 4-card layouts).
+/// Detect left mouse clicks on an augment card body (supports both 3-card & 4-card layouts,
+/// strictly excluding the bottom Reroll button strip at `ny > 0.73`).
 /// Returns `(slot_idx, is_realtime_down)` only when the Riot game window is foreground:
 /// - `is_realtime_down == true` (`0x8000`): cursor position is sampled live during the press, safe to attribute picked slot.
 /// - `is_realtime_down == false` (`0x0001` latch only): click happened during OCR inference; safe to accelerate overlay dismissal,
 ///   but caller should avoid blindly attributing moved cursor position to `picked_augments`.
 #[cfg(windows)]
-pub fn detect_card_body_click_detail(game_rect: ScreenRect, card_count: usize) -> Option<(usize, bool)> {
+pub fn detect_card_click_event(game_rect: ScreenRect, card_count: usize) -> Option<CardClickEvent> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -95,21 +143,22 @@ pub fn detect_card_body_click_detail(game_rect: ScreenRect, card_count: usize) -
     if unsafe { GetCursorPos(&mut pt) } == 0 {
         return None;
     }
-    let safe = game_rect.centered_16_9_safe_box();
-    if safe.width <= 0 || safe.height <= 0 {
-        return None;
-    }
-    let nx = (pt.x - safe.x) as f64 / (safe.width as f64);
-    let ny = (pt.y - safe.y) as f64 / (safe.height as f64);
-    if !(0.20..=0.80).contains(&ny) {
-        return None;
-    }
-    map_nx_to_card_slot(nx, card_count).map(|slot| (slot, is_realtime_down))
+    classify_card_click_point(game_rect, card_count, pt.x, pt.y, is_realtime_down)
 }
 
 #[cfg(not(windows))]
-pub fn detect_card_body_click_detail(_game_rect: ScreenRect, _card_count: usize) -> Option<(usize, bool)> {
+pub fn detect_card_click_event(_game_rect: ScreenRect, _card_count: usize) -> Option<CardClickEvent> {
     None
+}
+
+pub fn detect_card_body_click_detail(game_rect: ScreenRect, card_count: usize) -> Option<(usize, bool)> {
+    match detect_card_click_event(game_rect, card_count) {
+        Some(CardClickEvent::OnSlot {
+            slot,
+            is_realtime_down,
+        }) => Some((slot, is_realtime_down)),
+        _ => None,
+    }
 }
 
 /// Read-only Win32 cursor position mapped to augment card column inside the centered 16:9 safe box.
@@ -129,7 +178,7 @@ pub fn detect_cursor_card_slot_n(game_rect: ScreenRect, card_count: usize) -> Op
     }
     let nx = (pt.x - safe.x) as f64 / (safe.width as f64);
     let ny = (pt.y - safe.y) as f64 / (safe.height as f64);
-    if !(0.22..=0.84).contains(&ny) {
+    if !(AUGMENT_CARD_BODY_Y_MIN..=AUGMENT_CARD_BODY_Y_MAX).contains(&ny) {
         return None;
     }
     map_nx_to_card_slot(nx, card_count)
@@ -138,4 +187,37 @@ pub fn detect_cursor_card_slot_n(game_rect: ScreenRect, card_count: usize) -> Op
 #[cfg(not(windows))]
 pub fn detect_cursor_card_slot_n(_game_rect: ScreenRect, _card_count: usize) -> Option<usize> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_click_excludes_reroll_strip_and_detects_flick_away() {
+        let rect = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // Center card body click (nx=0.50, ny=0.50)
+        assert_eq!(
+            classify_card_click_point(rect, 3, 960, 540, true),
+            Some(CardClickEvent::OnSlot {
+                slot: 1,
+                is_realtime_down: true
+            })
+        );
+        // Reroll button below center card (ny=0.78 > 0.73) must be ignored for both realtime & latched
+        assert_eq!(classify_card_click_point(rect, 3, 960, 842, true), None);
+        assert_eq!(classify_card_click_point(rect, 3, 960, 842, false), None);
+        // Fast flick to bottom-right / outside card strip with latched click (0x0001)
+        assert_eq!(
+            classify_card_click_point(rect, 3, 1800, 950, false),
+            Some(CardClickEvent::FlickedAway)
+        );
+        // Realtime click outside cards is ignored
+        assert_eq!(classify_card_click_point(rect, 3, 1800, 950, true), None);
+    }
 }

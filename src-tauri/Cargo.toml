@@ -27,7 +27,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 sysinfo = "0.33"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tract-onnx = "0.23"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-31"] }
 sha2 = "0.10"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -45,13 +45,6 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_LibraryLoader",
 ] }
 windows = { version = "0.62", features = [
-  "Foundation",
-  "Foundation_Collections",
-  "Globalization",
-  "Graphics_Imaging",
-  "Media_Ocr",
-  "Security_Cryptography",
-  "Storage_Streams",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",

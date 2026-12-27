@@ -15,6 +15,7 @@ use crate::overlay::ScreenRect;
 mod imp {
     use super::{BgraImage, ScreenRect};
     use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
     use windows::Win32::Graphics::Direct3D11::{
@@ -103,6 +104,9 @@ mod imp {
                         let Ok(desc) = output.GetDesc() else {
                             continue;
                         };
+                        if !desc.AttachedToDesktop.as_bool() {
+                            continue;
+                        }
                         // Skip 90/180/270-degree rotated outputs where DesktopCoordinates dimensions
                         // diverge from unrotated DuplicateOutput textures; caller falls back to GDI.
                         if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
@@ -251,9 +255,31 @@ mod imp {
                                 if let Some(res) = desktop_res.take() {
                                     match res.cast::<ID3D11Texture2D>() {
                                         Ok(src_tex) => {
-                                            self.context.CopyResource(&self.cached_frame, &src_tex);
-                                            self.has_cached_frame = true;
-                                            Ok(())
+                                            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                                            src_tex.GetDesc(&mut src_desc);
+                                            if src_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                                                || src_desc.Width != self.bounds.width()
+                                                || src_desc.Height != self.bounds.height()
+                                            {
+                                                // D3D11 CopyResource is a silent no-op on format/dimension mismatch
+                                                // (e.g. HDR/10-bit surface or mode switch); force GDI fallback instead
+                                                // of returning all-black zero pixels.
+                                                Err((
+                                                    true,
+                                                    format!(
+                                                        "DXGI desktop texture mismatch ({:?} {}x{} vs BGRA8 {}x{})",
+                                                        src_desc.Format,
+                                                        src_desc.Width,
+                                                        src_desc.Height,
+                                                        self.bounds.width(),
+                                                        self.bounds.height()
+                                                    ),
+                                                ))
+                                            } else {
+                                                self.context.CopyResource(&self.cached_frame, &src_tex);
+                                                self.has_cached_frame = true;
+                                                Ok(())
+                                            }
                                         }
                                         Err(e) => {
                                             Err((false, format!("cast ID3D11Texture2D failed: {e}")))
@@ -267,7 +293,14 @@ mod imp {
                                 drop(desktop_res);
                                 Ok(())
                             };
-                            let _ = self.dupl.ReleaseFrame();
+                            if let Err(e) = self.dupl.ReleaseFrame() {
+                                if e.code() == DXGI_ERROR_ACCESS_LOST
+                                    || e.code() == DXGI_ERROR_SESSION_DISCONNECTED
+                                    || e.code() == DXGI_ERROR_INVALID_CALL
+                                {
+                                    return Err((true, format!("DXGI ReleaseFrame access lost: {e}")));
+                                }
+                            }
                             copy_res?;
                         }
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -361,6 +394,7 @@ mod imp {
 
     static DXGI_STATE: OnceLock<Mutex<Option<DxgiSession>>> = OnceLock::new();
     static DXGI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static DXGI_BACKOFF_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
     pub fn has_active_session() -> bool {
         DXGI_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
@@ -378,7 +412,25 @@ mod imp {
         }
     }
 
+    fn is_in_backoff() -> bool {
+        DXGI_BACKOFF_UNTIL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn enter_backoff(dur: Duration) {
+        if let Ok(mut g) = DXGI_BACKOFF_UNTIL.get_or_init(|| Mutex::new(None)).lock() {
+            *g = Some(Instant::now() + dur);
+        }
+    }
+
     pub fn capture_rect(rect: ScreenRect) -> Result<BgraImage, String> {
+        if is_in_backoff() {
+            return Err("DXGI temporarily backed off to GDI".to_string());
+        }
         let mutex = DXGI_STATE.get_or_init(|| Mutex::new(None));
         let mut guard = mutex
             .lock()
@@ -389,15 +441,25 @@ mod imp {
             match session.capture_subrect(rect) {
                 Ok(img) => return Ok(img),
                 Err((false, msg)) => return Err(msg),
-                Err((true, _)) => {
+                Err((true, msg)) => {
                     *guard = None;
                     DXGI_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                    if msg.contains("texture mismatch") {
+                        enter_backoff(Duration::from_secs(15));
+                        return Err(msg);
+                    }
                 }
             }
         }
 
         // Initialize or recreate session once
-        let mut session = DxgiSession::create_for_rect(rect)?;
+        let mut session = match DxgiSession::create_for_rect(rect) {
+            Ok(s) => s,
+            Err(msg) => {
+                enter_backoff(Duration::from_secs(8));
+                return Err(msg);
+            }
+        };
         match session.capture_subrect(rect) {
             Ok(img) => {
                 *guard = Some(session);
@@ -410,7 +472,15 @@ mod imp {
                 DXGI_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
                 Err(msg)
             }
-            Err((true, msg)) => Err(msg),
+            Err((true, msg)) => {
+                let dur = if msg.contains("texture mismatch") {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(10)
+                };
+                enter_backoff(dur);
+                Err(msg)
+            }
         }
     }
 }

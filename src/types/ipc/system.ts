@@ -55,6 +55,9 @@ export interface HotkeyBindStatus {
 export interface OcrEngineStatus {
   engine: string;
   paddleReady: boolean;
+  v5Ready?: boolean;
+  v4Ready?: boolean;
+  bundled?: boolean;
   downloading: boolean;
   modelPath: string;
   iconTemplatesCount: number;

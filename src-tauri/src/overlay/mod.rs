@@ -214,20 +214,35 @@ pub struct ScreenRect {
 }
 
 impl ScreenRect {
-    /// Compute centered 16:9 safe box inside an arbitrary aspect-ratio viewport (handles 21:9 ultrawide cleanly).
+    /// Compute centered 16:9 safe box inside an arbitrary aspect-ratio viewport:
+    /// - 16:9 (within ±2px rounding such as 1366×768): unchanged.
+    /// - Wider than 16:9 (21:9, 24:10, 32:9): horizontally centered `H * 16/9 × H`.
+    /// - Taller than 16:9 (16:10, 3:2, 4:3, 5:4): vertically centered `W × W * 9/16`.
     pub fn centered_16_9_safe_box(self) -> ScreenRect {
+        if self.width <= 0 || self.height <= 0 {
+            return self;
+        }
         let target_w = ((self.height as f64) * 16.0 / 9.0).round() as i32;
-        if target_w > 0 && target_w < self.width {
+        if target_w > 0 && self.width - target_w > 2 {
             let offset_x = (self.width - target_w) / 2;
-            ScreenRect {
+            return ScreenRect {
                 x: self.x + offset_x,
                 y: self.y,
                 width: target_w,
                 height: self.height,
-            }
-        } else {
-            self
+            };
         }
+        let target_h = ((self.width as f64) * 9.0 / 16.0).round() as i32;
+        if target_h > 0 && self.height - target_h > 2 {
+            let offset_y = (self.height - target_h) / 2;
+            return ScreenRect {
+                x: self.x,
+                y: self.y + offset_y,
+                width: self.width,
+                height: target_h,
+            };
+        }
+        self
     }
 }
 
@@ -421,6 +436,53 @@ pub fn compute_overlay_rect(anchor: ScreenRect, norm: &OverlayBox) -> ScreenRect
     ScreenRect { x, y, width: w, height: h }
 }
 
+/// Aspect-aware overlay rect calculator by surface role:
+/// - `overlay-augments`: centered 16:9 modal strictly aligned above native LoL augment cards.
+/// - `overlay-draft`: anchored 1:1 to raw `RCLIENT` client area (no vertical/horizontal letterbox shift).
+/// - `overlay-death`: horizontally centered in 16:9 safe box, vertically anchored to top edge of `anchor`.
+/// - `overlay-build` / `overlay-players`: sized to safe box, anchored to real screen edges so 16:10/3:2/4:3
+///   displays never push HUD panels down into center gameplay and 21:9/32:9 keep side panels docked cleanly.
+pub fn compute_overlay_rect_for_label(
+    label: &str,
+    anchor: ScreenRect,
+    norm: &OverlayBox,
+) -> ScreenRect {
+    if label == "overlay-draft" {
+        let w = ((anchor.width as f64) * norm.w).round().max(180.0) as i32;
+        let h = ((anchor.height as f64) * norm.h).round().max(44.0) as i32;
+        let x = anchor.x + ((anchor.width as f64) * norm.x).round() as i32;
+        let y = anchor.y + ((anchor.height as f64) * norm.y).round() as i32;
+        return ScreenRect { x, y, width: w, height: h };
+    }
+
+    let safe = anchor.centered_16_9_safe_box();
+    let w = ((safe.width as f64) * norm.w).round().max(180.0) as i32;
+    let h = ((safe.height as f64) * norm.h).round().max(44.0) as i32;
+
+    if label == "overlay-augments" {
+        let x = safe.x + ((safe.width as f64) * norm.x).round() as i32;
+        let y = safe.y + ((safe.height as f64) * norm.y).round() as i32;
+        return ScreenRect { x, y, width: w, height: h };
+    }
+
+    if label == "overlay-death" {
+        let x = safe.x + ((safe.width as f64) * norm.x).round() as i32;
+        let y = anchor.y + ((safe.height as f64) * norm.y).round() as i32;
+        return ScreenRect { x, y, width: w, height: h };
+    }
+
+    // Side-docked panels (`overlay-build`, `overlay-players`): anchor to real left/right & top screen edges
+    let y = anchor.y + ((safe.height as f64) * norm.y).round() as i32;
+    let x = if norm.x + norm.w * 0.5 >= 0.5 {
+        let right_margin = ((1.0 - (norm.x + norm.w)).max(0.0) * (safe.width as f64)).round() as i32;
+        (anchor.x + anchor.width - w - right_margin).max(anchor.x)
+    } else {
+        let left_margin = (norm.x.max(0.0) * (safe.width as f64)).round() as i32;
+        anchor.x + left_margin
+    };
+    ScreenRect { x, y, width: w, height: h }
+}
+
 /// Transparent downward headroom multiplier for `overlay-augments` so hover tooltips below
 /// the card bar render without clipping while keeping the lower area 100% invisible & click-through.
 pub const AUGMENTS_TOOLTIP_PAD_RATIO: f64 = 1.90;
@@ -500,7 +562,7 @@ pub fn position_and_show_overlay(
     let Some(win) = app.get_webview_window(label) else {
         return false;
     };
-    let mut rect = compute_overlay_rect(anchor, norm);
+    let mut rect = compute_overlay_rect_for_label(label, anchor, norm);
     if label == "overlay-augments" {
         rect.height = ((rect.height as f64) * AUGMENTS_TOOLTIP_PAD_RATIO).round() as i32;
     }
@@ -756,14 +818,84 @@ Width=1920"), None);
 
     #[test]
     fn safe_16_9_box_centers_ultrawide_and_preserves_16_9() {
-        let hd = ScreenRect { x: 0, y: 0, width: 1920, height: 1080 };
-        assert_eq!(hd.centered_16_9_safe_box(), hd);
+        // Standard 16:9 (including 1366x768 1px rounding) stays untouched
+        for (w, h) in [
+            (1280, 720),
+            (1366, 768),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+        ] {
+            let r = ScreenRect { x: 0, y: 0, width: w, height: h };
+            assert_eq!(r.centered_16_9_safe_box(), r, "16:9 {w}x{h} should be preserved");
+        }
 
+        // Ultrawide / super-ultrawide (21:9, 24:10, 32:9): horizontally centered
         let ultrawide = ScreenRect { x: 0, y: 0, width: 3440, height: 1440 };
         let safe = ultrawide.centered_16_9_safe_box();
         assert_eq!(safe.width, 2560);
         assert_eq!(safe.height, 1440);
         assert_eq!(safe.x, 440);
         assert_eq!(safe.y, 0);
+
+        let uw_1080 = ScreenRect { x: 0, y: 0, width: 2560, height: 1080 }.centered_16_9_safe_box();
+        assert_eq!(uw_1080, ScreenRect { x: 320, y: 0, width: 1920, height: 1080 });
+
+        let super_uw = ScreenRect { x: 0, y: 0, width: 5120, height: 1440 }.centered_16_9_safe_box();
+        assert_eq!(super_uw, ScreenRect { x: 1280, y: 0, width: 2560, height: 1440 });
+
+        // 16:10 laptop displays (1920x1200, 2560x1600, 2880x1800, 3840x2400): vertically centered
+        let wuxga = ScreenRect { x: 0, y: 0, width: 1920, height: 1200 }.centered_16_9_safe_box();
+        assert_eq!(wuxga, ScreenRect { x: 0, y: 60, width: 1920, height: 1080 });
+
+        let wqxga = ScreenRect { x: 0, y: 0, width: 2560, height: 1600 }.centered_16_9_safe_box();
+        assert_eq!(wqxga, ScreenRect { x: 0, y: 80, width: 2560, height: 1440 });
+
+        let laptop_2880 = ScreenRect { x: 0, y: 0, width: 2880, height: 1800 }.centered_16_9_safe_box();
+        assert_eq!(laptop_2880, ScreenRect { x: 0, y: 90, width: 2880, height: 1620 });
+
+        let uhd_16_10 = ScreenRect { x: 0, y: 0, width: 3840, height: 2400 }.centered_16_9_safe_box();
+        assert_eq!(uhd_16_10, ScreenRect { x: 0, y: 120, width: 3840, height: 2160 });
+
+        // 3:2 / 4:3 / 5:4 displays: vertically centered
+        let r_3_2 = ScreenRect { x: 0, y: 0, width: 2160, height: 1440 }.centered_16_9_safe_box();
+        assert_eq!(r_3_2, ScreenRect { x: 0, y: 112, width: 2160, height: 1215 });
+
+        let r_4_3 = ScreenRect { x: 0, y: 0, width: 1600, height: 1200 }.centered_16_9_safe_box();
+        assert_eq!(r_4_3, ScreenRect { x: 0, y: 150, width: 1600, height: 900 });
+
+        let r_5_4 = ScreenRect { x: 0, y: 0, width: 1280, height: 1024 }.centered_16_9_safe_box();
+        assert_eq!(r_5_4, ScreenRect { x: 0, y: 152, width: 1280, height: 720 });
+    }
+
+    #[test]
+    fn overlay_rect_for_label_anchors_edge_hud_and_draft_without_letterbox_push() {
+        let cfg = OverlayLayoutConfig::default();
+        // 16:10 laptop display (1920x1200 -> safe box offset_y = +60)
+        let wuxga = ScreenRect { x: 0, y: 0, width: 1920, height: 1200 };
+        let aug = compute_overlay_rect_for_label("overlay-augments", wuxga, &cfg.augments);
+        let death = compute_overlay_rect_for_label("overlay-death", wuxga, &cfg.death);
+        let build = compute_overlay_rect_for_label("overlay-build", wuxga, &cfg.build);
+        let players = compute_overlay_rect_for_label("overlay-players", wuxga, &cfg.players);
+
+        // Centered modal follows 16:9 safe box (+60 vertical offset)
+        assert_eq!(aug.y, 60 + (1080.0 * cfg.augments.y).round() as i32);
+        // Top HUD & side panels stay anchored to real top edge (y=0), NOT pushed +60px down
+        assert_eq!(death.y, (1080.0 * cfg.death.y).round() as i32);
+        assert_eq!(build.y, (1080.0 * cfg.build.y).round() as i32);
+        assert_eq!(players.y, (1080.0 * cfg.players.y).round() as i32);
+
+        // 21:9 ultrawide: build docks to real right edge, players to real left edge
+        let uw = ScreenRect { x: 0, y: 0, width: 3440, height: 1440 };
+        let build_uw = compute_overlay_rect_for_label("overlay-build", uw, &cfg.build);
+        let players_uw = compute_overlay_rect_for_label("overlay-players", uw, &cfg.players);
+        assert!(build_uw.x + build_uw.width > 3350, "right-docked build should hug real right edge");
+        assert!(players_uw.x < 60, "left-docked players should hug real left edge");
+
+        // Draft overlay anchors 1:1 to raw RCLIENT rect even if non-16:9
+        let lobby = ScreenRect { x: 100, y: 50, width: 1600, height: 1000 };
+        let draft = compute_overlay_rect_for_label("overlay-draft", lobby, &cfg.draft);
+        assert_eq!(draft, lobby);
     }
 }

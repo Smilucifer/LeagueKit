@@ -142,17 +142,34 @@ pub fn run() {
                     }
                 });
             }
-            // Non-blocking startup initialization for pure-Rust PaddleOCR v4 ONNX engine
-            // (downloads official Apache-2.0 model on first launch; seamlessly uses WinRT fallback until ready)
+            // Non-blocking startup initialization for bundled PP-OCRv5 + v4 ONNX Runtime engines
+            // (loads bundled resources offline first; falls back to verified mirror download for portable exe)
             {
+                ocr::paddle::set_resource_dir(app.path().resource_dir().ok());
                 let st = Arc::clone(&runtime_for_setup);
                 let ah = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    ocr::paddle::ensure_initialized(st.hex_http.clone()).await;
-                    let _ = ah.emit(
-                        "ocr:engine-status",
-                        ocr::paddle::status_snapshot(ocr::icon_match::loaded_template_count()),
-                    );
+                    for delay_secs in [0u64, 10, 30] {
+                        if delay_secs > 0 {
+                            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                        }
+                        let ah_cb = ah.clone();
+                        ocr::paddle::ensure_initialized_with_callback(
+                            st.hex_http.clone(),
+                            move || {
+                                let _ = ah_cb.emit(
+                                    "ocr:engine-status",
+                                    ocr::paddle::status_snapshot(
+                                        ocr::icon_match::loaded_template_count(),
+                                    ),
+                                );
+                            },
+                        )
+                        .await;
+                        if ocr::paddle::is_fully_ready() {
+                            break;
+                        }
+                    }
                 });
             }
             // One-shot silent startup update check (5s delayed; never auto-installs without user click)

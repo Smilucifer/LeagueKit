@@ -81,7 +81,7 @@ function buildHeroView(id: number, slotIndex: number): CandidateHeroView {
   };
 }
 
-// Pre-pick «选择你的英雄» Champion Cards (exact left-to-right slot order from LCU / WinRT OCR!)
+// Pre-pick «选择你的英雄» Champion Cards (exact left-to-right slot order from LCU / PaddleOCR!)
 const prePickMode = computed(() => liveStore.game.localChampionId <= 0);
 
 const offeredCardsInOrder = computed<CandidateHeroView[]>(() => {

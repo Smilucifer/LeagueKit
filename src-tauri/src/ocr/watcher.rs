@@ -11,8 +11,9 @@ pub enum AugmentWatchAction {
     DismissOverlay,
 }
 
-/// - Without a detected card click, requires 12 consecutive zero-match scans (~4.8s of completely
-///   empty slots) so hesitating/thinking or reroll animations never prematurely dismiss the overlay.
+/// - Without a detected card click, requires 5 consecutive zero-match scans (~2.0s of completely
+///   empty slots) or 7 single-slot scans (~2.8s) so hesitating/thinking or reroll animations never
+///   prematurely dismiss the overlay.
 #[derive(Debug, Default)]
 pub struct AugmentWatchTracker {
     pub has_seen_modal: bool,
@@ -99,10 +100,10 @@ impl AugmentWatchTracker {
             let dismiss_threshold = if clicked_card_recently {
                 2
             } else if matched_count == 0 {
-                4
-            } else {
-                // Single-slot transient drop tolerates brief animation dips (4 frames) but never locks forever
                 5
+            } else {
+                // Single-slot transient drop tolerates brief animation/banner dips (~2.8s) without locking forever
+                7
             };
             if self.consecutive_misses >= dismiss_threshold {
                 AugmentWatchAction::DismissOverlay
@@ -185,8 +186,8 @@ pub fn heal_augment_event_with_prev(
 /// Smart-windowed KIWI auto-detect scheduler:
 /// In KIWI (standard, extra-21, KDA cards, quests), augments are ONLY selectable at opening fountain
 /// or after dying. Therefore we keep normal alive combat strictly 0% CPU / 0 captures, with NO 4-round cap:
-/// 1. Opening fountain window (`game_time <= 90s` before Round 1 is picked), plus 10s reconnect grace if joining late
-/// 2. Every death (`is_dead == true`) and 20s post-respawn window (`true -> false`), unlimited rounds!
+/// 1. Opening fountain window (`game_time <= 120s` before Round 1 is picked), plus 10s reconnect grace if joining late
+/// 2. Every death (`is_dead == true`) and 45s post-respawn window (`true -> false`), unlimited rounds!
 #[derive(Debug, Default)]
 pub struct AutoDetectWindowController {
     pub rounds_completed: u8,
@@ -210,10 +211,14 @@ impl AutoDetectWindowController {
 
     /// Unconfirmed dismissal (e.g., extended occlusion without a confirmed card click):
     /// brief cooldown without advancing `rounds_completed`, so opening fountain / death window
-    /// can automatically re-detect if the cards are still on screen.
+    /// can automatically re-detect if the cards are still on screen (including a 15s post-dismiss
+    /// recovery window in case the player was hesitating after respawn).
     pub fn on_unconfirmed_dismiss(&mut self, now: Instant, is_dead_now: bool) {
         self.was_dead = is_dead_now;
         self.cooldown_until = Some(now + Duration::from_secs(3));
+        // Keep a brief recovery window after the 3s cooldown so an accidental banner/flash dismissal
+        // while deciding can re-open automatically once the screen clears.
+        self.extend_window(now, Duration::from_secs(15));
     }
 
     /// Evaluate whether a silent background OCR probe should run right now (0% combat polling, unlimited rounds).
@@ -233,7 +238,7 @@ impl AutoDetectWindowController {
         if !self.saw_connected {
             self.saw_connected = true;
             self.was_dead = is_dead;
-            if self.rounds_completed == 0 && game_time > 90.0 {
+            if self.rounds_completed == 0 && game_time > 120.0 {
                 self.extend_window(now, Duration::from_secs(10));
             }
         }
@@ -246,18 +251,18 @@ impl AutoDetectWindowController {
             }
         }
 
-        // Open a 20s probe window on death entry OR respawn exit (unlimited rounds — covers 21-level & KDA cards!)
+        // Open a 45s probe window on death entry OR respawn exit (unlimited rounds — covers 21-level & KDA cards!)
         if is_dead != self.was_dead {
             self.was_dead = is_dead;
-            self.extend_window(now, Duration::from_secs(20));
+            self.extend_window(now, Duration::from_secs(45));
         }
 
-        // Opening fountain round (2..90s before Round 1 is picked — skips t=0..2s initial spawn/shader burst)
-        if self.rounds_completed == 0 && (2.0..=90.0).contains(&game_time) {
+        // Opening fountain round (2..120s before Round 1 is picked — skips t=0..2s initial spawn/shader burst)
+        if self.rounds_completed == 0 && (2.0..=120.0).contains(&game_time) {
             return true;
         }
 
-        // While dead or within 20s of respawning -> probe (covers every possible post-death augment pick)
+        // While dead or within 45s of respawning -> probe (covers every possible post-death augment pick)
         if is_dead {
             return true;
         }
@@ -275,5 +280,159 @@ impl AutoDetectWindowController {
             Some(prev) if prev > target => prev,
             _ => target,
         });
+    }
+}
+
+/// Minimum consecutive clean foreground zero-match scans (no Tab held) required to treat an
+/// unclicked modal dismissal (e.g. auto-pick timeout or ultra-fast flick) as a completed round.
+pub const CLEAN_DISMISS_ADVANCE_STREAK: u8 = 5;
+
+#[derive(Debug, Clone)]
+pub struct WatcherDismissContext<'a> {
+    pub dismissed_by_tracker: bool,
+    pub confirmed_click: bool,
+    pub clicked_slot: Option<usize>,
+    pub recent_hovered_slot: Option<usize>,
+    pub clean_zero_match_streak: u8,
+    pub riot_foreground: bool,
+    pub last_ids: &'a [Option<u32>],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatcherDismissDecision {
+    /// True -> call `AutoDetectWindowController::on_round_dismissed`;
+    /// False -> call `on_unconfirmed_dismiss` (keeps 15s recovery window).
+    pub advance_round: bool,
+    /// Concrete augment ID to append to `picked_augments` (only set on confirmed click).
+    pub picked_augment_id: Option<u32>,
+}
+
+/// Pure settlement logic run when the augment watcher loop terminates after seeing the modal.
+pub fn resolve_watcher_dismiss(ctx: &WatcherDismissContext<'_>) -> WatcherDismissDecision {
+    if !ctx.dismissed_by_tracker {
+        return WatcherDismissDecision {
+            advance_round: false,
+            picked_augment_id: None,
+        };
+    }
+    if ctx.confirmed_click {
+        let chosen_slot = ctx.clicked_slot.or(ctx.recent_hovered_slot);
+        let picked_augment_id = chosen_slot
+            .and_then(|slot_idx| ctx.last_ids.get(slot_idx).copied().flatten());
+        return WatcherDismissDecision {
+            advance_round: true,
+            picked_augment_id,
+        };
+    }
+    // Clean foreground disappearance (e.g. pick timer expired or ultra-fast flick): advance round
+    // so opening fountain doesn't keep polling until 120s, WITHOUT guessing picked_augments.
+    if ctx.riot_foreground && ctx.clean_zero_match_streak >= CLEAN_DISMISS_ADVANCE_STREAK {
+        return WatcherDismissDecision {
+            advance_round: true,
+            picked_augment_id: None,
+        };
+    }
+    WatcherDismissDecision {
+        advance_round: false,
+        picked_augment_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_watcher_dismiss_handles_click_flick_timeout_and_abnormal_exit() {
+        let ids = [Some(1004), Some(1022), Some(2001)];
+
+        // 1. Confirmed direct slot click -> advances round and records picked augment
+        let d1 = resolve_watcher_dismiss(&WatcherDismissContext {
+            dismissed_by_tracker: true,
+            confirmed_click: true,
+            clicked_slot: Some(1),
+            recent_hovered_slot: Some(0),
+            clean_zero_match_streak: 2,
+            riot_foreground: true,
+            last_ids: &ids,
+        });
+        assert_eq!(
+            d1,
+            WatcherDismissDecision {
+                advance_round: true,
+                picked_augment_id: Some(1022),
+            }
+        );
+
+        // 2. Latched flick click with recent hover slot -> records hovered slot cleanly
+        let d2 = resolve_watcher_dismiss(&WatcherDismissContext {
+            dismissed_by_tracker: true,
+            confirmed_click: true,
+            clicked_slot: None,
+            recent_hovered_slot: Some(2),
+            clean_zero_match_streak: 2,
+            riot_foreground: true,
+            last_ids: &ids,
+        });
+        assert_eq!(
+            d2,
+            WatcherDismissDecision {
+                advance_round: true,
+                picked_augment_id: Some(2001),
+            }
+        );
+
+        // 3. Timeout / clean foreground disappearance without click -> advances round, zero pick pollution
+        let d3 = resolve_watcher_dismiss(&WatcherDismissContext {
+            dismissed_by_tracker: true,
+            confirmed_click: false,
+            clicked_slot: None,
+            recent_hovered_slot: Some(0),
+            clean_zero_match_streak: CLEAN_DISMISS_ADVANCE_STREAK,
+            riot_foreground: true,
+            last_ids: &ids,
+        });
+        assert_eq!(
+            d3,
+            WatcherDismissDecision {
+                advance_round: true,
+                picked_augment_id: None,
+            }
+        );
+
+        // 4. Alt-tabbed / non-foreground or abnormal exit -> unconfirmed dismiss (keeps 15s recovery)
+        let d4 = resolve_watcher_dismiss(&WatcherDismissContext {
+            dismissed_by_tracker: true,
+            confirmed_click: false,
+            clicked_slot: None,
+            recent_hovered_slot: Some(0),
+            clean_zero_match_streak: CLEAN_DISMISS_ADVANCE_STREAK,
+            riot_foreground: false,
+            last_ids: &ids,
+        });
+        assert_eq!(
+            d4,
+            WatcherDismissDecision {
+                advance_round: false,
+                picked_augment_id: None,
+            }
+        );
+
+        let d5 = resolve_watcher_dismiss(&WatcherDismissContext {
+            dismissed_by_tracker: false,
+            confirmed_click: true,
+            clicked_slot: Some(0),
+            recent_hovered_slot: Some(0),
+            clean_zero_match_streak: 10,
+            riot_foreground: true,
+            last_ids: &ids,
+        });
+        assert_eq!(
+            d5,
+            WatcherDismissDecision {
+                advance_round: false,
+                picked_augment_id: None,
+            }
+        );
     }
 }
