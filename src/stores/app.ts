@@ -180,8 +180,8 @@ export const useAppStore = defineStore("app", () => {
     if (res) windowMode.value = res;
   }
 
-  async function refreshOcrEngineStatus() {
-    const res = await safeInvoke<OcrEngineStatus>("get_ocr_engine_status");
+  async function refreshOcrEngineStatus(retryMissing = false) {
+    const res = await safeInvoke<OcrEngineStatus>("get_ocr_engine_status", { retryMissing });
     if (res) ocrEngineStatus.value = res;
   }
 

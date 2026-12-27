@@ -73,8 +73,17 @@ pub async fn get_last_ocr_result(
 pub async fn get_ocr_engine_status(
     app: AppHandle,
     state: State<'_, ManagedState>,
+    retry_missing: Option<bool>,
 ) -> Result<ocr::paddle::OcrEngineStatus, String> {
-    if !ocr::paddle::is_ready() {
+    // Automatic status polls only trigger init when NO engine is usable (`!is_ready()`), avoiding
+    // repeated retries on every Settings tab open when v5 is already live. Explicit user health checks
+    // pass `retry_missing = Some(true)` to repair a degraded single-engine state back to v5+v4.
+    let needs_init = if retry_missing.unwrap_or(false) {
+        !ocr::paddle::is_fully_ready()
+    } else {
+        !ocr::paddle::is_ready()
+    };
+    if needs_init {
         if let Some(permit) = ocr::paddle::try_begin_init() {
             let client = state.0.hex_http.clone();
             let ah = app.clone();

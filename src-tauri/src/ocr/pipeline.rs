@@ -227,13 +227,14 @@ fn refine_augment_slots_with_v4<'a>(
         return;
     }
 
-    let prep_batch: Vec<BgraImage> = weak_indices
+    let prep_pairs: Vec<(usize, BgraImage)> = weak_indices
         .iter()
-        .filter_map(|&i| prepared_crops.get(i).cloned())
+        .filter_map(|&i| prepared_crops.get(i).cloned().map(|img| (i, img)))
         .collect();
+    let prep_batch: Vec<BgraImage> = prep_pairs.iter().map(|(_, img)| img.clone()).collect();
     let mut retry_raw_indices: Vec<usize> = Vec::new();
     if let Some(v4_out) = engine.recognize_secondary_batch(&prep_batch, paddle::REC_TITLE_MAX_W) {
-        for (&slot_idx, (cand, _)) in weak_indices.iter().zip(v4_out) {
+        for (&(slot_idx, _), (cand, _)) in prep_pairs.iter().zip(v4_out) {
             let mut strong = false;
             if !cand.trim().is_empty() {
                 if let Some((meta, sc)) = match_augment_from_text(&cand, catalog) {
@@ -254,12 +255,13 @@ fn refine_augment_slots_with_v4<'a>(
     }
 
     if !retry_raw_indices.is_empty() {
-        let raw_batch: Vec<BgraImage> = retry_raw_indices
+        let raw_pairs: Vec<(usize, BgraImage)> = retry_raw_indices
             .iter()
-            .filter_map(|&i| raw_crops.get(i).cloned())
+            .filter_map(|&i| raw_crops.get(i).cloned().map(|img| (i, img)))
             .collect();
+        let raw_batch: Vec<BgraImage> = raw_pairs.iter().map(|(_, img)| img.clone()).collect();
         if let Some(v4_raw_out) = engine.recognize_secondary_batch(&raw_batch, paddle::REC_TITLE_MAX_W) {
-            for (&slot_idx, (cand, _)) in retry_raw_indices.iter().zip(v4_raw_out) {
+            for (&(slot_idx, _), (cand, _)) in raw_pairs.iter().zip(v4_raw_out) {
                 if cand.trim().is_empty() {
                     continue;
                 }
@@ -647,27 +649,49 @@ pub fn run_native_augment_ocr_ex(
         } else {
             raw_4.iter().map(extract_adaptive_title_crop_ex).unzip()
         };
-        if let Ok((mut texts_4, _)) = recognize_prepared_title_imgs(&raw_4, &prepared_4, &found_4, false) {
-            let mut matches_4 = match_augment_texts(&texts_4, &hex_data.catalog);
-            refine_augment_slots_with_v4(
-                &raw_4,
-                &prepared_4,
-                &found_4,
-                &mut texts_4,
-                &mut matches_4,
-                &hex_data.catalog,
-            );
-            let hits_4 = count_unique_matches(&matches_4);
-            // Switch to 4-card when it strictly beats 3-card with >= 3 hits OR gets >= 2 hits
-            // while 3-card hit nothing (so a partially occluded 4-card encounter never collapses
-            // into 3-card mode where the middle box lands in the center gap).
-            if (hits_4 >= 3 && hits_4 > hits_3) || (hits_4 >= 2 && hits_3 == 0) {
-                (texts_4, matches_4, 4usize)
-            } else {
-                (texts_3, matches_3, 3usize)
+        match recognize_prepared_title_imgs(&raw_4, &prepared_4, &found_4, false) {
+            Ok((mut texts_4, _)) => {
+                let mut matches_4 = match_augment_texts(&texts_4, &hex_data.catalog);
+                refine_augment_slots_with_v4(
+                    &raw_4,
+                    &prepared_4,
+                    &found_4,
+                    &mut texts_4,
+                    &mut matches_4,
+                    &hex_data.catalog,
+                );
+                let hits_4 = count_unique_matches(&matches_4);
+                // Switch to 4-card when it strictly beats 3-card with >= 3 hits OR gets >= 2 hits
+                // while 3-card hit nothing (so a partially occluded 4-card encounter never collapses
+                // into 3-card mode where the middle box lands in the center gap).
+                if (hits_4 >= 3 && hits_4 > hits_3) || (hits_4 >= 2 && hits_3 == 0) {
+                    (texts_4, matches_4, 4usize)
+                } else {
+                    (texts_3, matches_3, 3usize)
+                }
             }
-        } else {
-            (texts_3, matches_3, 3usize)
+            Err(err) if hits_3 == 0 && !silent_probe => {
+                let empty = [String::new(), String::new(), String::new(), String::new()];
+                return (
+                    Some(OcrAugmentResultEvent {
+                        timestamp_ms: now_ms(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        source: default_source.to_string(),
+                        window_found: true,
+                        hero_champion_id,
+                        current_round,
+                        big_data_matches,
+                        enemy_summary,
+                        self_archetype_label,
+                        error: Some(err),
+                        card_count: 4,
+                        slots: empty_ocr_slots(&empty),
+                    }),
+                    None,
+                    None,
+                );
+            }
+            Err(_) => (texts_3, matches_3, 3usize),
         }
     } else {
         (texts_3, matches_3, 3usize)

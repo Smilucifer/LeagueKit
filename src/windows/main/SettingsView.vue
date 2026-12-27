@@ -159,7 +159,7 @@ async function runHealthCheck() {
     await Promise.all([
       store.checkWindowMode(),
       store.refreshHotkeyStatus(),
-      store.refreshOcrEngineStatus(),
+      store.refreshOcrEngineStatus(true),
     ]);
   } finally {
     checkingHealth.value = false;

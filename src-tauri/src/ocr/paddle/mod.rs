@@ -498,10 +498,27 @@ async fn load_single_engine(
 
 /// RAII guard ensuring `global_state().downloading` is ALWAYS cleared even if the async init
 /// task is cancelled or panics mid-flight.
-struct DownloadingGuard;
+struct DownloadingGuard {
+    armed: bool,
+}
+
+impl DownloadingGuard {
+    fn new() -> Self {
+        Self { armed: true }
+    }
+
+    /// Disarm while holding the same `global_state().write()` lock that clears `downloading`,
+    /// eliminating any double-write race against a newly started concurrent init.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for DownloadingGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         if let Ok(mut g) = global_state().write() {
             g.downloading = false;
         }
@@ -512,7 +529,7 @@ impl Drop for DownloadingGuard {
 pub struct InitPermit {
     existing_v5: Option<Arc<PaddleRecEngine>>,
     existing_v4: Option<Arc<PaddleRecEngine>>,
-    _guard: DownloadingGuard,
+    guard: DownloadingGuard,
 }
 
 /// Synchronously claim initialization ownership and flip `downloading = true` before spawning
@@ -534,7 +551,7 @@ pub fn try_begin_init() -> Option<InitPermit> {
     Some(InitPermit {
         existing_v5: v5,
         existing_v4: v4,
-        _guard: DownloadingGuard,
+        guard: DownloadingGuard::new(),
     })
 }
 
@@ -550,12 +567,13 @@ pub async fn run_init_with_permit<F>(
     let InitPermit {
         existing_v5,
         existing_v4,
-        _guard,
+        mut guard,
     } = permit;
 
     let mut last_errors: Vec<String> = Vec::new();
     let mut bundled_any = false;
     let mut primary_path: Option<PathBuf> = None;
+    let had_existing_v5 = existing_v5.is_some();
 
     let v5 = if let Some(e) = existing_v5 {
         Some(e)
@@ -603,7 +621,7 @@ pub async fn run_init_with_permit<F>(
                     if is_bundled { ", bundled" } else { "" }
                 );
                 bundled_any |= is_bundled;
-                if primary_path.is_none() {
+                if !had_existing_v5 && primary_path.is_none() {
                     primary_path = Some(path);
                 }
                 Some(eng)
@@ -618,6 +636,7 @@ pub async fn run_init_with_permit<F>(
 
     if let Ok(mut g) = global_state().write() {
         g.downloading = false;
+        guard.disarm();
         if v5.is_some() || v4.is_some() {
             g.engine = Some(Arc::new(DualPaddleEngine { v5, v4 }));
             g.bundled = g.bundled || bundled_any;
@@ -637,7 +656,7 @@ pub async fn run_init_with_permit<F>(
             });
         }
     }
-    drop(_guard);
+    drop(guard);
     on_progress();
 }
 
@@ -720,8 +739,44 @@ mod tests {
         assert!(store::verify_dict_bytes(html, DICT_V5_SHA256_VALID, store::DICT_V5_EXPECTED_LINES).is_err());
 
         let synthetic = (0..5).map(|i| format!("c{i}\n")).collect::<String>();
+        // Non-empty hash allowlist enforces strict SHA-256 even when line count matches
+        assert!(store::verify_dict_bytes(synthetic.as_bytes(), &["0000000000000000000000000000000000000000000000000000000000000000"], 5).is_err());
+        let expected_hash = sha256_hex(synthetic.as_bytes());
+        assert!(store::verify_dict_bytes(synthetic.as_bytes(), &[expected_hash.as_str()], 5).is_ok());
+        // Empty allowlist falls back to exact line count verification
         assert!(store::verify_dict_bytes(synthetic.as_bytes(), &[], 5).is_ok());
         assert!(store::verify_dict_bytes(synthetic.as_bytes(), &[], 6).is_err());
+    }
+
+    #[test]
+    fn downloading_guard_disarm_prevents_clearing_concurrent_init() {
+        // Armed guard clears downloading on drop (simulating panic/cancellation)
+        {
+            let mut g = global_state().write().unwrap();
+            g.downloading = true;
+        }
+        {
+            let _guard = DownloadingGuard::new();
+        }
+        assert!(
+            !global_state().read().unwrap().downloading,
+            "armed guard must clear downloading on drop"
+        );
+
+        // Disarmed guard must NOT clobber a newly started concurrent init's downloading flag
+        let mut guard = DownloadingGuard::new();
+        guard.disarm();
+        {
+            let mut g = global_state().write().unwrap();
+            g.downloading = true;
+        }
+        drop(guard);
+        assert!(
+            global_state().read().unwrap().downloading,
+            "disarmed guard must not clear another task's downloading flag"
+        );
+        // Clean up global test state
+        global_state().write().unwrap().downloading = false;
     }
 
     #[test]

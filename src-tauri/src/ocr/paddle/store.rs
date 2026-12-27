@@ -174,8 +174,11 @@ fn verify_file_sha256(path: &Path, valid_hashes: &[&str]) -> bool {
 
 pub(super) fn verify_dict_bytes(bytes: &[u8], valid_hashes: &[&str], expected_lines: usize) -> Result<(), String> {
     let actual = sha256_hex(bytes);
-    if valid_hashes.iter().any(|h| h.eq_ignore_ascii_case(&actual)) {
-        return Ok(());
+    if !valid_hashes.is_empty() {
+        if valid_hashes.iter().any(|h| h.eq_ignore_ascii_case(&actual)) {
+            return Ok(());
+        }
+        return Err(format!("字典 SHA-256 校验不匹配 ({actual})"));
     }
     let txt = std::str::from_utf8(bytes)
         .map_err(|_| format!("字典非合法 UTF-8 且 SHA-256 不匹配 ({actual})"))?;
@@ -196,11 +199,15 @@ fn verify_dict_file(path: &Path, valid_hashes: &[&str], expected_lines: usize) -
     verify_dict_bytes(&bytes, valid_hashes, expected_lines).is_ok()
 }
 
+const MAX_MODEL_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DICT_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
+
 async fn download_verified_file<V>(
     client: &reqwest::Client,
     urls: &[&str],
     dest: &Path,
     expected_min_bytes: usize,
+    expected_max_bytes: usize,
     validator: V,
 ) -> Result<(), String>
 where
@@ -223,12 +230,48 @@ where
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => {
-                    if bytes.len() < expected_min_bytes {
-                        last_err = format!("{} 文件过小 ({} bytes)", url, bytes.len());
+            Ok(mut resp) if resp.status().is_success() => {
+                if let Some(cl) = resp.content_length() {
+                    if cl as usize > expected_max_bytes {
+                        last_err = format!("{url} 响应体过大 ({cl} bytes > {expected_max_bytes})");
                         continue;
                     }
+                }
+                let mut bytes: Vec<u8> = Vec::with_capacity(
+                    resp.content_length()
+                        .map(|n| (n as usize).min(expected_max_bytes))
+                        .unwrap_or(expected_min_bytes.min(expected_max_bytes)),
+                );
+                let mut read_err: Option<String> = None;
+                while let Some(chunk_res) = match resp.chunk().await {
+                    Ok(opt) => opt.map(Ok),
+                    Err(e) => Some(Err(e)),
+                } {
+                    match chunk_res {
+                        Ok(chunk) => {
+                            if bytes.len().saturating_add(chunk.len()) > expected_max_bytes {
+                                read_err = Some(format!(
+                                    "{url} 响应体超过上限 ({expected_max_bytes} bytes)"
+                                ));
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Err(e) => {
+                            read_err = Some(format!("读取响应体失败 ({url}): {e}"));
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = read_err {
+                    last_err = err;
+                    continue;
+                }
+                if bytes.len() < expected_min_bytes {
+                    last_err = format!("{} 文件过小 ({} bytes)", url, bytes.len());
+                    continue;
+                }
+                {
                     let dest_c = dest.to_path_buf();
                     let url_owned = (*url).to_string();
                     let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
@@ -255,10 +298,7 @@ where
                         }
                     }
                 }
-                Err(e) => {
-                    last_err = format!("读取响应体失败 ({url}): {e}");
-                }
-            },
+            }
             Ok(resp) => {
                 last_err = format!("HTTP {} ({url})", resp.status());
             }
@@ -315,6 +355,7 @@ pub(super) async fn resolve_or_download_model(
             spec.dict_urls,
             &dp,
             spec.dict_min_bytes,
+            MAX_DICT_DOWNLOAD_BYTES,
             move |bytes| verify_dict_bytes(bytes, spec.dict_sha256, spec.dict_expected_lines),
         )
         .await?;
@@ -333,6 +374,7 @@ pub(super) async fn resolve_or_download_model(
             spec.model_urls,
             &mp,
             spec.model_min_bytes,
+            MAX_MODEL_DOWNLOAD_BYTES,
             move |bytes| {
                 let actual = sha256_hex(bytes);
                 if spec

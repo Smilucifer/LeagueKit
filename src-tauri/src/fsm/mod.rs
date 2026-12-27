@@ -1386,14 +1386,13 @@ fn spawn_augment_ocr_watcher_with_sig(
                     *last_click = Some((Instant::now(), slot_opt));
                 }
                 Some(ocr::CardClickEvent::FlickedAway) => {
-                    // Fast click-and-flick: only treat as a confirmed card pick if the cursor was
-                    // actively hovering a card slot within the last 1.5s.
-                    if let Some(hovered_slot) = recent_hover {
-                        let slot_opt = last_click
-                            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(2))
-                            .and_then(|(_, s)| s)
-                            .or(Some(hovered_slot));
-                        *last_click = Some((Instant::now(), slot_opt));
+                    // Fast click-and-flick: require a tight <=350ms hover window so hovering a card
+                    // earlier and then clicking Reroll/Hide never misattributes a pick.
+                    let tight_hover = last_hovered
+                        .filter(|(t, _)| t.elapsed() <= Duration::from_millis(350))
+                        .map(|(_, s)| s);
+                    if let Some(hovered_slot) = tight_hover {
+                        *last_click = Some((Instant::now(), Some(hovered_slot)));
                     }
                 }
                 None => {}
@@ -1414,14 +1413,16 @@ fn spawn_augment_ocr_watcher_with_sig(
             let mut post_click_steps = 0u32;
             for _ in 0..steps {
                 if let Some(r) = rect {
-                    if let Some(slot) = ocr::detect_cursor_card_slot_n(r, card_count) {
-                        *last_hovered = Some((Instant::now(), slot));
-                    }
+                    // Sample click BEFORE updating hover so a fast flick crossing another slot
+                    // never overwrites the pre-click hovered slot.
                     record_click(
                         last_click,
                         *last_hovered,
                         ocr::detect_card_click_event(r, card_count),
                     );
+                    if let Some(slot) = ocr::detect_cursor_card_slot_n(r, card_count) {
+                        *last_hovered = Some((Instant::now(), slot));
+                    }
                 }
                 let clicked_now = last_click.map(|(t, _)| t) != prev_ts;
                 if clicked_now {
@@ -1567,7 +1568,11 @@ fn spawn_augment_ocr_watcher_with_sig(
             // Evaluate watch_tracker on RAW unhealed slots FIRST so a single post-pick background
             // false positive can NEVER be healed into a fake 3-card match that keeps the overlay stuck!
             let raw_matched_count = event.slots.iter().filter(|s| s.matched).count();
-            if raw_matched_count == 0 && !tab_held && ocr::is_riot_game_foreground() {
+            if raw_matched_count == 0
+                && event.error.is_none()
+                && !tab_held
+                && ocr::is_riot_game_foreground()
+            {
                 clean_zero_match_streak = clean_zero_match_streak.saturating_add(1);
             } else if !tab_held {
                 clean_zero_match_streak = 0;
@@ -1709,6 +1714,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                 *guard = None;
             }
             overlay::hide_overlay(&app, "overlay-augments");
+            state.bump_layout_version();
             emit_ocr_clear_targeted(&app);
         }
     });

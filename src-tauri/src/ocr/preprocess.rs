@@ -362,8 +362,10 @@ pub fn extract_multiline_text_crops(img: &BgraImage) -> Vec<BgraImage> {
     // Bonus gold / anvil lines always sit at the BOTTOM of the card body:
     // if more than 12 valid lines exist, keep the trailing (bottom-most) 12 lines.
     const MAX_BODY_LINES: usize = 12;
+    let mut dropped_prev_y1: Option<usize> = None;
     if valid_bands.len() > MAX_BODY_LINES {
         let drop_n = valid_bands.len() - MAX_BODY_LINES;
+        dropped_prev_y1 = Some(valid_bands[drop_n - 1].1);
         valid_bands.drain(0..drop_n);
     }
 
@@ -374,6 +376,8 @@ pub fn extract_multiline_text_crops(img: &BgraImage) -> Vec<BgraImage> {
         let pad_x = (bh / 2).clamp(6, 16);
         let top_limit = if idx > 0 {
             let prev_y1 = valid_bands[idx - 1].1;
+            prev_y1 + (y0.saturating_sub(prev_y1)) / 2
+        } else if let Some(prev_y1) = dropped_prev_y1 {
             prev_y1 + (y0.saturating_sub(prev_y1)) / 2
         } else {
             0
