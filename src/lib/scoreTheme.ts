@@ -12,24 +12,24 @@ export type AugmentMetaLike = Pick<AugmentCatalogItem, "name" | "level" | "level
 export function hexValueTierClass(tier: string | null | undefined): string {
   switch (tier) {
     case "夯":
-      return "border-[#f5c97a]/55 bg-[#f5c97a]/18 text-[#fcd34d]";
+      return "border-[#d8b46a]/65 bg-[#d8b46a]/20 text-[#f0d9a0]";
     case "顶级":
-      return "border-[#c084fc]/55 bg-[#a855f7]/18 text-[#e9d5ff]";
+      return "border-[#c084fc]/60 bg-[#c084fc]/18 text-[#e9d5ff]";
     case "人上人":
-      return "border-[#34d399]/50 bg-[#34d399]/15 text-[#6ee7b7]";
+      return "border-[#52e0a8]/55 bg-[#52e0a8]/14 text-[#52e0a8]";
     case "NPC":
-      return "border-[#38bdf8]/45 bg-[#38bdf8]/14 text-[#7dd3fc]";
+      return "border-[#7aa2f7]/50 bg-[#7aa2f7]/15 text-[#93c5fd]";
     case "拉完了":
-      return "border-[#f43f5e]/45 bg-[#f43f5e]/14 text-[#fda4af]";
+      return "border-[#d9778a]/55 bg-[#d9778a]/16 text-[#fda4af]";
     default:
-      return "border-white/15 bg-white/[0.06] text-[#cbd5e1]";
+      return "border-[#9a7b42]/40 bg-[#a99e8e]/12 text-[#a99e8e]";
   }
 }
 
 export function hexRarityBadgeClass(level: string | null | undefined): string {
-  if (level === "kPrismatic") return "border-[#d8b4fe]/50 bg-[#a855f7]/18 text-[#e9d5ff]";
-  if (level === "kGold") return "border-[#f5c97a]/50 bg-[#f5c97a]/16 text-[#fcd34d]";
-  return "border-[#94a3b8]/45 bg-[#64748b]/18 text-[#cbd5e1]";
+  if (level === "kPrismatic") return "border-[#c084fc]/60 bg-[#1e132b] text-[#e9d5ff]";
+  if (level === "kGold") return "border-[#d8b46a]/60 bg-[#241b0b] text-[#f0d9a0]";
+  return "border-[#a99e8e]/50 bg-[#191613] text-[#f5efe6]";
 }
 
 export function formatGameflowPhase(phase: GameflowPhase | string | null | undefined): string {
@@ -62,12 +62,12 @@ export function formatGameflowPhase(phase: GameflowPhase | string | null | undef
 export function funTagChipClass(tone: FunTagTone): string {
   switch (tone) {
     case "highlight":
-      return "border-[#f5c97a]/45 bg-[#f5c97a]/14 text-[#fcd34d]";
+      return "border-[#d8b46a]/50 bg-[#d8b46a]/15 text-[#f0d9a0]";
     case "style":
-      return "border-[#38bdf8]/40 bg-[#38bdf8]/12 text-[#7dd3fc]";
+      return "border-[#9a7b42]/45 bg-[#191613] text-[#f5efe6]";
     case "meme":
     default:
-      return "border-[#c084fc]/40 bg-[#a855f7]/14 text-[#e9d5ff]";
+      return "border-[#c084fc]/45 bg-[#c084fc]/15 text-[#e9d5ff]";
   }
 }
 
@@ -80,10 +80,10 @@ export function isSrRankedQueue(queueId: number): boolean {
 }
 
 export function augmentBorderClass(meta: AugmentMetaLike | null | undefined): string {
-  if (!meta) return "border-white/20 bg-[#27272d]";
-  if (meta.level === "kPrismatic") return "border-[#d8b4fe]/75 bg-[#581c87]/35";
-  if (meta.level === "kGold") return "border-[#f5c97a]/70 bg-[#78350f]/35";
-  return "border-[#94a3b8]/60 bg-[#334155]/35";
+  if (!meta) return "border-[#9a7b42]/30 bg-[#191613]";
+  if (meta.level === "kPrismatic") return "border-[#c084fc] bg-[#1e132b]";
+  if (meta.level === "kGold") return "border-[#d8b46a] bg-[#241b0b]";
+  return "border-[#a99e8e]/65 bg-[#191613]";
 }
 
 export function augmentTooltip(augId: number, meta: AugmentMetaLike | null | undefined): string {
@@ -103,54 +103,54 @@ export function tierBadge(tier: MainTier, confidence?: ConfidenceLevel): TierBad
     case "tierS":
       return {
         label: "S · 大腿",
-        cls: "border-[#f5c97a]/50 bg-[#f5c97a]/15 text-[#fcd34d]" + dashed,
+        cls: "border-[#d8b46a]/70 bg-[#d8b46a]/18 text-[#f0d9a0]" + dashed,
       };
     case "tierA":
       return {
         label: "A · 上等马",
-        cls: "border-[#34d399]/45 bg-[#34d399]/14 text-[#6ee7b7]" + dashed,
+        cls: "border-[#52e0a8]/55 bg-[#52e0a8]/14 text-[#52e0a8]" + dashed,
       };
     case "tierB":
       return {
         label: "B · 中等马",
-        cls: "border-[#38bdf8]/40 bg-[#38bdf8]/12 text-[#7dd3fc]" + dashed,
+        cls: "border-[#7aa2f7]/55 bg-[#7aa2f7]/14 text-[#93c5fd]" + dashed,
       };
     case "tierC":
       return {
         label: "C · 下等马",
-        cls: "border-[#fb923c]/45 bg-[#fb923c]/14 text-[#fdba74]" + dashed,
+        cls: "border-[#fdba74]/50 bg-[#fdba74]/14 text-[#fdba74]" + dashed,
       };
     case "tierD":
       return {
         label: "D · 混子",
-        cls: "border-[#f43f5e]/45 bg-[#f43f5e]/14 text-[#fda4af]" + dashed,
+        cls: "border-[#d9778a]/55 bg-[#d9778a]/15 text-[#fda4af]" + dashed,
       };
     default:
       return {
         label: "样本不足",
-        cls: "border-white/15 bg-white/[0.05] text-white/65",
+        cls: "border-[#9a7b42]/40 bg-[#a99e8e]/12 text-[#a99e8e]",
       };
   }
 }
 
 /** Color scale for 30-match aggregated scores (cutpoints: 7.50 / 7.25 / 6.75 / 6.50). */
 export function aggregateScoreColor(score: number | null | undefined): string {
-  if (score === null || score === undefined) return "text-white/50";
-  if (score >= 7.5) return "text-[#f5c97a]";
-  if (score >= 7.25) return "text-[#6ee7b7]";
-  if (score >= 6.75) return "text-[#7dd3fc]";
+  if (score === null || score === undefined) return "text-[#a99e8e]/70";
+  if (score >= 7.5) return "text-[#f0d9a0]";
+  if (score >= 7.25) return "text-[#52e0a8]";
+  if (score >= 6.75) return "text-[#93c5fd]";
   if (score >= 6.5) return "text-[#fdba74]";
-  return "text-[#fb7185]";
+  return "text-[#fda4af]";
 }
 
 /** Color scale for single-match OP.GG 10-point scores (cutpoints: 8.1 / 7.4 / 6.6 / 5.9). */
 export function singleMatchScoreColor(score: number | null | undefined): string {
-  if (score === null || score === undefined) return "text-white/45";
-  if (score >= 8.1) return "text-[#f5c97a]";
-  if (score >= 7.4) return "text-[#6ee7b7]";
-  if (score >= 6.6) return "text-[#7dd3fc]";
+  if (score === null || score === undefined) return "text-[#a99e8e]/70";
+  if (score >= 8.1) return "text-[#f0d9a0]";
+  if (score >= 7.4) return "text-[#52e0a8]";
+  if (score >= 6.6) return "text-[#93c5fd]";
   if (score >= 5.9) return "text-[#fdba74]";
-  return "text-[#fb7185]";
+  return "text-[#fda4af]";
 }
 
 export function formatSingleScore(score: number | null | undefined): string {

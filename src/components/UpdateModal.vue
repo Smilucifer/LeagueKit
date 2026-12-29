@@ -52,219 +52,236 @@ onUnmounted(() => {
   <Teleport to="body">
     <div
       v-if="store.updateModalOpen"
-      class="fixed inset-0 z-[120] flex items-center justify-center bg-[#04070e]/75 p-5 backdrop-blur-sm"
+      class="fixed inset-0 z-[120] flex items-center justify-center bg-[#0b0a09]/85 p-5"
       @click.self="close"
     >
       <div
         role="dialog"
         aria-modal="true"
-        class="w-full max-w-[540px] overflow-hidden rounded-2xl border bg-gradient-to-b from-[#131c2e] to-[#0c1220] shadow-[0_28px_70px_rgba(0,0,0,0.85)]"
-        :class="hasUpdate ? 'border-[#38bdf8]/40' : 'border-white/[0.14]'"
+        aria-labelledby="update-modal-title"
+        class="chamfer-lg w-full max-w-[540px]"
+        :class="hasUpdate ? 'gilded-frame-gold' : 'gilded-frame'"
       >
-        <!-- Header -->
-        <div class="flex items-start justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
-          <div>
-            <h3 class="flex items-center gap-2 text-[16px] font-extrabold text-white">
-              <ScrollText v-if="!hasUpdate" class="h-4 w-4 text-[#5eead4]" />
-              <span>{{ hasUpdate ? "发现 LeagueKit 新版本" : "LeagueKit 更新日志" }}</span>
-            </h3>
+        <div class="chamfer-lg relative overflow-hidden bg-[#13110f]">
+          <!-- Four Corner Diamond Rivets -->
+          <span class="diamond-rivet pointer-events-none absolute left-2.5 top-2.5 z-10" />
+          <span class="diamond-rivet pointer-events-none absolute right-2.5 top-2.5 z-10" />
+          <span class="diamond-rivet pointer-events-none absolute bottom-2.5 left-2.5 z-10" />
+          <span class="diamond-rivet pointer-events-none absolute bottom-2.5 right-2.5 z-10" />
 
-            <!-- Update Available Subtitle -->
-            <div
-              v-if="hasUpdate && store.updateInfo"
-              class="num mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[#94a3b8]"
-            >
-              <span>当前 v{{ currentVersion }}</span>
-              <span>→</span>
-              <span
-                class="rounded-md border border-[#38bdf8]/40 bg-[#38bdf8]/15 px-2 py-0.5 text-[11.5px] font-extrabold text-[#7dd3fc]"
+          <!-- Header -->
+          <div class="flex items-start justify-between gap-3 border-b border-[#9a7b42]/30 bg-[#0e0c0a] px-6 py-4">
+            <div>
+              <h3
+                id="update-modal-title"
+                class="font-display flex items-center gap-2 text-[16px] font-bold tracking-wide text-[#f5efe6]"
               >
-                v{{ store.updateInfo.latestVersion }}
-                <template v-if="store.updateInfo.setupSizeBytes > 0">
-                  ({{ (store.updateInfo.setupSizeBytes / 1048576).toFixed(1) }} MiB · SHA-256 校验)
-                </template>
-              </span>
-            </div>
+                <ScrollText v-if="!hasUpdate" class="h-4 w-4 text-[#d8b46a]" />
+                <span>{{ hasUpdate ? "发现 LeagueKit 新版本" : "LeagueKit 更新日志" }}</span>
+              </h3>
 
-            <!-- Changelog History Subtitle -->
-            <div v-else class="num mt-1 flex flex-wrap items-center gap-2 text-[12px] text-[#94a3b8]">
-              <span>当前 v{{ currentVersion }}</span>
-              <span
-                v-if="store.updateChecking"
-                class="rounded-md border border-[#38bdf8]/35 bg-[#38bdf8]/12 px-2 py-0.5 text-[11px] font-medium text-[#7dd3fc]"
-              >
-                正在检查更新…
-              </span>
-              <span
-                v-else-if="store.updateInfo && !store.updateInfo.error"
-                class="rounded-md border border-[#5eead4]/35 bg-[#5eead4]/12 px-2 py-0.5 text-[11px] font-semibold text-[#5eead4]"
-              >
-                已是最新版本
-              </span>
-              <span
-                v-else-if="store.updateInfo?.error"
-                class="rounded-md border border-[#f5c97a]/40 bg-[#f5c97a]/12 px-2 py-0.5 text-[11px] font-medium text-[#fde68a]"
-                :title="store.updateInfo.error"
-              >
-                检查更新失败
-              </span>
-              <span
-                v-else
-                class="rounded-md border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[11px] text-[#cbd5e1]"
-              >
-                历史版本记录
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            class="grid h-7 w-7 cursor-pointer place-items-center rounded-lg border border-white/[0.1] bg-white/[0.05] text-[#9aa5b8] transition-colors hover:bg-white/[0.12] hover:text-white disabled:opacity-40"
-            :disabled="store.updateInstalling"
-            title="关闭"
-            @click="close"
-          >
-            <X class="h-4 w-4" />
-          </button>
-        </div>
-
-        <!-- Body: Standalone Concise Version History -->
-        <div class="flex flex-col gap-3.5 px-5 py-4">
-          <div class="flex items-center justify-between text-[12px] font-bold text-[#94a3b8]">
-            <span>版本更新记录</span>
-            <span class="num text-[11px] font-normal text-[#64748b]">
-              共 {{ displayedChangelog.length }} 个版本
-            </span>
-          </div>
-
-          <div class="flex max-h-[320px] flex-col gap-2.5 overflow-y-auto pr-1">
-            <div
-              v-for="(entry, idx) in displayedChangelog"
-              :key="entry.version"
-              class="rounded-[10px] border px-3.5 py-2.5"
-              :class="
-                hasUpdate
-                  ? idx === 0 || entry.version === store.updateInfo?.latestVersion
-                    ? 'border-[#38bdf8]/35 bg-[#38bdf8]/[0.08]'
-                    : 'border-white/[0.08] bg-white/[0.03]'
-                  : entry.version === currentVersion
-                    ? 'border-[#5eead4]/35 bg-[#5eead4]/[0.07]'
-                    : 'border-white/[0.08] bg-white/[0.03]'
-              "
-            >
-              <div class="mb-1.5 flex items-center justify-between gap-2">
-                <div class="num flex items-center gap-2 text-[13px] font-extrabold text-white">
-                  <span>v{{ entry.version }}</span>
-                  <span
-                    v-if="hasUpdate && entry.version === store.updateInfo?.latestVersion"
-                    class="rounded bg-[#38bdf8] px-1.5 py-[1px] text-[10px] font-extrabold text-[#071320]"
-                  >
-                    最新版本
-                  </span>
-                  <span
-                    v-else-if="entry.version === currentVersion"
-                    class="rounded border px-1.5 py-[1px] text-[10px] font-semibold"
-                    :class="
-                      hasUpdate
-                        ? 'border-white/15 bg-white/[0.08] text-[#cbd5e1]'
-                        : 'border-[#5eead4]/40 bg-[#5eead4]/15 text-[#5eead4]'
-                    "
-                  >
-                    当前版本
-                  </span>
-                </div>
-                <span class="num text-[11px] text-[#7c8ea6]">{{ entry.date }}</span>
-              </div>
-              <ul class="m-0 flex list-disc flex-col gap-1 pl-4 text-[12px] leading-relaxed text-[#cbd5e1]">
-                <li v-for="(h, hi) in entry.highlights" :key="hi">{{ h }}</li>
-              </ul>
-            </div>
-          </div>
-
-          <div
-            v-if="hasUpdate && store.updateInfo && !store.updateInfo.expectedSha256"
-            class="rounded-lg border border-[#f5c97a]/40 bg-[#f5c97a]/10 px-3 py-2 text-[12px] text-[#fde68a]"
-          >
-            {{
-              store.updateInfo.error ||
-              "该版本缺少 SHA256SUMS.txt 校验文件，无法自动安装，请前往 GitHub Release 手动下载。"
-            }}
-          </div>
-
-          <div v-if="hasUpdate && store.updateProgress" class="flex flex-col gap-1.5">
-            <div class="flex items-center justify-between text-[11.5px] text-[#bae6fd]">
-              <span>{{ store.updateProgress.message }}</span>
-              <span v-if="store.updateProgress.stage === 'downloading'" class="num font-extrabold">
-                {{ store.updateProgress.percent }}%
-              </span>
-            </div>
-            <div class="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+              <!-- Update Available Subtitle -->
               <div
-                class="h-full rounded-full transition-all duration-200"
+                v-if="hasUpdate && store.updateInfo"
+                class="font-tech mt-1.5 flex flex-wrap items-center gap-2 text-[12px] text-[#a99e8e]"
+              >
+                <span>当前 v{{ currentVersion }}</span>
+                <span class="text-[#d8b46a]">→</span>
+                <span
+                  class="chamfer-sm border border-[#d8b46a]/60 bg-[#241d13] px-2 py-0.5 text-[11.5px] font-bold text-[#f0d9a0]"
+                >
+                  v{{ store.updateInfo.latestVersion }}
+                  <template v-if="store.updateInfo.setupSizeBytes > 0">
+                    ({{ (store.updateInfo.setupSizeBytes / 1048576).toFixed(1) }} MiB · SHA-256 校验)
+                  </template>
+                </span>
+              </div>
+
+              <!-- Changelog History Subtitle -->
+              <div v-else class="font-tech mt-1.5 flex flex-wrap items-center gap-2 text-[12px] text-[#a99e8e]">
+                <span>当前 v{{ currentVersion }}</span>
+                <span
+                  v-if="store.updateChecking"
+                  class="chamfer-sm border border-[#7aa2f7]/40 bg-[#7aa2f7]/12 px-2 py-0.5 text-[11px] font-semibold text-[#93c5fd]"
+                >
+                  正在检查更新…
+                </span>
+                <span
+                  v-else-if="store.updateInfo && !store.updateInfo.error"
+                  class="chamfer-sm border border-[#52e0a8]/40 bg-[#52e0a8]/12 px-2 py-0.5 text-[11px] font-semibold text-[#52e0a8]"
+                >
+                  已是最新版本
+                </span>
+                <span
+                  v-else-if="store.updateInfo?.error"
+                  class="chamfer-sm border border-[#fdba74]/45 bg-[#fdba74]/12 px-2 py-0.5 text-[11px] font-semibold text-[#fdba74]"
+                  :title="store.updateInfo.error"
+                >
+                  检查更新失败
+                </span>
+                <span
+                  v-else
+                  class="chamfer-sm border border-[#9a7b42]/35 bg-[#191613] px-2 py-0.5 text-[11px] text-[#d8b46a]"
+                >
+                  历史版本记录
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              class="chamfer-sm grid h-7 w-7 cursor-pointer place-items-center border border-[#9a7b42]/35 bg-[#191613] text-[#a99e8e] transition-colors hover:border-[#d8b46a]/65 hover:bg-[#241d13] hover:text-[#f0d9a0] disabled:opacity-40"
+              :disabled="store.updateInstalling"
+              title="关闭"
+              aria-label="关闭更新日志弹窗"
+              @click="close"
+            >
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+
+          <!-- Body: Standalone Concise Version History -->
+          <div class="flex flex-col gap-3.5 px-6 py-4">
+            <div class="flex items-center justify-between text-[12px] font-bold text-[#a99e8e]">
+              <span>版本更新记录</span>
+              <span class="font-tech text-[11px] font-semibold text-[#a99e8e]">
+                共 {{ displayedChangelog.length }} 个版本
+              </span>
+            </div>
+
+            <div class="flex max-h-[320px] flex-col gap-2.5 overflow-y-auto pr-1">
+              <div
+                v-for="(entry, idx) in displayedChangelog"
+                :key="entry.version"
+                class="chamfer-sm border px-3.5 py-2.5"
                 :class="
-                  store.updateProgress.stage === 'error'
-                    ? 'bg-[#fb7185]'
-                    : 'bg-gradient-to-r from-[#38bdf8] to-[#34d399]'
+                  hasUpdate
+                    ? idx === 0 || entry.version === store.updateInfo?.latestVersion
+                      ? 'border-[#d8b46a]/60 bg-[#241d13]'
+                      : 'border-[#9a7b42]/25 bg-[#191613]'
+                    : entry.version === currentVersion
+                      ? 'border-[#d8b46a]/55 bg-[#241d13]'
+                      : 'border-[#9a7b42]/25 bg-[#191613]'
                 "
-                :style="{
-                  width:
-                    store.updateProgress.stage === 'verifying' ||
-                    store.updateProgress.stage === 'installing'
-                      ? '100%'
-                      : `${store.updateProgress.percent}%`,
-                }"
-              />
+              >
+                <div class="mb-1.5 flex items-center justify-between gap-2">
+                  <div class="font-tech flex items-center gap-2 text-[13.5px] font-bold text-[#f5efe6]">
+                    <span>v{{ entry.version }}</span>
+                    <span
+                      v-if="hasUpdate && entry.version === store.updateInfo?.latestVersion"
+                      class="chamfer-sm bg-[#d8b46a] px-1.5 py-[1px] text-[10px] font-extrabold text-[#0b0a09]"
+                    >
+                      最新版本
+                    </span>
+                    <span
+                      v-else-if="entry.version === currentVersion"
+                      class="chamfer-sm border px-1.5 py-[1px] text-[10px] font-semibold"
+                      :class="
+                        hasUpdate
+                          ? 'border-[#9a7b42]/35 bg-[#191613] text-[#a99e8e]'
+                          : 'border-[#d8b46a]/55 bg-[#241d13] text-[#f0d9a0]'
+                      "
+                    >
+                      当前版本
+                    </span>
+                  </div>
+                  <span class="font-tech text-[11px] text-[#a99e8e]">{{ entry.date }}</span>
+                </div>
+                <ul class="m-0 flex list-disc flex-col gap-1 pl-4 text-[12px] leading-relaxed text-[#f5efe6]/85 marker:text-[#d8b46a]">
+                  <li v-for="(h, hi) in entry.highlights" :key="hi">{{ h }}</li>
+                </ul>
+              </div>
+            </div>
+
+            <div
+              v-if="hasUpdate && store.updateInfo && !store.updateInfo.expectedSha256"
+              class="chamfer-sm border border-[#fdba74]/45 bg-[#fdba74]/10 px-3 py-2 text-[12px] text-[#fdba74]"
+            >
+              {{
+                store.updateInfo.error ||
+                "该版本缺少 SHA256SUMS.txt 校验文件，无法自动安装，请前往 GitHub Release 手动下载。"
+              }}
+            </div>
+
+            <div v-if="hasUpdate && store.updateProgress" class="flex flex-col gap-1.5">
+              <div class="flex items-center justify-between text-[11.5px] text-[#f0d9a0]">
+                <span>{{ store.updateProgress.message }}</span>
+                <span v-if="store.updateProgress.stage === 'downloading'" class="font-tech font-bold">
+                  {{ store.updateProgress.percent }}%
+                </span>
+              </div>
+              <div class="h-1.5 w-full overflow-hidden border border-[#9a7b42]/25 bg-[#221e19]">
+                <div
+                  class="h-full transition-all duration-200"
+                  :class="
+                    store.updateProgress.stage === 'error'
+                      ? 'bg-[#d9778a]'
+                      : 'bg-gradient-to-r from-[#d8b46a] to-[#f0d9a0]'
+                  "
+                  :style="{
+                    width:
+                      store.updateProgress.stage === 'verifying' ||
+                      store.updateProgress.stage === 'installing'
+                        ? '100%'
+                        : `${store.updateProgress.percent}%`,
+                  }"
+                />
+              </div>
             </div>
           </div>
-        </div>
 
-        <!-- Footer -->
-        <div
-          class="flex items-center justify-between gap-3 border-t border-white/[0.08] bg-black/25 px-5 py-3"
-        >
-          <span class="text-[11px] text-[#7c8ea6]">
-            {{ hasUpdate ? "保留战绩库、OCR 模型与全部布局配置" : "支持应用内静默更新与 SHA-256 校验" }}
-          </span>
-          <div class="flex items-center gap-2">
-            <template v-if="hasUpdate && store.updateInfo">
-              <button
-                type="button"
-                class="cursor-pointer rounded-lg border border-white/[0.12] bg-white/[0.05] px-3.5 py-1.5 text-[12.5px] font-semibold text-[#cbd5e1] transition-colors hover:bg-white/[0.1] hover:text-white disabled:opacity-40"
-                :disabled="store.updateInstalling"
-                @click="close"
-              >
-                稍后再说
-              </button>
-              <button
-                type="button"
-                class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#38bdf8]/70 bg-gradient-to-r from-[#0284c7] to-[#2563eb] px-4 py-1.5 text-[12.5px] font-bold text-white shadow-[0_4px_16px_rgba(2,132,199,0.35)] transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
-                :disabled="store.updateInstalling || !store.updateInfo.expectedSha256"
-                @click="store.installUpdate"
-              >
-                <Download class="h-3.5 w-3.5" />
-                {{ store.updateInstalling ? "正在更新…" : "立即更新并重启" }}
-              </button>
-            </template>
+          <!-- Footer -->
+          <div
+            class="flex items-center justify-between gap-3 border-t border-[#9a7b42]/30 bg-[#0e0c0a] px-6 py-3.5"
+          >
+            <span class="text-[11px] text-[#a99e8e]">
+              {{ hasUpdate ? "保留战绩库、OCR 模型与全部布局配置" : "支持应用内静默更新与 SHA-256 校验" }}
+            </span>
+            <div class="flex items-center gap-2">
+              <template v-if="hasUpdate && store.updateInfo">
+                <button
+                  type="button"
+                  class="chamfer-sm cursor-pointer whitespace-nowrap border border-[#9a7b42]/40 bg-[#191613] px-3.5 py-1.5 text-[12.5px] font-semibold text-[#a99e8e] transition-colors hover:border-[#d8b46a]/60 hover:bg-[#241d13] hover:text-[#f5efe6] disabled:opacity-40"
+                  :disabled="store.updateInstalling"
+                  @click="close"
+                >
+                  稍后再说
+                </button>
+                <button
+                  type="button"
+                  class="gilded-frame-gold chamfer-sm inline-flex cursor-pointer whitespace-nowrap transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-50"
+                  :disabled="store.updateInstalling || !store.updateInfo.expectedSha256"
+                  @click="store.installUpdate"
+                >
+                  <span
+                    class="cta-gold-surface chamfer-sm flex items-center gap-1.5 whitespace-nowrap px-4 py-1.5 text-[12.5px] font-bold text-[#f0d9a0]"
+                  >
+                    <Download class="h-3.5 w-3.5 text-[#d8b46a]" />
+                    {{ store.updateInstalling ? "正在更新…" : "立即更新并重启" }}
+                  </span>
+                </button>
+              </template>
 
-            <template v-else>
-              <button
-                v-if="store.inTauri"
-                type="button"
-                class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/[0.12] bg-white/[0.05] px-3 py-1.5 text-[12px] font-medium text-[#cbd5e1] transition-colors hover:bg-white/[0.1] hover:text-white disabled:opacity-50"
-                :disabled="store.updateChecking"
-                @click="store.checkForUpdates(false)"
-              >
-                <RefreshCw class="h-3.5 w-3.5" :class="store.updateChecking ? 'animate-spin' : ''" />
-                {{ store.updateChecking ? "检查中…" : "检查更新" }}
-              </button>
-              <button
-                type="button"
-                class="cursor-pointer rounded-lg border border-white/[0.12] bg-white/[0.08] px-3.5 py-1.5 text-[12.5px] font-semibold text-white transition-colors hover:bg-white/[0.14]"
-                @click="close"
-              >
-                关闭
-              </button>
-            </template>
+              <template v-else>
+                <button
+                  v-if="store.inTauri"
+                  type="button"
+                  class="chamfer-sm inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#9a7b42]/40 bg-[#191613] px-3 py-1.5 text-[12px] font-medium text-[#f5efe6] transition-colors hover:border-[#d8b46a]/65 hover:bg-[#241d13] hover:text-[#f0d9a0] disabled:opacity-50"
+                  :disabled="store.updateChecking"
+                  @click="store.checkForUpdates(false)"
+                >
+                  <RefreshCw class="h-3.5 w-3.5 text-[#d8b46a]" :class="store.updateChecking ? 'animate-spin' : ''" />
+                  {{ store.updateChecking ? "检查中…" : "检查更新" }}
+                </button>
+                <button
+                  type="button"
+                  class="chamfer-sm cursor-pointer whitespace-nowrap border border-[#d8b46a]/55 bg-[#241d13] px-3.5 py-1.5 text-[12.5px] font-semibold text-[#f0d9a0] transition-colors hover:border-[#f0d9a0] hover:bg-[#2a2112]"
+                  @click="close"
+                >
+                  关闭
+                </button>
+              </template>
+            </div>
           </div>
         </div>
       </div>

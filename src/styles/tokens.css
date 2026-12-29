@@ -1,14 +1,51 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #101013;
-  --sidebar-bg: #151518;
-  --surface: #1b1b1f;
-  --well: #141418;
-  --hairline: rgba(255, 255, 255, 0.08);
-  --text: rgba(255, 255, 255, 0.92);
-  /* Crisp Windows ClearType native font stack (matches LeagueAkari sharpness, avoids Bahnschrift blur) */
-  --font-sans: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+  /* Obsidian Gilded Blueprint (DESIGN.md Single Source of Truth) */
+  --obsidian: #0b0a09;
+  --chrome: #0e0c0a;
+  --charcoal: #13110f;
+  --defeat-bg: #141111;
+  --panel: #191613;
+  --elevated: #221e19;
+  --active-gold-bg: #241d13;
+  --surface-prismatic: #1e132b;
+  --surface-gold-slot: #241b0b;
+  --surface-cta: #2a2112;
+
+  --gold: #d8b46a;
+  --gold-dim: #9a7b42;
+  --gold-bright: #f0d9a0;
+  --gold-deep: #785a28;
+
+  --ivory: #f5efe6;
+  --parchment: #a99e8e;
+
+  --victory: #7aa2f7;
+  --victory-text: #93c5fd;
+  --defeat: #d9778a;
+  --defeat-text: #fda4af;
+  --remake: #94a3b8;
+  --prismatic: #c084fc;
+  --prismatic-text: #e9d5ff;
+  --tier-s: #f0d9a0;
+  --tier-a: #52e0a8;
+  --tier-b: #7aa2f7;
+  --tier-c: #fdba74;
+  --tier-d: #fda4af;
+
+  /* Legacy variable aliases (mapped cleanly to Obsidian Gilded Blueprint) */
+  --bg: var(--obsidian);
+  --sidebar-bg: var(--chrome);
+  --surface: var(--charcoal);
+  --well: var(--panel);
+  --hairline: rgba(154, 123, 66, 0.30);
+  --text: var(--ivory);
+
+  /* Crisp Windows ClearType local font stacks (zero external font CDN) */
+  --font-display: "Cinzel", "Noto Sans SC", Georgia, "Songti SC", "STSong", serif;
+  --font-tech: "Rajdhani", "Cascadia Mono", "Noto Sans SC", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font-sans: "Noto Sans SC", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
 }
 
 * {
@@ -25,16 +62,18 @@ body,
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.45;
-  color: var(--text);
+  color: var(--ivory);
   user-select: none;
+  -webkit-font-smoothing: antialiased;
 }
 
 html[data-surface="main"],
 html[data-surface="main"] body {
-  background: var(--bg);
+  background: var(--obsidian);
   overflow: hidden;
 }
 
+/* Overlays MUST remain 100% transparent */
 html[data-surface^="overlay-"],
 html[data-surface^="overlay-"] body {
   background: transparent !important;
@@ -43,102 +82,215 @@ html[data-surface^="overlay-"] body {
 
 .num {
   font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
 }
 
-/* Pure Obsidian Neutral Dark Materials (zero backdrop-filter blur -> 60fps Windows resize) */
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-tech {
+  font-family: var(--font-tech);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
+}
+
+/* ================= Obsidian Gilded Blueprint Materials (Zero backdrop-filter) ================= */
+.obsidian-bg {
+  background-color: var(--obsidian);
+  background-image:
+    radial-gradient(circle at 55% 0%, rgba(216, 180, 106, 0.08) 0%, transparent 52%),
+    linear-gradient(180deg, #0e0c0a 0%, #0b0a09 100%);
+}
+
+/* 3-tier 45-degree Hextech chamfers */
+.chamfer-lg {
+  clip-path: polygon(
+    14px 0,
+    calc(100% - 14px) 0,
+    100% 14px,
+    100% calc(100% - 14px),
+    calc(100% - 14px) 100%,
+    14px 100%,
+    0 calc(100% - 14px),
+    0 14px
+  );
+}
+
+.chamfer-md {
+  clip-path: polygon(
+    10px 0,
+    calc(100% - 10px) 0,
+    100% 10px,
+    100% calc(100% - 10px),
+    calc(100% - 10px) 100%,
+    10px 100%,
+    0 calc(100% - 10px),
+    0 10px
+  );
+}
+
+.chamfer-md-top {
+  clip-path: polygon(
+    10px 0,
+    calc(100% - 10px) 0,
+    100% 10px,
+    100% 100%,
+    0 100%,
+    0 10px
+  );
+}
+
+.contain-match-card {
+  contain: layout style;
+}
+
+.chamfer-sm {
+  clip-path: polygon(
+    6px 0,
+    calc(100% - 6px) 0,
+    100% 6px,
+    100% calc(100% - 6px),
+    calc(100% - 6px) 100%,
+    6px 100%,
+    0 calc(100% - 6px),
+    0 6px
+  );
+}
+
+/* 1px gilded metallic bevel frames for chamfered containers */
+.gilded-frame {
+  background: linear-gradient(
+    135deg,
+    rgba(216, 180, 106, 0.45) 0%,
+    rgba(154, 123, 66, 0.16) 55%,
+    rgba(240, 217, 160, 0.28) 100%
+  );
+  padding: 1px;
+}
+
+.gilded-frame-gold {
+  background: linear-gradient(135deg, #f0d9a0 0%, #d8b46a 45%, #785a28 100%);
+  padding: 1px;
+}
+
+.gilded-frame-victory {
+  background: linear-gradient(
+    135deg,
+    rgba(122, 162, 247, 0.50) 0%,
+    rgba(154, 123, 66, 0.22) 55%,
+    rgba(216, 180, 106, 0.28) 100%
+  );
+  padding: 1px;
+}
+
+.gilded-frame-defeat {
+  background: linear-gradient(
+    135deg,
+    rgba(217, 119, 138, 0.50) 0%,
+    rgba(154, 123, 66, 0.22) 55%,
+    rgba(216, 180, 106, 0.25) 100%
+  );
+  padding: 1px;
+}
+
+.cta-gold-surface {
+  background: linear-gradient(135deg, #2a2112 0%, #17130c 60%, #241c0f 100%);
+}
+
+.cta-gold-surface:hover {
+  background: linear-gradient(135deg, #352916 0%, #1d170e 60%, #2e2312 100%);
+}
+
+.diamond-rivet {
+  width: 6px;
+  height: 6px;
+  transform: rotate(45deg);
+  background: rgba(216, 180, 106, 0.72);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+/* ================= Shell & Shared Controls ================= */
 .mac-shell {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 0 0 1px rgba(154, 123, 66, 0.28);
 }
 
 .mac-sidebar {
-  background: var(--sidebar-bg);
-  border-right: 1px solid var(--hairline);
+  background: var(--chrome);
+  border-right: 1px solid rgba(154, 123, 66, 0.30);
 }
 
 .mac-titlebar {
-  background: #141418;
-  border-bottom: 1px solid var(--hairline);
+  background: var(--chrome);
+  border-bottom: 1px solid rgba(154, 123, 66, 0.30);
 }
 
-.mac-card {
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-}
-
-.mac-well {
-  background: var(--well);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 8px;
-}
-
-/* LeagueAkari Subtle Outcome Card Washes */
-.match-card-win {
-  background: linear-gradient(90deg, rgba(37, 99, 235, 0.16) 0%, #1b1b1f 55%);
-  border-color: rgba(59, 130, 246, 0.30);
-  contain: layout style;
-}
-
-.match-card-loss {
-  background: linear-gradient(90deg, rgba(190, 18, 60, 0.16) 0%, #1b1b1f 55%);
-  border-color: rgba(244, 63, 94, 0.30);
-  contain: layout style;
-}
-
-.match-card-remake {
-  background: linear-gradient(90deg, rgba(113, 113, 122, 0.16) 0%, #1b1b1f 55%);
-  border-color: rgba(161, 161, 170, 0.22);
-  contain: layout style;
-}
-
-/* Segmented Tabs */
+/* Segmented Tabs (Chamfered Obsidian Gold) */
 .mac-segmented {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 3px;
-  border-radius: 8px;
-  background: #141418;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 0;
+  background: var(--charcoal);
+  border: 1px solid rgba(154, 123, 66, 0.35);
 }
 
 .mac-segmented > button,
 .mac-seg-btn {
   border: 1px solid transparent;
   background: transparent;
-  border-radius: 6px;
-  padding: 5px 12px;
-  font-size: 12px;
+  border-radius: 0;
+  padding: 4px 11px;
+  font-size: 11.5px;
   font-weight: 500;
   line-height: 1.25;
-  color: rgba(255, 255, 255, 0.65);
-  transition: background-color 120ms ease, color 120ms ease;
+  color: var(--parchment);
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .mac-segmented > button:hover,
 .mac-seg-btn:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.06);
+  color: var(--ivory);
+  background: rgba(216, 180, 106, 0.08);
 }
 
 .mac-segmented > button.is-active,
 .mac-seg-btn.active {
-  background: #28282f;
-  border-color: rgba(255, 255, 255, 0.14);
-  color: #ffffff;
+  background: var(--active-gold-bg);
+  border-color: rgba(216, 180, 106, 0.55);
+  color: var(--gold-bright);
   font-weight: 600;
 }
 
-/* Refined Range Slider */
+/* Refined Gilded Range Slider */
 input[type="range"].mac-range {
   -webkit-appearance: none;
   appearance: none;
-  height: 4px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.14);
+  height: 20px;
+  padding: 0 3px;
+  border-radius: 0;
+  background: transparent;
   outline: none;
   cursor: pointer;
+}
+
+input[type="range"].mac-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 0;
+  background: var(--elevated);
 }
 
 input[type="range"].mac-range::-webkit-slider-thumb {
@@ -146,16 +298,24 @@ input[type="range"].mac-range::-webkit-slider-thumb {
   appearance: none;
   width: 14px;
   height: 14px;
-  border-radius: 999px;
-  background: #f8fafc;
-  border: 0.5px solid rgba(0, 0, 0, 0.25);
+  margin-top: -5px;
+  border-radius: 0;
+  background: var(--gold-bright);
+  border: 1px solid var(--obsidian);
+  transform: rotate(45deg);
   cursor: pointer;
 }
 
-/* Crisp Thin Scrollbar */
+input[type="range"].mac-range:focus-visible::-webkit-slider-thumb {
+  background: var(--ivory);
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px rgba(216, 180, 106, 0.65);
+}
+
+/* Crisp Thin Gilded Scrollbar */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -163,10 +323,10 @@ input[type="range"].mac-range::-webkit-slider-thumb {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.16);
-  border-radius: 3px;
+  background: rgba(154, 123, 66, 0.38);
+  border-radius: 0;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.30);
+  background: rgba(216, 180, 106, 0.62);
 }

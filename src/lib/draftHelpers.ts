@@ -22,26 +22,26 @@ export function heroGradeFromRow(row?: HexHeroRankRow): string {
 export function gradeBadgeCls(grade: string): string {
   switch (grade) {
     case "S":
-      return "border-[#f5c97a]/85 bg-gradient-to-b from-[#f5c97a]/35 to-[#d97706]/30 text-[#fde68a]";
+      return "border-[#d8b46a]/75 bg-[#d8b46a]/20 text-[#f0d9a0]";
     case "A":
-      return "border-[#34d399]/75 bg-[#10b981]/24 text-[#6ee7b7]";
+      return "border-[#52e0a8]/60 bg-[#52e0a8]/15 text-[#52e0a8]";
     case "B":
-      return "border-[#38bdf8]/70 bg-[#0284c7]/24 text-[#7dd3fc]";
+      return "border-[#7aa2f7]/60 bg-[#7aa2f7]/16 text-[#93c5fd]";
     case "C":
-      return "border-[#fb923c]/70 bg-[#ea580c]/22 text-[#fdba74]";
+      return "border-[#fdba74]/55 bg-[#fdba74]/15 text-[#fdba74]";
     case "D":
-      return "border-[#fb7185]/70 bg-[#e11d48]/22 text-[#fda4af]";
+      return "border-[#d9778a]/60 bg-[#d9778a]/16 text-[#fda4af]";
     default:
-      return "border-white/20 bg-white/[0.08] text-[#94a3b8]";
+      return "border-[#9a7b42]/40 bg-[#a99e8e]/12 text-[#a99e8e]";
   }
 }
 
 export function gradeWinColor(grade: string, wr: number | null): string {
-  if (wr !== null && wr >= 0.53) return "text-[#fde68a]";
-  if (grade === "S") return "text-[#fde68a]";
-  if (grade === "A") return "text-[#6ee7b7]";
-  if (grade === "B") return "text-[#7dd3fc]";
+  if (wr !== null && wr >= 0.53) return "text-[#f0d9a0]";
+  if (grade === "S") return "text-[#f0d9a0]";
+  if (grade === "A") return "text-[#52e0a8]";
+  if (grade === "B") return "text-[#93c5fd]";
   if (grade === "C") return "text-[#fdba74]";
   if (grade === "D") return "text-[#fda4af]";
-  return "text-[#cbd5e1]";
+  return "text-[#a99e8e]";
 }
