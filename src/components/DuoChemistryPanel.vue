@@ -13,14 +13,22 @@ const props = defineProps<{
 const matchesStore = useMatchesStore();
 const report = ref<DuoChemistryReport | null>(null);
 const loading = ref(false);
+const error = ref<string | null>(null);
 const selectedMatePuuid = ref<string | null>(null);
 
 let reqSeq = 0;
 
 async function loadReport() {
-  if (!props.puuid) return;
+  if (!props.puuid) {
+    report.value = null;
+    error.value = null;
+    loading.value = false;
+    selectedMatePuuid.value = null;
+    return;
+  }
   const seq = ++reqSeq;
   loading.value = true;
+  error.value = null;
   try {
     const res = await safeInvoke<DuoChemistryReport>("get_duo_chemistry_report", {
       puuid: props.puuid,
@@ -35,6 +43,11 @@ async function loadReport() {
     } else {
       selectedMatePuuid.value = null;
     }
+  } catch (err) {
+    if (seq !== reqSeq) return;
+    report.value = null;
+    selectedMatePuuid.value = null;
+    error.value = err instanceof Error ? err.message : String(err);
   } finally {
     if (seq === reqSeq) loading.value = false;
   }
@@ -43,6 +56,9 @@ async function loadReport() {
 watch(
   () => [props.puuid, props.queueFilter] as const,
   () => {
+    report.value = null;
+    error.value = null;
+    selectedMatePuuid.value = null;
     void loadReport();
   },
   { immediate: true }
@@ -102,6 +118,22 @@ function champName(id: number): string {
       <div class="chamfer-md flex items-center justify-center gap-2 bg-[#13110f] py-14 text-[12.5px] text-[#a99e8e]">
         <RefreshCw class="h-4 w-4 animate-spin text-[#d8b46a]" />
         <span>正在从本地 SQLite 分析单排 / 组排与搭子化学反应...</span>
+      </div>
+    </div>
+
+    <!-- Error State -->
+    <div v-else-if="error" class="gilded-frame-defeat chamfer-md">
+      <div class="chamfer-md flex flex-wrap items-center justify-between gap-3 bg-[#141111] px-4 py-3.5 text-[12.5px] text-[#fda4af]">
+        <span class="min-w-0">加载车队化学反应失败：{{ error }}</span>
+        <button
+          type="button"
+          class="chamfer-sm inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d9778a]/55 bg-[#191613] px-3 py-1 text-[11.5px] font-semibold text-[#fda4af] transition-colors hover:bg-[#d9778a]/20 disabled:opacity-50"
+          :disabled="loading"
+          @click="loadReport()"
+        >
+          <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin' : ''" />
+          重试
+        </button>
       </div>
     </div>
 

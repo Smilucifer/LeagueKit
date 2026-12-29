@@ -34,9 +34,13 @@ const page = ref(1);
 const pageSize = 40;
 const personalAudit = ref<PersonalAugmentAudit | null>(null);
 const personalLoading = ref(false);
+const personalError = ref<string | null>(null);
+let personalReqSeq = 0;
 
 async function loadPersonalAudit() {
+  const seq = ++personalReqSeq;
   personalLoading.value = true;
+  personalError.value = null;
   try {
     const puuid =
       matchesStore.activePuuid || appStore.connection.summoner?.puuid || undefined;
@@ -44,15 +48,21 @@ async function loadPersonalAudit() {
       puuid,
       minGames: 5,
     });
+    if (seq !== personalReqSeq) return;
     if (res) {
       const rewrite = <T extends { iconUrl: string }>(rows: T[]) =>
         rows.map((r) => (r.iconUrl ? { ...r, iconUrl: cachedIconUrl(r.iconUrl) } : r));
       res.topBest = rewrite(res.topBest);
       res.topTraps = rewrite(res.topTraps);
       personalAudit.value = res;
+    } else {
+      personalAudit.value = null;
     }
+  } catch (err) {
+    if (seq !== personalReqSeq) return;
+    personalError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    personalLoading.value = false;
+    if (seq === personalReqSeq) personalLoading.value = false;
   }
 }
 
@@ -296,7 +306,7 @@ function formatDate(d: string): string {
             </button>
           </div>
 
-          <div class="relative flex items-center">
+          <div v-if="subMode !== 'personal'" class="relative flex items-center">
             <Search class="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#d8b46a]/80" />
             <input
               v-model="query"
@@ -742,7 +752,22 @@ function formatDate(d: string): string {
         </div>
       </div>
 
-      <div v-if="!personalAudit || personalAudit.qualifiedCount === 0" class="gilded-frame chamfer-md">
+      <div v-if="personalError" class="gilded-frame-defeat chamfer-md">
+        <div class="chamfer-md flex flex-wrap items-center justify-between gap-3 bg-[#141111] px-4 py-3.5 text-[12.5px] text-[#fda4af]">
+          <span class="min-w-0">个人海克斯符文审计失败：{{ personalError }}</span>
+          <button
+            type="button"
+            class="chamfer-sm inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d9778a]/55 bg-[#191613] px-3 py-1 text-[11.5px] font-semibold text-[#fda4af] transition-colors hover:bg-[#d9778a]/20 disabled:opacity-50"
+            :disabled="personalLoading"
+            @click="loadPersonalAudit"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="personalLoading ? 'animate-spin' : ''" />
+            重试
+          </button>
+        </div>
+      </div>
+
+      <div v-else-if="!personalAudit || personalAudit.qualifiedCount === 0" class="gilded-frame chamfer-md">
         <div class="chamfer-md bg-[#13110f] px-4 py-12 text-center text-[13px] text-[#a99e8e]">
           {{ personalLoading ? "正在统计本地战绩库..." : "暂未找到样本 ≥ 5 场的海斗强化记录，请先在「战绩查询」同步本账号海斗战绩。" }}
         </div>

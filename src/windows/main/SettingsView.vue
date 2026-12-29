@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
 import { LOL_HIGH_FREQ_KEYS, mapKeyboardCodeToToken } from "@/lib/hotkeyCodes";
+import type { OverlayLayoutConfig } from "@/types/ipc";
 import {
   Keyboard,
   Eye,
@@ -70,6 +71,10 @@ function cancelRecorder(target: RecorderTarget) {
   }
 }
 
+function cloneCurrentLayout(): OverlayLayoutConfig {
+  return JSON.parse(JSON.stringify(store.layout)) as OverlayLayoutConfig;
+}
+
 async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
   if (recordingTarget.value !== target) return;
   e.preventDefault();
@@ -88,8 +93,9 @@ async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
 
   if (e.key === "Backspace" && target === "ocr") {
     recordingTarget.value = null;
-    store.layout.ocrHotkey = "";
-    const ok = await store.saveLayout(undefined, "已解除手动 OCR 热键（零热键占用）");
+    const next = cloneCurrentLayout();
+    next.ocrHotkey = "";
+    const ok = await store.saveLayout(next, "已解除手动 OCR 热键（零热键占用）");
     if (ok) {
       setHint("已解除绑定（默认仅自动检测，不占系统热键）", "muted");
     }
@@ -122,13 +128,14 @@ async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
   }
 
   recordingTarget.value = null;
+  const next = cloneCurrentLayout();
   if (target === "side") {
-    store.layout.toggleSideHotkey = combo;
+    next.toggleSideHotkey = combo;
   } else {
-    store.layout.ocrHotkey = combo;
+    next.ocrHotkey = combo;
   }
 
-  const ok = await store.saveLayout(undefined, `已绑定 ${combo}`);
+  const ok = await store.saveLayout(next, `已绑定 ${combo}`);
   if (!ok) return;
 
   const st = store.inTauri ? await store.refreshHotkeyStatus() : null;
@@ -161,34 +168,40 @@ async function runHealthCheck() {
       store.refreshHotkeyStatus(),
       store.refreshOcrEngineStatus(true),
     ]);
+  } catch (err) {
+    console.error("[SettingsView] health check failed:", err);
   } finally {
     checkingHealth.value = false;
   }
 }
 
 async function toggleSurface(key: SurfaceKey) {
-  store.layout[key].enabled = !store.layout[key].enabled;
-  await store.saveLayout();
+  const next = cloneCurrentLayout();
+  next[key].enabled = !next[key].enabled;
+  await store.saveLayout(next);
 }
 
 async function toggleAutoDetect() {
-  store.layout.autoDetectAugments = !store.layout.autoDetectAugments;
-  await store.saveLayout();
+  const next = cloneCurrentLayout();
+  next.autoDetectAugments = !next.autoDetectAugments;
+  await store.saveLayout(next);
 }
 
 async function setBuildDock(dock: "right" | "left") {
   if ((store.layout.buildDock ?? "right") === dock) return;
-  store.layout.buildDock = dock;
+  const next = cloneCurrentLayout();
+  next.buildDock = dock;
   await store.saveLayout(
-    undefined,
+    next,
     dock === "left" ? "实时流派已切至左侧停靠" : "实时流派已切至右侧停靠"
   );
 }
 
 async function setDraftRatingSource(source: "highElo" | "hex101") {
   if ((store.layout.draftRatingSource ?? "highElo") === source) return;
-  store.layout.draftRatingSource = source;
-  await store.saveLayout();
+  const next = cloneCurrentLayout();
+  next.draftRatingSource = source;
+  await store.saveLayout(next);
 }
 
 let opacityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -239,16 +252,17 @@ const totalBuiltinRuleCount = computed(() =>
 );
 
 async function toggleRuleGroup(groupId: string) {
-  const current = new Set(store.layout.disabledTacticalRuleGroups ?? []);
+  const next = cloneCurrentLayout();
+  const current = new Set(next.disabledTacticalRuleGroups ?? []);
   const willEnable = current.has(groupId);
   if (willEnable) {
     current.delete(groupId);
   } else {
     current.add(groupId);
   }
-  store.layout.disabledTacticalRuleGroups = Array.from(current);
+  next.disabledTacticalRuleGroups = Array.from(current);
   await store.saveLayout(
-    undefined,
+    next,
     willEnable ? "已启用该组海斗联动规则" : "已屏蔽该组海斗联动规则"
   );
 }
@@ -278,13 +292,17 @@ async function handleReset() {
 
 onUnmounted(() => {
   if (resetArmTimer) clearTimeout(resetArmTimer);
-  if (opacityTimer) clearTimeout(opacityTimer);
+  if (opacityTimer !== null) {
+    clearTimeout(opacityTimer);
+    opacityTimer = null;
+    void store.saveLayout();
+  }
 });
 </script>
 
 <template>
   <div class="mx-auto flex max-w-[1440px] flex-col gap-3 pb-2">
-    <!-- Top Compact Header + Live Save Toast -->
+    <!-- Top Compact Header -->
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <div class="flex items-center gap-2">
@@ -299,20 +317,6 @@ onUnmounted(() => {
         <p class="mt-0.5 text-[12px] text-[#a99e8e]">
           改动即时生效并同步到全部悬浮窗 · 锚定大厅与游戏客户端窗口自动对齐
         </p>
-      </div>
-
-      <div class="flex items-center gap-2 text-[12px]">
-        <span
-          v-if="store.saveNotice"
-          class="chamfer-sm whitespace-nowrap border px-2.5 py-1 font-semibold"
-          :class="
-            store.saveNoticeKind === 'error'
-              ? 'border-[#d9778a]/60 bg-[#d9778a]/15 text-[#fda4af]'
-              : 'border-[#52e0a8]/55 bg-[#52e0a8]/14 text-[#52e0a8]'
-          "
-        >
-          {{ store.saveNotice }}
-        </span>
       </div>
     </div>
 
@@ -496,7 +500,7 @@ onUnmounted(() => {
 
           <button
             type="button"
-            class="num font-tech chamfer-sm min-w-[148px] shrink-0 cursor-pointer whitespace-nowrap px-3 py-1.5 text-center text-[13px] font-bold tracking-wide transition-all outline-none"
+            class="num font-tech chamfer-sm min-w-[148px] shrink-0 cursor-pointer whitespace-nowrap px-3 py-1.5 text-center text-[13px] font-bold tracking-wide transition-all outline-none focus-visible:border-[#f0d9a0] focus-visible:bg-[#241d13]"
             :class="
               recordingTarget === 'side'
                 ? 'border-2 border-[#c084fc] bg-[#1e132b] text-[#e9d5ff]'
@@ -564,7 +568,7 @@ onUnmounted(() => {
 
               <button
                 type="button"
-                class="num font-tech chamfer-sm min-w-[148px] shrink-0 cursor-pointer whitespace-nowrap px-3 py-1.5 text-center text-[12.5px] font-bold tracking-wide transition-all outline-none"
+                class="num font-tech chamfer-sm min-w-[148px] shrink-0 cursor-pointer whitespace-nowrap px-3 py-1.5 text-center text-[12.5px] font-bold tracking-wide transition-all outline-none focus-visible:border-[#f0d9a0] focus-visible:bg-[#241d13]"
                 :class="
                   recordingTarget === 'ocr'
                     ? 'border-2 border-[#c084fc] bg-[#1e132b] text-[#e9d5ff]'

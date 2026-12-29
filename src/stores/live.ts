@@ -212,12 +212,16 @@ export const useLiveStore = defineStore("live", () => {
           void safeInvoke<HexHeroBuildDetail>("get_hero_build_detail", {
             championId: targetChamp,
             forceRefresh: false,
-          }).then((b) => {
-            const curChamp = game.value.localChampionId || client.value.activeChampionId;
-            if (b && b.championId === curChamp) {
-              heroBuild.value = markRaw(b);
-            }
-          });
+          })
+            .then((b) => {
+              const curChamp = game.value.localChampionId || client.value.activeChampionId;
+              if (b && b.championId === curChamp) {
+                heroBuild.value = markRaw(b);
+              }
+            })
+            .catch((e) => {
+              console.warn("[live] get_hero_build_detail failed:", e);
+            });
         }
       }
     } catch {
@@ -229,6 +233,8 @@ export const useLiveStore = defineStore("live", () => {
     refreshing.value = true;
     try {
       await safeInvoke("refresh_live_game", { forceNetwork });
+    } catch (e) {
+      console.warn("[live] refreshNow failed:", e);
     } finally {
       setTimeout(() => {
         refreshing.value = false;
@@ -237,7 +243,11 @@ export const useLiveStore = defineStore("live", () => {
   }
 
   async function triggerOcrNow() {
-    await safeInvoke("trigger_augment_ocr");
+    try {
+      await safeInvoke("trigger_augment_ocr");
+    } catch (e) {
+      console.warn("[live] triggerOcrNow failed:", e);
+    }
   }
 
   function championPatchNote(championId: number): EntityPatchNote | null {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onUnmounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
 import MatchRowCard from "@/components/MatchRowCard.vue";
@@ -21,6 +21,7 @@ import {
   Sparkles,
   Database,
   RefreshCw,
+  Unplug,
   Zap,
   AlertTriangle,
   StickyNote,
@@ -58,13 +59,29 @@ const pagedMatches = computed(() => {
   return list.slice(start, start + uiState.value.pageSize);
 });
 
+let noteFlashTimer: ReturnType<typeof setTimeout> | null = null;
+
 watch(
-  () => overview.value?.playerNote,
-  (val) => {
+  [() => player.value?.puuid, () => overview.value?.playerNote],
+  ([nextPuuid, val], oldVal) => {
+    const prevPuuid = oldVal?.[0];
     noteDraft.value = val ?? "";
+    if (nextPuuid !== prevPuuid) {
+      noteSavedFlash.value = false;
+      if (noteFlashTimer !== null) {
+        clearTimeout(noteFlashTimer);
+        noteFlashTimer = null;
+      }
+    }
   },
   { immediate: true }
 );
+
+watch(player, (next) => {
+  if (!next && rightSubView.value === "chemistry") {
+    rightSubView.value = "matches";
+  }
+});
 
 const sourceLabel = computed(() => {
   switch (appStore.connection.source) {
@@ -160,19 +177,30 @@ function switchQueue(q: QueueFilter) {
 
 async function commitNote() {
   if (!player.value) return;
+  const targetPuuid = player.value.puuid;
   const trimmed = noteDraft.value.trim();
   const prev = (overview.value?.playerNote ?? "").trim();
   if (trimmed === prev) return;
   try {
-    await matchesStore.savePlayerNote(player.value.puuid, trimmed);
+    await matchesStore.savePlayerNote(targetPuuid, trimmed);
+    if (player.value?.puuid !== targetPuuid) return;
     noteSavedFlash.value = true;
-    setTimeout(() => {
+    if (noteFlashTimer !== null) clearTimeout(noteFlashTimer);
+    noteFlashTimer = setTimeout(() => {
       noteSavedFlash.value = false;
+      noteFlashTimer = null;
     }, 1800);
   } catch {
     // Keep draft editable if save failed
   }
 }
+
+onUnmounted(() => {
+  if (noteFlashTimer !== null) {
+    clearTimeout(noteFlashTimer);
+    noteFlashTimer = null;
+  }
+});
 </script>
 
 <template>
@@ -199,7 +227,17 @@ async function commitNote() {
                     :alt="player.gameName"
                     class="h-full w-full object-cover"
                   />
-                  <span v-else>{{ player ? (player.gameName || "玩家").slice(0, 2) : "未连" }}</span>
+                  <span v-else-if="player">{{ (player.gameName || "玩家").slice(0, 2) }}</span>
+                  <RefreshCw
+                    v-else-if="appStore.connection.connected"
+                    class="h-5 w-5 animate-spin text-[#d8b46a]"
+                    aria-hidden="true"
+                  />
+                  <Unplug
+                    v-else
+                    class="h-5 w-5 text-[#a99e8e]"
+                    aria-hidden="true"
+                  />
                 </div>
               </div>
               <div
@@ -217,6 +255,7 @@ async function commitNote() {
                   <template v-if="player">
                     {{ player.gameName || player.puuid.slice(0, 10) }}
                   </template>
+                  <template v-else-if="appStore.connection.connected">正在同步召唤师信息…</template>
                   <template v-else>等待客户端连接</template>
                 </h1>
                 <span
@@ -793,7 +832,9 @@ async function commitNote() {
             type="button"
             role="tab"
             :aria-selected="rightSubView === 'chemistry'"
-            class="whitespace-nowrap"
+            :disabled="!player"
+            :title="!player ? '需先加载召唤师资料后查看车队化学反应' : undefined"
+            class="whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-45"
             :class="rightSubView === 'chemistry' ? 'is-active' : ''"
             @click="rightSubView = 'chemistry'"
           >
@@ -825,9 +866,13 @@ async function commitNote() {
         <button
           v-if="player"
           type="button"
-          title="向更早历史深度收集最多 200 局（每页 40 局 × 5 页，自动持久化入 SQLite）"
+          :title="
+            !appStore.connection.connected
+              ? '客户端已断开，重新启动英雄联盟客户端连接后即可深度收集'
+              : '向更早历史深度收集最多 200 局（每页 40 局 × 5 页，自动持久化入 SQLite）'
+          "
           class="chamfer-sm inline-flex h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d8b46a]/45 bg-[#191613] px-3 text-[11.5px] font-medium text-[#f0d9a0] transition-colors hover:border-[#d8b46a]/75 hover:bg-[#241d13] disabled:cursor-not-allowed disabled:opacity-50"
-          :disabled="matchesStore.isCurrentLoading || matchesStore.isCurrentLoadingMore"
+          :disabled="!appStore.connection.connected || matchesStore.isCurrentLoading || matchesStore.isCurrentLoadingMore"
           @click="matchesStore.collectMoreMatches(5)"
         >
           <Layers class="h-3.5 w-3.5 text-[#d8b46a]" :class="matchesStore.isCurrentLoadingMore ? 'animate-pulse' : ''" />
@@ -836,8 +881,13 @@ async function commitNote() {
         <button
           v-if="player"
           type="button"
+          :title="
+            !appStore.connection.connected
+              ? '客户端已断开，重新启动英雄联盟客户端连接后即可增量同步'
+              : '从 SGP / LCU 增量同步最新战绩'
+          "
           class="chamfer-sm inline-flex h-[30px] cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d8b46a]/65 bg-[#241d13] px-3 text-[11.5px] font-semibold text-[#f5efe6] transition-colors hover:border-[#f0d9a0] hover:bg-[#2f2518] disabled:cursor-not-allowed disabled:opacity-50"
-          :disabled="matchesStore.isCurrentLoading"
+          :disabled="!appStore.connection.connected || matchesStore.isCurrentLoading"
           @click="matchesStore.refreshCurrent(true)"
         >
           <RefreshCw class="h-3.5 w-3.5 text-[#f0d9a0]" :class="matchesStore.isCurrentLoading ? 'animate-spin' : ''" />
@@ -957,8 +1007,13 @@ async function commitNote() {
                 <button
                   v-if="overview.canLoadMore || overview.matches.length < overview.totalStoredInQueue"
                   type="button"
+                  :title="
+                    !appStore.connection.connected
+                      ? '客户端已断开，重新启动英雄联盟客户端连接后即可继续收集'
+                      : '向更早历史分页收集最多 200 局'
+                  "
                   class="chamfer-sm inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d8b46a]/50 bg-[#241d13] px-3 text-[11.5px] font-semibold text-[#f0d9a0] transition-colors hover:border-[#f0d9a0] hover:bg-[#2f2518] disabled:cursor-not-allowed disabled:opacity-50"
-                  :disabled="matchesStore.isCurrentLoadingMore || matchesStore.isCurrentLoading"
+                  :disabled="!appStore.connection.connected || matchesStore.isCurrentLoadingMore || matchesStore.isCurrentLoading"
                   @click="matchesStore.collectMoreMatches(5)"
                 >
                   <RefreshCw v-if="matchesStore.isCurrentLoadingMore" class="h-3.5 w-3.5 animate-spin text-[#f0d9a0]" />
@@ -975,16 +1030,38 @@ async function commitNote() {
         <div v-else class="gilded-frame chamfer-md">
           <div class="chamfer-md flex flex-col items-center justify-center bg-[#13110f] px-6 py-16 text-center">
             <div class="chamfer-sm mb-3.5 grid h-12 w-12 place-items-center border border-[#d8b46a]/45 bg-[#191613] text-[#d8b46a]">
-              <Database class="h-5 w-5" />
+              <RefreshCw
+                v-if="appStore.connection.connected && !player"
+                class="h-5 w-5 animate-spin"
+                aria-hidden="true"
+              />
+              <Unplug
+                v-else-if="player && !appStore.connection.connected"
+                class="h-5 w-5"
+                aria-hidden="true"
+              />
+              <Database v-else class="h-5 w-5" aria-hidden="true" />
             </div>
             <h3 class="text-[15px] font-bold text-[#f5efe6]">
-              {{ appStore.connection.connected ? "该模式下暂无已同步战绩" : "未检测到英雄联盟客户端" }}
+              {{
+                appStore.connection.connected && !player
+                  ? "已连接客户端，正在同步召唤师身份…"
+                  : appStore.connection.connected
+                    ? "该模式下暂无已同步战绩"
+                    : player
+                      ? "客户端已断开 · 该模式下暂无本地缓存战绩"
+                      : "未检测到英雄联盟客户端"
+              }}
             </h3>
             <p class="mt-2 max-w-md text-[12.5px] leading-relaxed text-[#a99e8e]">
               {{
-                appStore.connection.connected
-                  ? "点击上方「增量同步」或「深度收集 +200」从 SGP / LCU 拉取真实历史战绩并落库至本地 SQLite。"
-                  : "请先启动英雄联盟客户端（支持 WeGame 管理员启动）。连接后会自动加载当前召唤师并支持顶部搜索任意玩家。"
+                appStore.connection.connected && !player
+                  ? "客户端已完成进程与 WS 握手，正在等待当前召唤师资料就绪（通常 1~3 秒），也可点击右上角「刷新」立即重试。"
+                  : appStore.connection.connected
+                    ? "点击上方「增量同步」或「深度收集 +200」从 SGP / LCU 拉取真实历史战绩并落库至本地 SQLite。"
+                    : player
+                      ? "当前仅可浏览已落库的本地缓存战绩；重新启动英雄联盟客户端连接后即可拉取最新对局。"
+                      : "请先启动英雄联盟客户端（支持 WeGame 管理员启动）。连接后会自动加载当前召唤师并支持顶部搜索任意玩家。"
               }}
             </p>
           </div>

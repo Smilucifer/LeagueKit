@@ -25,9 +25,11 @@ pub fn run() {
         .try_init();
 
     let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel();
-    let runtime = Arc::new(AppRuntimeState::new(hotkey_tx));
+    let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+    let runtime = Arc::new(AppRuntimeState::new(hotkey_tx, refresh_tx));
     let runtime_for_setup = Arc::clone(&runtime);
     let mut hotkey_rx_opt = Some(hotkey_rx);
+    let mut refresh_rx_opt = Some(refresh_rx);
 
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("lkicon", |_ctx, req, responder| {
@@ -63,8 +65,13 @@ pub fn run() {
             if let Err(e) = tray::setup_tray(app) {
                 tracing::error!("Failed to initialize system tray: {e}");
             }
-            if let Some(rx) = hotkey_rx_opt.take() {
-                fsm::spawn_fsm_loop(app.handle().clone(), Arc::clone(&runtime_for_setup), rx);
+            if let (Some(rx), Some(refresh_rx)) = (hotkey_rx_opt.take(), refresh_rx_opt.take()) {
+                fsm::spawn_fsm_loop(
+                    app.handle().clone(),
+                    Arc::clone(&runtime_for_setup),
+                    rx,
+                    refresh_rx,
+                );
             }
 
             // Preload Data Dragon, 101/gtimg KIWI, and High-Elo per-stage big-data independently

@@ -216,23 +216,27 @@ export const useMatchesStore = defineStore("matches", () => {
       return;
     }
     ddragonInflight = (async () => {
-      do {
-        ddragonPendingReload = false;
-        const meta = await safeInvoke<DDragonCatalog>("get_ddragon_meta");
-        if (meta && Object.keys(meta.champions).length > 0) {
-          for (const c of Object.values(meta.champions)) {
-            if (c.iconUrl) c.iconUrl = cachedIconUrl(c.iconUrl);
+      try {
+        do {
+          ddragonPendingReload = false;
+          const meta = await safeInvoke<DDragonCatalog>("get_ddragon_meta");
+          if (meta && Object.keys(meta.champions).length > 0) {
+            for (const c of Object.values(meta.champions)) {
+              if (c.iconUrl) c.iconUrl = cachedIconUrl(c.iconUrl);
+            }
+            for (const it of Object.values(meta.items)) {
+              if (it.iconUrl) it.iconUrl = cachedIconUrl(it.iconUrl);
+            }
+            ddragon.value = markRaw(meta);
+            ddragonLoaded.value = true;
           }
-          for (const it of Object.values(meta.items)) {
-            if (it.iconUrl) it.iconUrl = cachedIconUrl(it.iconUrl);
-          }
-          ddragon.value = markRaw(meta);
-          ddragonLoaded.value = true;
-        }
-      } while (ddragonPendingReload);
-    })().finally(() => {
-      ddragonInflight = null;
-    });
+        } while (ddragonPendingReload);
+      } catch (e) {
+        console.warn("[matches] loadDDragonMeta failed:", e);
+      } finally {
+        ddragonInflight = null;
+      }
+    })();
     await ddragonInflight;
   }
 
@@ -277,6 +281,8 @@ export const useMatchesStore = defineStore("matches", () => {
           }
         }
       } while (hexPendingReload);
+    } catch (e) {
+      console.warn("[matches] fetchHexData failed:", e);
     } finally {
       hexLoading.value = false;
     }
@@ -363,28 +369,49 @@ export const useMatchesStore = defineStore("matches", () => {
 
   function ensureSelfTab(summoner: SummonerBrief) {
     if (!summoner.puuid) return;
-    const existing = tabs.value.find((t) => t.puuid === summoner.puuid);
-    if (existing) {
-      patchTabFromBrief(summoner.puuid, summoner);
-      existing.isSelf = true;
-      if (!activePuuid.value) {
-        activePuuid.value = summoner.puuid;
-        void syncPlayer(summoner.puuid, queueFilter.value, false);
+    const prevSelfPuuid = tabs.value.find((t) => t.isSelf)?.puuid ?? null;
+
+    for (const t of tabs.value) {
+      if (t.puuid !== summoner.puuid && t.isSelf) {
+        t.isSelf = false;
       }
-      return;
     }
 
-    tabs.value.unshift({
-      puuid: summoner.puuid,
-      gameName: summoner.gameName,
-      tagLine: summoner.tagLine,
-      summonerLevel: summoner.summonerLevel,
-      profileIconId: summoner.profileIconId,
-      isSelf: true,
-    });
-    if (!activePuuid.value) {
+    const existingIdx = tabs.value.findIndex((t) => t.puuid === summoner.puuid);
+    if (existingIdx !== -1) {
+      const existing = tabs.value[existingIdx];
+      patchTabFromBrief(summoner.puuid, summoner);
+      existing.isSelf = true;
+      if (existingIdx !== 0) {
+        tabs.value.splice(existingIdx, 1);
+        tabs.value.unshift(existing);
+      }
+    } else {
+      tabs.value.unshift({
+        puuid: summoner.puuid,
+        gameName: summoner.gameName,
+        tagLine: summoner.tagLine,
+        summonerLevel: summoner.summonerLevel,
+        profileIconId: summoner.profileIconId,
+        isSelf: true,
+      });
+    }
+
+    const switchingFromPrevSelf = Boolean(
+      prevSelfPuuid && prevSelfPuuid !== summoner.puuid && activePuuid.value === prevSelfPuuid
+    );
+    if (!activePuuid.value || switchingFromPrevSelf) {
+      if (switchingFromPrevSelf) {
+        saveCurrentScroll();
+      }
       activePuuid.value = summoner.puuid;
-      void syncPlayer(summoner.puuid, queueFilter.value, false);
+      const uiState = ensureUiState(summoner.puuid);
+      queueFilter.value = uiState.queueFilter;
+      restoreTabScroll(summoner.puuid);
+      const key = summoner.puuid + ":" + queueFilter.value;
+      if (!overviews.value[key]) {
+        void syncPlayer(summoner.puuid, queueFilter.value, false);
+      }
     }
   }
 
@@ -553,6 +580,7 @@ export const useMatchesStore = defineStore("matches", () => {
     const currentStored = cur ? cur.totalStoredInQueue : 0;
     const nextLimit = Math.min(1000, Math.max((displayLimits.value[key] ?? 200) + batchSize, currentStored + batchSize));
     loadingMoreKeys.value[key] = true;
+    errorKeys.value[key] = null;
     try {
       const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
         puuid,

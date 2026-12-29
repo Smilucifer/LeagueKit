@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +145,7 @@ fn advisory_time_bucket(game_time: f64) -> u8 {
 
 pub struct AppRuntimeState {
     pub connection: RwLock<ConnectionSnapshot>,
+    pub refresh_tx: mpsc::UnboundedSender<oneshot::Sender<ConnectionSnapshot>>,
     pub lcu_creds: RwLock<Option<LcuCredentials>>,
     pub layout: RwLock<OverlayLayoutConfig>,
     pub preview_until: RwLock<Option<Instant>>,
@@ -200,7 +201,10 @@ pub struct AppRuntimeState {
 }
 
 impl AppRuntimeState {
-    pub fn new(hotkey_tx: mpsc::UnboundedSender<HotkeyAction>) -> Self {
+    pub fn new(
+        hotkey_tx: mpsc::UnboundedSender<HotkeyAction>,
+        refresh_tx: mpsc::UnboundedSender<oneshot::Sender<ConnectionSnapshot>>,
+    ) -> Self {
         let layout = overlay::load_layout_config();
         let hotkeys = Arc::new(HotkeyManager::start(
             layout.ocr_hotkey.clone(),
@@ -224,6 +228,7 @@ impl AppRuntimeState {
             .expect("build shared Hex101 HTTP client");
         Self {
             connection: RwLock::new(ConnectionSnapshot::default()),
+            refresh_tx,
             lcu_creds: RwLock::new(None),
             layout: RwLock::new(layout),
             preview_until: RwLock::new(None),
@@ -470,13 +475,7 @@ impl AppRuntimeState {
         if let Some(c) = existing {
             return Some(c);
         }
-        tokio::task::spawn_blocking(|| {
-            let _prio = ocr::BgThreadPriorityGuard::enter();
-            lcu::discover_credentials()
-        })
-        .await
-        .ok()
-        .flatten()
+        discover_credentials_blocking().await
     }
 
     pub async fn ensure_hero_build(
@@ -1867,10 +1866,51 @@ pub async fn cancel_preview_and_hide_all(app: &AppHandle, state: &AppRuntimeStat
     );
 }
 
+async fn discover_credentials_blocking() -> Option<LcuCredentials> {
+    match tokio::task::spawn_blocking(|| {
+        let _prio = ocr::BgThreadPriorityGuard::enter();
+        lcu::discover_credentials()
+    })
+    .await
+    {
+        Ok(creds) => creds,
+        Err(e) => {
+            tracing::warn!("discover_credentials task join error: {e}");
+            None
+        }
+    }
+}
+
+fn compute_http_poll_interval(
+    ws_connected: bool,
+    in_progress: bool,
+    summoner_missing: bool,
+    summoner_hydration_misses: u32,
+    sgp_missing: bool,
+    sgp_hydration_misses: u32,
+) -> Duration {
+    if !ws_connected {
+        Duration::from_millis(1200)
+    } else if summoner_missing {
+        if summoner_hydration_misses < 20 {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_secs(5)
+        }
+    } else if sgp_missing && sgp_hydration_misses < 10 {
+        Duration::from_millis(1500)
+    } else if in_progress {
+        Duration::from_secs(25)
+    } else {
+        Duration::from_secs(30)
+    }
+}
+
 pub fn spawn_fsm_loop(
     app: AppHandle,
     state: Arc<AppRuntimeState>,
     mut hotkey_rx: mpsc::UnboundedReceiver<HotkeyAction>,
+    mut refresh_rx: mpsc::UnboundedReceiver<oneshot::Sender<ConnectionSnapshot>>,
 ) {
     tauri::async_runtime::spawn(async move {
         let http = state.lcu_http.clone();
@@ -1891,6 +1931,11 @@ pub fn spawn_fsm_loop(
         let mut last_http_poll_at: Option<Instant> = None;
         let mut force_http_refresh = true;
         let mut force_session_refresh = true;
+        let mut force_summoner_refresh = false;
+        let mut summoner_hydration_misses: u32 = 0;
+        let mut sgp_hydration_misses: u32 = 0;
+        let mut last_summoner_ws_refresh_at: Option<Instant> = None;
+        let mut pending_refresh_replies: Vec<oneshot::Sender<ConnectionSnapshot>> = Vec::new();
         let mut last_ok_snap: Option<ConnectionSnapshot> = None;
         let mut tracker = OverlaySyncTracker::default();
         let mut post_game_tracker = PostGameSyncTracker::default();
@@ -1922,99 +1967,132 @@ pub fn spawn_fsm_loop(
         let dxgi_release_inflight = Arc::new(AtomicBool::new(false));
 
         let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                Some((ev_conn_id, ws_ev)) = ws_rx.recv() => {
-                    if ev_conn_id != ws_conn_id {
-                        continue;
-                    }
-                    match ws_ev {
-                        LcuWsEvent::Connected => {
-                            ws_connected = true;
-                            ws_next_retry_at = None;
-                            if let Some(ref mut snap) = last_ok_snap {
-                                snap.transport = "websocket".to_string();
-                            }
-                            force_http_refresh = true;
-                            force_session_refresh = true;
+                Some(first_ws) = ws_rx.recv() => {
+                    let mut next_ws = Some(first_ws);
+                    while let Some((ev_conn_id, ws_ev)) = next_ws {
+                        next_ws = ws_rx.try_recv().ok();
+                        if ev_conn_id != ws_conn_id {
+                            continue;
                         }
-                        LcuWsEvent::GameflowPhaseChanged(new_phase) => {
-                            disconnect_since = None;
-                            let prev_phase = last_ok_snap.as_ref().map(|s| s.phase.clone());
-                            if let Some(ref mut snap) = last_ok_snap {
-                                snap.phase = new_phase.clone();
-                                snap.transport = "websocket".to_string();
-                                snap.updated_at_ms = lcu::now_ms();
-                            } else if let Some(ref creds) = cached_creds {
-                                last_ok_snap = Some(ConnectionSnapshot {
-                                    connected: true,
-                                    source: creds.source.to_string(),
-                                    transport: "websocket".to_string(),
-                                    port: Some(creds.port),
-                                    phase: new_phase.clone(),
-                                    queue_id: None,
-                                    sgp_ready: false,
-                                    sgp_region: None,
-                                    summoner: None,
-                                    last_error: None,
-                                    updated_at_ms: lcu::now_ms(),
-                                });
+                        match ws_ev {
+                            LcuWsEvent::Connected => {
+                                ws_connected = true;
+                                ws_next_retry_at = None;
+                                let summoner_missing_now = last_ok_snap
+                                    .as_ref()
+                                    .and_then(|s| s.summoner.as_ref())
+                                    .map(|u| u.puuid.trim().is_empty())
+                                    .unwrap_or(true);
+                                if let Some(ref mut snap) = last_ok_snap {
+                                    snap.transport = "websocket".to_string();
+                                }
+                                summoner_hydration_misses = 0;
+                                sgp_hydration_misses = 0;
+                                force_http_refresh = true;
+                                force_session_refresh = true;
+                                if summoner_missing_now {
+                                    force_summoner_refresh = true;
+                                }
                             }
-                            if prev_phase.as_ref() != Some(&new_phase)
-                                && matches!(new_phase, GameflowPhase::ChampSelect | GameflowPhase::InProgress)
-                            {
-                                spawn_tray_window_mode_advisory(
-                                    app.clone(),
-                                    cached_creds.as_ref().and_then(|c| c.install_dir.clone()),
-                                );
+                            LcuWsEvent::GameflowPhaseChanged(new_phase) => {
+                                disconnect_since = None;
+                                let prev_phase = last_ok_snap.as_ref().map(|s| s.phase.clone());
+                                if let Some(ref mut snap) = last_ok_snap {
+                                    snap.phase = new_phase.clone();
+                                    snap.transport = "websocket".to_string();
+                                    snap.updated_at_ms = lcu::now_ms();
+                                } else if let Some(ref creds) = cached_creds {
+                                    last_ok_snap = Some(ConnectionSnapshot {
+                                        connected: true,
+                                        source: creds.source.to_string(),
+                                        transport: "websocket".to_string(),
+                                        port: Some(creds.port),
+                                        phase: new_phase.clone(),
+                                        queue_id: None,
+                                        sgp_ready: false,
+                                        sgp_region: None,
+                                        summoner: None,
+                                        last_error: None,
+                                        updated_at_ms: lcu::now_ms(),
+                                    });
+                                }
+                                if prev_phase.as_ref() != Some(&new_phase)
+                                    && matches!(new_phase, GameflowPhase::ChampSelect | GameflowPhase::InProgress)
+                                {
+                                    spawn_tray_window_mode_advisory(
+                                        app.clone(),
+                                        cached_creds.as_ref().and_then(|c| c.install_dir.clone()),
+                                    );
+                                }
+                                if !matches!(new_phase, GameflowPhase::InProgress) {
+                                    state.dismiss_augments_watch();
+                                }
+                                summoner_hydration_misses = 0;
+                                force_http_refresh = true;
+                                force_session_refresh = true;
                             }
-                            if !matches!(new_phase, GameflowPhase::InProgress) {
-                                state.dismiss_augments_watch();
+                            LcuWsEvent::GameflowSessionChanged { queue_id } => {
+                                if let Some(ref mut snap) = last_ok_snap {
+                                    snap.queue_id = queue_id;
+                                    snap.updated_at_ms = lcu::now_ms();
+                                }
                             }
-                            force_http_refresh = true;
-                            force_session_refresh = true;
-                        }
-                        LcuWsEvent::GameflowSessionChanged { queue_id } => {
-                            if let Some(ref mut snap) = last_ok_snap {
-                                snap.queue_id = queue_id;
-                                snap.updated_at_ms = lcu::now_ms();
-                            }
-                        }
-                        LcuWsEvent::ChampSelectUpdated => {
-                            // Only refresh roster when already in ChampSelect; never bounce back
-                            // from InProgress/Lobby/None on a late WS frame.
-                            if let Some(ref snap) = last_ok_snap {
-                                if snap.phase == GameflowPhase::ChampSelect {
-                                    let can_refresh = last_champ_select_refresh_at
-                                        .map(|t| t.elapsed() >= Duration::from_millis(250))
-                                        .unwrap_or(true);
-                                    if can_refresh {
-                                        last_champ_select_refresh_at = Some(Instant::now());
-                                        spawn_live_roster_refresh(
-                                            app.clone(),
-                                            Arc::clone(&state),
-                                            GameflowPhase::ChampSelect,
-                                            snap.queue_id,
-                                            false,
-                                        );
+                            LcuWsEvent::ChampSelectUpdated => {
+                                // Only refresh roster when already in ChampSelect; never bounce back
+                                // from InProgress/Lobby/None on a late WS frame.
+                                if let Some(ref snap) = last_ok_snap {
+                                    if snap.phase == GameflowPhase::ChampSelect {
+                                        let can_refresh = last_champ_select_refresh_at
+                                            .map(|t| t.elapsed() >= Duration::from_millis(250))
+                                            .unwrap_or(true);
+                                        if can_refresh {
+                                            last_champ_select_refresh_at = Some(Instant::now());
+                                            spawn_live_roster_refresh(
+                                                app.clone(),
+                                                Arc::clone(&state),
+                                                GameflowPhase::ChampSelect,
+                                                snap.queue_id,
+                                                false,
+                                            );
+                                        }
                                     }
                                 }
                             }
-                        }
-                        LcuWsEvent::Disconnected(reason) => {
-                            tracing::debug!("LCU WS disconnected: {reason}");
-                            ws_conn_id = ws_conn_id.wrapping_add(1);
-                            ws_connected = false;
-                            if let Some(handle) = ws_task.take() {
-                                handle.abort();
+                            LcuWsEvent::CurrentSummonerUpdated { deleted } => {
+                                let summoner_missing_now = last_ok_snap
+                                    .as_ref()
+                                    .and_then(|s| s.summoner.as_ref())
+                                    .map(|u| u.puuid.trim().is_empty())
+                                    .unwrap_or(true);
+                                let throttle_elapsed = last_summoner_ws_refresh_at
+                                    .map(|t| t.elapsed() >= Duration::from_millis(750))
+                                    .unwrap_or(true);
+                                if deleted || summoner_missing_now || throttle_elapsed {
+                                    force_http_refresh = true;
+                                    force_summoner_refresh = true;
+                                    summoner_hydration_misses = 0;
+                                    sgp_hydration_misses = 0;
+                                    last_summoner_ws_refresh_at = Some(Instant::now());
+                                }
                             }
-                            ws_creds_key = None;
-                            ws_next_retry_at = Some(Instant::now() + Duration::from_secs(3));
-                            if let Some(ref mut snap) = last_ok_snap {
-                                snap.transport = "http-poll".to_string();
+                            LcuWsEvent::Disconnected(reason) => {
+                                tracing::debug!("LCU WS disconnected: {reason}");
+                                ws_conn_id = ws_conn_id.wrapping_add(1);
+                                ws_connected = false;
+                                if let Some(handle) = ws_task.take() {
+                                    handle.abort();
+                                }
+                                ws_creds_key = None;
+                                ws_next_retry_at = Some(Instant::now() + Duration::from_secs(3));
+                                if let Some(ref mut snap) = last_ok_snap {
+                                    snap.transport = "http-poll".to_string();
+                                }
+                                force_http_refresh = true;
                             }
-                            force_http_refresh = true;
                         }
                     }
                 }
@@ -2060,6 +2138,20 @@ pub fn spawn_fsm_loop(
                     }
                 }
 
+                Some(reply) = refresh_rx.recv() => {
+                    pending_refresh_replies.push(reply);
+                    while let Ok(extra) = refresh_rx.try_recv() {
+                        pending_refresh_replies.push(extra);
+                    }
+                    force_http_refresh = true;
+                    force_session_refresh = true;
+                    force_summoner_refresh = true;
+                    last_discover_at = None;
+                    idle_discover_misses = 0;
+                    summoner_hydration_misses = 0;
+                    sgp_hydration_misses = 0;
+                }
+
                 _ = ticker.tick() => {}
             }
 
@@ -2101,26 +2193,42 @@ pub fn spawn_fsm_loop(
             prev_augments_active = augments_active;
 
             // 3. Throttled credential discovery, WS lifecycle, & HTTP snapshot reconciliation
+            let is_manual_refresh = !pending_refresh_replies.is_empty();
             let in_progress_now = last_ok_snap
                 .as_ref()
                 .map(|s| s.phase == GameflowPhase::InProgress)
                 .unwrap_or(false);
-            let poll_interval = if ws_connected && in_progress_now {
-                Duration::from_secs(25)
-            } else if ws_connected {
-                Duration::from_secs(30)
-            } else {
-                Duration::from_millis(1200)
-            };
+            let summoner_missing = last_ok_snap
+                .as_ref()
+                .map(|s| {
+                    s.summoner
+                        .as_ref()
+                        .map(|u| u.puuid.trim().is_empty())
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false);
+            let sgp_missing = last_ok_snap
+                .as_ref()
+                .map(|s| !s.sgp_ready || s.sgp_region.is_none())
+                .unwrap_or(false);
+            let poll_interval = compute_http_poll_interval(
+                ws_connected,
+                in_progress_now,
+                summoner_missing,
+                summoner_hydration_misses,
+                sgp_missing,
+                sgp_hydration_misses,
+            );
             let should_poll = force_http_refresh
                 || last_http_poll_at
                     .map(|t| now.duration_since(t) >= poll_interval)
                     .unwrap_or(true);
+            let polled_this_tick = should_poll;
 
             if should_poll {
                 force_http_refresh = false;
-                last_http_poll_at = Some(now);
 
+                let had_cached_creds = cached_creds.is_some();
                 if cached_creds.is_none() {
                     let discover_backoff = if idle_discover_misses >= 3 {
                         Duration::from_millis(3500)
@@ -2132,13 +2240,7 @@ pub fn spawn_fsm_loop(
                         .unwrap_or(true);
                     if can_discover {
                         last_discover_at = Some(now);
-                        cached_creds = tokio::task::spawn_blocking(|| {
-                            let _prio = ocr::BgThreadPriorityGuard::enter();
-                            lcu::discover_credentials()
-                        })
-                        .await
-                        .ok()
-                        .flatten();
+                        cached_creds = discover_credentials_blocking().await;
                         if cached_creds.is_some() {
                             idle_discover_misses = 0;
                         } else {
@@ -2147,17 +2249,64 @@ pub fn spawn_fsm_loop(
                     }
                 }
 
-                if let Some(creds) = cached_creds.clone() {
-                    match lcu::poll_snapshot_with_cache(
+                if let Some(mut creds) = cached_creds.clone() {
+                    let mut poll_res = lcu::poll_snapshot_with_cache(
                         &http,
                         &creds,
                         last_ok_snap.as_ref(),
                         force_session_refresh,
+                        force_summoner_refresh,
                     )
-                    .await
+                    .await;
+
+                    if poll_res.is_err() && had_cached_creds && !pending_refresh_replies.is_empty()
                     {
+                        last_discover_at = Some(Instant::now());
+                        let rediscovered = discover_credentials_blocking().await;
+                        if let Some(fresh_creds) = rediscovered {
+                            if fresh_creds.port != creds.port || fresh_creds.token != creds.token {
+                                ws_conn_id = ws_conn_id.wrapping_add(1);
+                                ws_connected = false;
+                                ws_creds_key = None;
+                                ws_next_retry_at = None;
+                                if let Some(handle) = ws_task.take() {
+                                    handle.abort();
+                                }
+                                last_ok_snap = None;
+                                cached_creds = Some(fresh_creds.clone());
+                                creds = fresh_creds;
+                                poll_res = lcu::poll_snapshot_with_cache(
+                                    &http,
+                                    &creds,
+                                    None,
+                                    true,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+
+                    match poll_res {
                         Ok(mut snap) => {
                             force_session_refresh = false;
+                            force_summoner_refresh = false;
+                            if snap
+                                .summoner
+                                .as_ref()
+                                .map(|u| !u.puuid.trim().is_empty())
+                                .unwrap_or(false)
+                            {
+                                summoner_hydration_misses = 0;
+                            } else {
+                                summoner_hydration_misses =
+                                    summoner_hydration_misses.saturating_add(1);
+                            }
+                            if snap.sgp_ready && snap.sgp_region.is_some() {
+                                sgp_hydration_misses = 0;
+                            } else if snap.summoner.is_some() {
+                                sgp_hydration_misses = sgp_hydration_misses.saturating_add(1);
+                            }
                             let prev_phase = last_ok_snap.as_ref().map(|s| s.phase.clone());
                             if ws_connected {
                                 snap.transport = "websocket".to_string();
@@ -2184,7 +2333,7 @@ pub fn spawn_fsm_loop(
                             // Ensure WS connection is running for these credentials
                             let key = (creds.port, creds.token.clone());
                             let can_retry_ws = ws_next_retry_at
-                                .map(|t| now >= t)
+                                .map(|t| Instant::now() >= t)
                                 .unwrap_or(true);
                             if ws_creds_key.as_ref() != Some(&key) && can_retry_ws {
                                 if let Some(handle) = ws_task.take() {
@@ -2196,7 +2345,11 @@ pub fn spawn_fsm_loop(
                                 ws_task = Some(ws::spawn_lcu_ws(ws_conn_id, creds, ws_tx.clone()));
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            tracing::debug!("LCU snapshot poll failed: {e}");
+                            force_summoner_refresh = false;
+                            summoner_hydration_misses = 0;
+                            sgp_hydration_misses = 0;
                             cached_creds = None;
                             {
                                 let mut cguard = state.lcu_creds.write().await;
@@ -2209,18 +2362,27 @@ pub fn spawn_fsm_loop(
                             if let Some(handle) = ws_task.take() {
                                 handle.abort();
                             }
-                            disconnect_since.get_or_insert(now);
+                            disconnect_since.get_or_insert_with(Instant::now);
                             last_ok_snap = None;
                         }
                     }
                 } else {
-                    disconnect_since.get_or_insert(now);
+                    force_summoner_refresh = false;
+                    summoner_hydration_misses = 0;
+                    sgp_hydration_misses = 0;
+                    disconnect_since.get_or_insert_with(Instant::now);
                     last_ok_snap = None;
                 }
+
+                last_http_poll_at = Some(Instant::now());
             }
+
+            let now = Instant::now();
 
             let (effective_snap, hard_disconnected) = if let Some(ref snap) = last_ok_snap {
                 (snap.clone(), false)
+            } else if is_manual_refresh {
+                (ConnectionSnapshot::default(), true)
             } else {
                 let started = *disconnect_since.get_or_insert(now);
                 if now.duration_since(started) >= Duration::from_secs(3) {
@@ -2240,6 +2402,12 @@ pub fn spawn_fsm_loop(
                 }
                 last_emitted_snap = effective_snap.clone();
                 let _ = app.emit_to("main", "lcu:state", &effective_snap);
+            }
+
+            if polled_this_tick && !pending_refresh_replies.is_empty() {
+                for tx in pending_refresh_replies.drain(..) {
+                    let _ = tx.send(effective_snap.clone());
+                }
             }
 
             // 3.5 Drive live roster sync & 1s Live Client Data polling on phase transitions
@@ -3248,5 +3416,60 @@ mod tests {
             height: 900,
         };
         assert!(rect_overlap_ratio(main_straddling, game_primary) < 0.50);
+    }
+
+    #[test]
+    fn compute_http_poll_interval_handles_cold_start_hydration_and_ws_states() {
+        assert_eq!(
+            compute_http_poll_interval(false, false, false, 0, false, 0),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            compute_http_poll_interval(false, true, true, 50, true, 50),
+            Duration::from_millis(1200)
+        );
+
+        assert_eq!(
+            compute_http_poll_interval(true, false, true, 0, true, 0),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            compute_http_poll_interval(true, false, true, 19, false, 0),
+            Duration::from_millis(1200)
+        );
+        assert_eq!(
+            compute_http_poll_interval(true, false, true, 20, true, 0),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            compute_http_poll_interval(true, true, true, 100, false, 0),
+            Duration::from_secs(5)
+        );
+
+        assert_eq!(
+            compute_http_poll_interval(true, false, false, 0, true, 0),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            compute_http_poll_interval(true, true, false, 0, true, 9),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            compute_http_poll_interval(true, true, false, 0, true, 10),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            compute_http_poll_interval(true, false, false, 0, true, 10),
+            Duration::from_secs(30)
+        );
+
+        assert_eq!(
+            compute_http_poll_interval(true, true, false, 0, false, 0),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            compute_http_poll_interval(true, false, false, 0, false, 0),
+            Duration::from_secs(30)
+        );
     }
 }

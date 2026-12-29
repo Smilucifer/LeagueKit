@@ -534,21 +534,99 @@ struct RawQueue {
     id: Option<i64>,
 }
 
+fn parse_summoner_brief(r: RawSummoner) -> Option<SummonerBrief> {
+    let puuid = r
+        .puuid
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let game_name = r
+        .game_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            r.display_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "未知召唤师".to_string());
+    Some(SummonerBrief {
+        puuid,
+        game_name,
+        tag_line: r.tag_line.map(|s| s.trim().to_string()).unwrap_or_default(),
+        summoner_level: r.summoner_level.unwrap_or(0),
+        profile_icon_id: r.profile_icon_id.unwrap_or(0),
+    })
+}
+
 pub async fn poll_snapshot(
     client: &Client,
     creds: &LcuCredentials,
 ) -> Result<ConnectionSnapshot, String> {
-    poll_snapshot_with_cache(client, creds, None, true).await
+    poll_snapshot_with_cache(client, creds, None, true, true).await
+}
+
+async fn probe_sgp_ready(client: &Client, base: &str, auth: &str) -> bool {
+    match client
+        .get(format!("{base}/entitlements/v1/token"))
+        .header("Authorization", auth)
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<RawEntitlements>().await {
+            Ok(e) => e.access_token.map(|t| !t.is_empty()).unwrap_or(false),
+            Err(e) => {
+                tracing::debug!("LCU entitlements JSON parse error: {e}");
+                false
+            }
+        },
+        Ok(resp) => {
+            tracing::debug!("LCU entitlements non-200 HTTP {}", resp.status());
+            false
+        }
+        Err(e) => {
+            tracing::debug!("LCU entitlements request error: {e}");
+            false
+        }
+    }
+}
+
+async fn probe_sgp_region(client: &Client, base: &str, auth: &str) -> Option<String> {
+    match client
+        .get(format!("{base}/riotclient/region-locale"))
+        .header("Authorization", auth)
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<RawRegionLocale>().await {
+            Ok(r) => r.region,
+            Err(e) => {
+                tracing::debug!("LCU region-locale JSON parse error: {e}");
+                None
+            }
+        },
+        Ok(resp) => {
+            tracing::debug!("LCU region-locale non-200 HTTP {}", resp.status());
+            None
+        }
+        Err(e) => {
+            tracing::debug!("LCU region-locale request error: {e}");
+            None
+        }
+    }
 }
 
 /// Lightweight LCU heartbeat & session sync: reuses session-static fields (`summoner`, `sgp_ready`,
-/// `sgp_region`) once populated for the same LCU port, skips `/lol-gameflow/v1/session` when idle,
-/// and always refreshes queue session in `Lobby` or when `force_session_refresh` is requested.
+/// `sgp_region`) once populated for the same LCU port unless `force_summoner_refresh` is requested,
+/// skips `/lol-gameflow/v1/session` when idle, and always refreshes queue session in `Lobby` or
+/// when `force_session_refresh` is requested.
 pub async fn poll_snapshot_with_cache(
     client: &Client,
     creds: &LcuCredentials,
     prev: Option<&ConnectionSnapshot>,
     force_session_refresh: bool,
+    force_summoner_refresh: bool,
 ) -> Result<ConnectionSnapshot, String> {
     let base = format!("https://127.0.0.1:{}", creds.port);
     let auth = auth_header(&creds.token);
@@ -569,34 +647,8 @@ pub async fn poll_snapshot_with_cache(
     let cached_summoner = prev
         .filter(|_| same_port)
         .and_then(|p| p.summoner.as_ref())
-        .filter(|s| !s.puuid.is_empty())
+        .filter(|s| !s.puuid.trim().is_empty())
         .cloned();
-    let summoner = if let Some(s) = cached_summoner {
-        Some(s)
-    } else {
-        match client
-            .get(format!("{base}/lol-summoner/v1/current-summoner"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp.json::<RawSummoner>().await.ok().map(|r| {
-                SummonerBrief {
-                    puuid: r.puuid.unwrap_or_default(),
-                    game_name: r
-                        .game_name
-                        .filter(|s| !s.is_empty())
-                        .or(r.display_name)
-                        .unwrap_or_else(|| "未知召唤师".to_string()),
-                    tag_line: r.tag_line.unwrap_or_default(),
-                    summoner_level: r.summoner_level.unwrap_or(0),
-                    profile_icon_id: r.profile_icon_id.unwrap_or(0),
-                }
-            }),
-            _ => None,
-        }
-    };
-
     let in_queue_phase = matches!(
         phase,
         GameflowPhase::Lobby
@@ -607,72 +659,136 @@ pub async fn poll_snapshot_with_cache(
             | GameflowPhase::WaitingForStats
             | GameflowPhase::EndOfGame
     );
-    let queue_id = if !in_queue_phase {
-        None
-    } else if !force_session_refresh
+    let prev_queue_id = prev.filter(|_| same_port).and_then(|p| p.queue_id);
+    let reuse_queue_id = !force_session_refresh
         && same_port
         && phase != GameflowPhase::Lobby
         && prev.map(|p| p.phase == phase).unwrap_or(false)
-        && prev.and_then(|p| p.queue_id).is_some()
-    {
-        prev.and_then(|p| p.queue_id)
-    } else {
+        && prev_queue_id.is_some();
+
+    let prev_sgp_ready = same_port && prev.map(|p| p.sgp_ready).unwrap_or(false);
+    let should_probe_entitlements = !same_port || force_summoner_refresh || !prev_sgp_ready;
+
+    let prev_region = prev.filter(|_| same_port).and_then(|p| p.sgp_region.clone());
+    let should_probe_region = !same_port || force_summoner_refresh || prev_region.is_none();
+
+    let summoner_fut = async {
+        if !force_summoner_refresh && cached_summoner.is_some() {
+            return cached_summoner;
+        }
+        match client
+            .get(format!("{base}/lol-summoner/v1/current-summoner"))
+            .header("Authorization", &auth)
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+                tracing::debug!("LCU current-summoner HTTP 404 (logged out)");
+                None
+            }
+            Ok(resp) if resp.status().is_success() => match resp.json::<RawSummoner>().await {
+                Ok(raw) => {
+                    let parsed = parse_summoner_brief(raw);
+                    if parsed.is_none() {
+                        tracing::debug!("LCU current-summoner returned empty puuid");
+                    }
+                    parsed.or(cached_summoner)
+                }
+                Err(e) => {
+                    tracing::debug!("LCU current-summoner JSON parse error: {e}");
+                    cached_summoner
+                }
+            },
+            Ok(resp) => {
+                tracing::debug!("LCU current-summoner non-200 HTTP {}", resp.status());
+                cached_summoner
+            }
+            Err(e) => {
+                tracing::debug!("LCU current-summoner request error: {e}");
+                cached_summoner
+            }
+        }
+    };
+
+    let queue_fut = async {
+        if !in_queue_phase {
+            return None;
+        }
+        if reuse_queue_id {
+            return prev_queue_id;
+        }
         match client
             .get(format!("{base}/lol-gameflow/v1/session"))
             .header("Authorization", &auth)
+            .timeout(Duration::from_millis(1500))
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<RawGameflowSession>()
-                .await
-                .ok()
-                .and_then(|s| s.game_data)
-                .and_then(|g| g.queue)
-                .and_then(|q| q.id),
-            _ => prev.filter(|_| same_port).and_then(|p| p.queue_id),
+            Ok(resp) if resp.status().is_success() => match resp.json::<RawGameflowSession>().await
+            {
+                Ok(s) => s.game_data.and_then(|g| g.queue).and_then(|q| q.id),
+                Err(e) => {
+                    tracing::debug!("LCU gameflow-session JSON parse error: {e}");
+                    prev_queue_id
+                }
+            },
+            Ok(resp) => {
+                tracing::debug!("LCU gameflow-session non-200 HTTP {}", resp.status());
+                prev_queue_id
+            }
+            Err(e) => {
+                tracing::debug!("LCU gameflow-session request error: {e}");
+                prev_queue_id
+            }
         }
     };
 
-    // Probe SGP entitlement token readiness (read-only) once per session until ready
-    let sgp_ready = if same_port && prev.map(|p| p.sgp_ready).unwrap_or(false) {
-        true
-    } else {
-        match client
-            .get(format!("{base}/entitlements/v1/token"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<RawEntitlements>()
-                .await
-                .ok()
-                .and_then(|e| e.access_token)
-                .map(|t| !t.is_empty())
-                .unwrap_or(false),
-            _ => false,
+    let sgp_ready_fut = async {
+        if should_probe_entitlements {
+            probe_sgp_ready(client, &base, &auth).await
+        } else {
+            prev_sgp_ready
         }
     };
 
-    let cached_region = prev.filter(|_| same_port).and_then(|p| p.sgp_region.clone());
-    let sgp_region = if cached_region.is_some() {
-        cached_region
-    } else {
-        match client
-            .get(format!("{base}/riotclient/region-locale"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<RawRegionLocale>()
-                .await
-                .ok()
-                .and_then(|r| r.region),
-            _ => None,
+    let sgp_region_fut = async {
+        if should_probe_region {
+            probe_sgp_region(client, &base, &auth).await
+        } else {
+            prev_region
         }
     };
+
+    let (summoner, queue_id, mut sgp_ready, mut sgp_region) =
+        tokio::join!(summoner_fut, queue_fut, sgp_ready_fut, sgp_region_fut);
+
+    let summoner_changed = prev
+        .and_then(|p| p.summoner.as_ref())
+        .map(|s| s.puuid.as_str())
+        != summoner.as_ref().map(|s| s.puuid.as_str());
+    if summoner.is_none() {
+        sgp_ready = false;
+    } else if summoner_changed && (!should_probe_entitlements || !should_probe_region) {
+        let (fresh_ready, fresh_region) = tokio::join!(
+            async {
+                if should_probe_entitlements {
+                    sgp_ready
+                } else {
+                    probe_sgp_ready(client, &base, &auth).await
+                }
+            },
+            async {
+                if should_probe_region {
+                    sgp_region.clone()
+                } else {
+                    probe_sgp_region(client, &base, &auth).await
+                }
+            }
+        );
+        sgp_ready = fresh_ready;
+        sgp_region = fresh_region;
+    }
 
     Ok(ConnectionSnapshot {
         connected: true,
@@ -744,6 +860,80 @@ mod tests {
                 &[19132]
             ),
             0
+        );
+    }
+
+    #[test]
+    fn parse_summoner_brief_rejects_empty_and_whitespace_puuid() {
+        let missing = RawSummoner {
+            puuid: None,
+            game_name: Some("Alice".to_string()),
+            display_name: None,
+            tag_line: Some("CN1".to_string()),
+            summoner_level: Some(100),
+            profile_icon_id: Some(12),
+        };
+        assert_eq!(parse_summoner_brief(missing), None);
+
+        let empty = RawSummoner {
+            puuid: Some("".to_string()),
+            game_name: Some("Alice".to_string()),
+            display_name: None,
+            tag_line: None,
+            summoner_level: Some(100),
+            profile_icon_id: Some(12),
+        };
+        assert_eq!(parse_summoner_brief(empty), None);
+
+        let blank = RawSummoner {
+            puuid: Some("   \t\n ".to_string()),
+            game_name: Some("Alice".to_string()),
+            display_name: None,
+            tag_line: None,
+            summoner_level: Some(100),
+            profile_icon_id: Some(12),
+        };
+        assert_eq!(parse_summoner_brief(blank), None);
+    }
+
+    #[test]
+    fn parse_summoner_brief_trims_and_falls_back_name() {
+        let fallback_display = RawSummoner {
+            puuid: Some("  puuid-123  ".to_string()),
+            game_name: Some("   ".to_string()),
+            display_name: Some("  LegacyName ".to_string()),
+            tag_line: Some(" 1234 ".to_string()),
+            summoner_level: Some(42),
+            profile_icon_id: Some(7),
+        };
+        assert_eq!(
+            parse_summoner_brief(fallback_display),
+            Some(SummonerBrief {
+                puuid: "puuid-123".to_string(),
+                game_name: "LegacyName".to_string(),
+                tag_line: "1234".to_string(),
+                summoner_level: 42,
+                profile_icon_id: 7,
+            })
+        );
+
+        let fallback_unknown = RawSummoner {
+            puuid: Some("puuid-456".to_string()),
+            game_name: Some("  ".to_string()),
+            display_name: Some(" \t ".to_string()),
+            tag_line: None,
+            summoner_level: None,
+            profile_icon_id: None,
+        };
+        assert_eq!(
+            parse_summoner_brief(fallback_unknown),
+            Some(SummonerBrief {
+                puuid: "puuid-456".to_string(),
+                game_name: "未知召唤师".to_string(),
+                tag_line: "".to_string(),
+                summoner_level: 0,
+                profile_icon_id: 0,
+            })
         );
     }
 

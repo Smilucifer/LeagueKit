@@ -13,7 +13,29 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[tauri::command]
 pub async fn get_connection_snapshot(
     state: State<'_, ManagedState>,
+    force: Option<bool>,
 ) -> Result<ConnectionSnapshot, String> {
+    if force.unwrap_or(false) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        match state.0.refresh_tx.send(tx) {
+            Ok(()) => match tokio::time::timeout(Duration::from_millis(5000), rx).await {
+                Ok(Ok(snap)) => return Ok(snap),
+                Ok(Err(e)) => {
+                    tracing::warn!("get_connection_snapshot(force=true) oneshot recv failed: {e}");
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "get_connection_snapshot(force=true) timed out after 5000ms; returning cached snapshot"
+                    );
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    "get_connection_snapshot(force=true) refresh channel send failed: {e}"
+                );
+            }
+        }
+    }
     Ok(state.0.connection.read().await.clone())
 }
 

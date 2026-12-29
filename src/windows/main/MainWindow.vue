@@ -64,8 +64,15 @@ onErrorCaptured((err) => {
   return false;
 });
 
+watch(searchInput, () => {
+  if (matchesStore.searchError) {
+    matchesStore.searchError = null;
+  }
+});
+
 function selectTab(tab: MainTab) {
   viewError.value = null;
+  matchesStore.searchError = null;
   store.activeTab = tab;
 }
 
@@ -270,7 +277,7 @@ async function onSearchSubmit() {
                 store.connection.summoner
                   ? store.connection.summoner.gameName
                   : store.connection.connected
-                    ? "LCU 已连接"
+                    ? "正在同步召唤师…"
                     : "等待客户端"
               }}
             </span>
@@ -334,27 +341,6 @@ async function onSearchSubmit() {
                 </button>
               </div>
             </div>
-
-            <!-- Compact Chamfered Summoner Search Box -->
-            <form
-              data-no-drag
-              class="relative flex items-center"
-              @mousedown.stop
-              @dblclick.stop
-              @submit.prevent="onSearchSubmit"
-            >
-              <Search class="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#d8b46a]" />
-              <input
-                v-model="searchInput"
-                type="text"
-                placeholder="搜索 昵称#编号..."
-                :disabled="!store.connection.connected || matchesStore.searchLoading"
-                class="chamfer-sm h-7 w-40 border border-[#9a7b42]/35 bg-[#13110f] pl-7 pr-2.5 text-[11.5px] text-[#f5efe6] placeholder-[#a99e8e] outline-none transition-all xl:focus:w-48 focus:border-[#d8b46a] focus:bg-[#191613] disabled:opacity-45"
-              />
-            </form>
-            <span v-if="matchesStore.searchError" class="truncate text-[10.5px] text-[#fda4af]">
-              {{ matchesStore.searchError }}
-            </span>
           </template>
 
           <template v-else>
@@ -379,6 +365,29 @@ async function onSearchSubmit() {
                 :class="store.connection.connected ? 'bg-[#52e0a8]' : 'bg-[#a99e8e]/50'"
               />
               {{ phaseLabel }}
+            </span>
+          </template>
+
+          <!-- Compact Chamfered Summoner Search Box -->
+          <template v-if="store.activeTab === 'match-history' && (matchesStore.tabs.length > 0 || store.connection.connected)">
+            <form
+              data-no-drag
+              class="relative flex items-center"
+              @mousedown.stop
+              @dblclick.stop
+              @submit.prevent="onSearchSubmit"
+            >
+              <Search class="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[#d8b46a]" />
+              <input
+                v-model="searchInput"
+                type="text"
+                placeholder="搜索 昵称#编号..."
+                :disabled="!store.connection.connected || matchesStore.searchLoading"
+                class="chamfer-sm h-7 w-40 border border-[#9a7b42]/35 bg-[#13110f] pl-7 pr-2.5 text-[11.5px] text-[#f5efe6] placeholder-[#a99e8e] outline-none transition-all xl:focus:w-48 focus:border-[#d8b46a] focus:bg-[#191613] disabled:opacity-45"
+              />
+            </form>
+            <span v-if="matchesStore.searchError" class="truncate text-[10.5px] text-[#fda4af]">
+              {{ matchesStore.searchError }}
             </span>
           </template>
         </div>
@@ -445,10 +454,14 @@ async function onSearchSubmit() {
           <button
             type="button"
             title="刷新客户端状态"
-            class="chamfer-sm inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap border border-[#9a7b42]/40 bg-[#191613] px-2.5 text-[11px] font-medium text-[#f5efe6] transition-colors hover:border-[#d8b46a]/65 hover:bg-[#241d13] hover:text-[#f0d9a0] active:scale-[0.98]"
-            @click="store.refreshConnection"
+            :disabled="store.refreshingConnection"
+            class="chamfer-sm inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap border border-[#9a7b42]/40 bg-[#191613] px-2.5 text-[11px] font-medium text-[#f5efe6] transition-colors hover:border-[#d8b46a]/65 hover:bg-[#241d13] hover:text-[#f0d9a0] active:scale-[0.98] disabled:cursor-wait disabled:opacity-60"
+            @click="store.refreshConnection(true)"
           >
-            <RefreshCw class="h-3 w-3 text-[#d8b46a]" />
+            <RefreshCw
+              class="h-3 w-3 text-[#d8b46a]"
+              :class="store.refreshingConnection ? 'animate-spin' : ''"
+            />
             刷新
           </button>
 
@@ -538,6 +551,26 @@ async function onSearchSubmit() {
         <HexDataView v-else-if="store.activeTab === 'hex-data'" />
         <SettingsView v-else />
       </main>
+    </div>
+
+    <!-- Global Obsidian Gilded Floating Notice Toast -->
+    <div
+      v-if="store.saveNotice"
+      role="status"
+      aria-live="polite"
+      class="chamfer-sm fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-2 border bg-[#191613] px-3.5 py-2 text-[12px] font-semibold shadow-lg"
+      :class="
+        store.saveNoticeKind === 'error'
+          ? 'border-[#d9778a] text-[#fda4af]'
+          : 'border-[#d8b46a] text-[#d8b46a]'
+      "
+    >
+      <span
+        class="h-1.5 w-1.5 shrink-0 rotate-45"
+        :class="store.saveNoticeKind === 'error' ? 'bg-[#d9778a]' : 'bg-[#d8b46a]'"
+        aria-hidden="true"
+      />
+      <span>{{ store.saveNotice }}</span>
     </div>
 
     <UpdateModal />

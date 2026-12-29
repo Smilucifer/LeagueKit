@@ -120,6 +120,7 @@ export const useAppStore = defineStore("app", () => {
     lastError: null,
     updatedAtMs: 0,
   });
+  const refreshingConnection = ref(false);
 
   const hotkeyStatus = ref<HotkeyBindStatus | null>(null);
   const ocrEngineStatus = ref<OcrEngineStatus | null>(null);
@@ -153,10 +154,21 @@ export const useAppStore = defineStore("app", () => {
   let mainMounted = false;
   let frontendReadySent = false;
 
+  function applyConnectionSnapshot(snap: ConnectionSnapshot | null | undefined): boolean {
+    if (!snap) return false;
+    if (snap.updatedAtMs < connection.value.updatedAtMs) return false;
+    connection.value = snap;
+    return true;
+  }
+
   async function maybeEmitFrontendReady() {
     if (frontendReadySent || !bootstrapDone || !mainMounted) return;
     frontendReadySent = true;
-    await safeInvoke("frontend_ready");
+    try {
+      await safeInvoke("frontend_ready");
+    } catch (e) {
+      console.warn("[app] frontend_ready invoke failed:", e);
+    }
   }
 
   function markMainMounted() {
@@ -164,9 +176,42 @@ export const useAppStore = defineStore("app", () => {
     void maybeEmitFrontendReady();
   }
 
-  async function refreshConnection() {
-    const snap = await safeInvoke<ConnectionSnapshot>("get_connection_snapshot");
-    if (snap) connection.value = snap;
+  async function refreshConnection(force = false) {
+    if (force) {
+      if (!inTauri.value) {
+        flashNotice("浏览器预览模式无法连接本地客户端", 2600, "error");
+        return;
+      }
+      if (refreshingConnection.value) return;
+      refreshingConnection.value = true;
+      try {
+        const snap = await safeInvoke<ConnectionSnapshot>("get_connection_snapshot", { force: true });
+        applyConnectionSnapshot(snap);
+        if (!snap) {
+          flashNotice("刷新失败：未获取到连接快照", 3000, "error");
+        } else {
+          const current = connection.value;
+          if (!current.connected) {
+            flashNotice("未检测到运行中的英雄联盟客户端", 2600, "error");
+          } else if (!current.summoner) {
+            flashNotice("已连接客户端，等待召唤师资料就绪…", 2400, "success");
+          } else {
+            flashNotice("客户端状态已同步", 1800, "success");
+          }
+        }
+      } catch (e) {
+        flashNotice(`刷新客户端状态失败：${String(e)}`, 3500, "error");
+      } finally {
+        refreshingConnection.value = false;
+      }
+      return;
+    }
+    try {
+      const snap = await safeInvoke<ConnectionSnapshot>("get_connection_snapshot", { force: false });
+      applyConnectionSnapshot(snap);
+    } catch (e) {
+      console.warn("[app] refreshConnection failed:", e);
+    }
   }
 
   async function refreshHotkeyStatus(): Promise<HotkeyBindStatus | null> {
@@ -340,46 +385,52 @@ export const useAppStore = defineStore("app", () => {
     if (initialized) return;
     initialized = true;
 
-    await Promise.all([
-      safeListen<ConnectionSnapshot>("lcu:state", (payload) => {
-        connection.value = payload;
-      }),
-      safeListen<OverlayStateEvent>("overlay:state", (payload) => {
-        overlayState.value = payload;
-      }),
-      safeListen<HotkeyBindStatus>("hotkeys:status", (payload) => {
-        hotkeyStatus.value = payload;
-      }),
-      safeListen<OcrEngineStatus>("ocr:engine-status", (payload) => {
-        ocrEngineStatus.value = payload;
-      }),
-      safeListen<UpdateCheckResult>("updater:available", (payload) => {
-        updateInfo.value = payload;
-        void safeInvoke<ChangelogEntry[] | null>("get_remote_changelog").then((remote) => {
-          if (remote && remote.length > 0) {
-            changelog.value = mergeChangelogEntries(localChangelog as ChangelogEntry[], remote);
-          }
-        });
-      }),
-      safeListen<UpdateProgressEvent>("updater:progress", (payload) => {
-        updateProgress.value = payload;
-      }),
-      safeListen<WindowModeCheck>("window-mode:update", (payload) => {
-        windowMode.value = payload;
-      }),
-    ]);
+    try {
+      await Promise.allSettled([
+        safeListen<ConnectionSnapshot>("lcu:state", (payload) => {
+          applyConnectionSnapshot(payload);
+        }),
+        safeListen<OverlayStateEvent>("overlay:state", (payload) => {
+          overlayState.value = payload;
+        }),
+        safeListen<HotkeyBindStatus>("hotkeys:status", (payload) => {
+          hotkeyStatus.value = payload;
+        }),
+        safeListen<OcrEngineStatus>("ocr:engine-status", (payload) => {
+          ocrEngineStatus.value = payload;
+        }),
+        safeListen<UpdateCheckResult>("updater:available", (payload) => {
+          updateInfo.value = payload;
+          void safeInvoke<ChangelogEntry[] | null>("get_remote_changelog")
+            .then((remote) => {
+              if (remote && remote.length > 0) {
+                changelog.value = mergeChangelogEntries(localChangelog as ChangelogEntry[], remote);
+              }
+            })
+            .catch((e) => {
+              console.warn("[app] get_remote_changelog failed:", e);
+            });
+        }),
+        safeListen<UpdateProgressEvent>("updater:progress", (payload) => {
+          updateProgress.value = payload;
+        }),
+        safeListen<WindowModeCheck>("window-mode:update", (payload) => {
+          windowMode.value = payload;
+        }),
+      ]);
 
-    await Promise.all([
-      refreshConnection(),
-      loadLayout(),
-      loadTacticalRuleCatalog(),
-      refreshHotkeyStatus(),
-      checkWindowMode(),
-      refreshOcrEngineStatus(),
-    ]);
-
-    bootstrapDone = true;
-    await maybeEmitFrontendReady();
+      await Promise.allSettled([
+        refreshConnection(),
+        loadLayout(),
+        loadTacticalRuleCatalog(),
+        refreshHotkeyStatus(),
+        checkWindowMode(),
+        refreshOcrEngineStatus(),
+      ]);
+    } finally {
+      bootstrapDone = true;
+      await maybeEmitFrontendReady();
+    }
   }
 
   return {
@@ -388,6 +439,7 @@ export const useAppStore = defineStore("app", () => {
     activeTab,
     sidebarCollapsed,
     connection,
+    refreshingConnection,
     hotkeyStatus,
     ocrEngineStatus,
     tacticalRuleCatalog,

@@ -53,11 +53,15 @@ const timeline = computed(() => matchesStore.timelines[props.match.gameId] ?? nu
 const isTlLoading = computed(() => Boolean(matchesStore.timelineLoading[props.match.gameId]));
 const tlError = computed(() => matchesStore.timelineErrors[props.match.gameId] ?? null);
 
+function retryTimeline() {
+  void matchesStore.loadMatchTimeline(props.match.gameId, props.match.platformMatchId);
+}
+
 watch(
   [activeSubTab, () => props.match.gameId],
   ([tab]) => {
     if (tab === "events" || tab === "builds" || tab === "timeline") {
-      void matchesStore.loadMatchTimeline(props.match.gameId, props.match.platformMatchId);
+      retryTimeline();
     }
   },
   { immediate: true }
@@ -362,10 +366,11 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
               </div>
               <button
                 type="button"
-                class="min-w-0 flex-1 cursor-pointer truncate text-left text-[12px] transition-colors duration-100 hover:text-[#f0d9a0] hover:underline"
+                :disabled="!p.puuid"
+                class="min-w-0 flex-1 cursor-pointer truncate text-left text-[12px] transition-colors duration-100 hover:text-[#f0d9a0] hover:underline disabled:cursor-default disabled:hover:no-underline"
                 :class="p.puuid === activePuuid ? 'font-bold text-[#f0d9a0]' : 'font-medium text-[#f5efe6]'"
                 :title="p.gameName + (p.tagLine ? '#' + p.tagLine : '')"
-                @click="matchesStore.openPlayerTab(p)"
+                @click="p.puuid && matchesStore.openPlayerTab(p)"
               >
                 {{ p.gameName || "未知玩家" }}
                 <span v-if="p.tagLine" class="text-[11px] font-normal text-[#a99e8e]">#{{ p.tagLine }}</span>
@@ -563,8 +568,16 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
         <RefreshCw class="h-4 w-4 animate-spin text-[#d8b46a]" />
         <span>正在加载本局事件时间线...</span>
       </div>
-      <div v-else-if="tlError" class="py-6 text-center text-[12.5px] text-[#fda4af]">
-        {{ tlError }}
+      <div v-else-if="tlError" class="flex flex-col items-center justify-center gap-2 py-6 text-center text-[12.5px] text-[#fda4af]">
+        <span>{{ tlError }}</span>
+        <button
+          type="button"
+          class="chamfer-sm inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d9778a]/55 bg-[#191613] px-3 py-1 text-[11.5px] font-semibold text-[#fda4af] transition-colors hover:bg-[#d9778a]/20"
+          @click="retryTimeline"
+        >
+          <RefreshCw class="h-3 w-3" />
+          重试
+        </button>
       </div>
       <div v-else-if="timeline">
         <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -650,6 +663,7 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
           </div>
         </div>
       </div>
+      <div v-else class="py-8 text-center text-[12px] text-[#a99e8e]">暂无本局事件时间线数据</div>
     </div>
 
     <!-- TAB 4: BUILDS (构建: 10 Players QWER Skill Order + Item Build Path) -->
@@ -658,7 +672,17 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
         <RefreshCw class="h-4 w-4 animate-spin text-[#d8b46a]" />
         <span>正在加载技能加点与出装顺序...</span>
       </div>
-      <div v-else-if="tlError" class="py-6 text-center text-[12.5px] text-[#fda4af]">{{ tlError }}</div>
+      <div v-else-if="tlError" class="flex flex-col items-center justify-center gap-2 py-6 text-center text-[12.5px] text-[#fda4af]">
+        <span>{{ tlError }}</span>
+        <button
+          type="button"
+          class="chamfer-sm inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d9778a]/55 bg-[#191613] px-3 py-1 text-[11.5px] font-semibold text-[#fda4af] transition-colors hover:bg-[#d9778a]/20"
+          @click="retryTimeline"
+        >
+          <RefreshCw class="h-3 w-3" />
+          重试
+        </button>
+      </div>
       <div v-else-if="timeline && timeline.builds.length === 0" class="py-8 text-center text-[12px] text-[#a99e8e]">
         该对局暂无技能加点与出装时间线数据
       </div>
@@ -722,6 +746,7 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
           </div>
         </div>
       </div>
+      <div v-else class="py-8 text-center text-[12px] text-[#a99e8e]">暂无技能加点与出装时间线数据</div>
     </div>
 
     <!-- TAB 5: TIMELINE GOLD-DIFF CHART (时间线) -->
@@ -730,7 +755,17 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
         <RefreshCw class="h-4 w-4 animate-spin text-[#d8b46a]" />
         <span>正在加载经济差时间线...</span>
       </div>
-      <div v-else-if="tlError" class="py-6 text-center text-[12.5px] text-[#fda4af]">{{ tlError }}</div>
+      <div v-else-if="tlError" class="flex flex-col items-center justify-center gap-2 py-6 text-center text-[12.5px] text-[#fda4af]">
+        <span>{{ tlError }}</span>
+        <button
+          type="button"
+          class="chamfer-sm inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#d9778a]/55 bg-[#191613] px-3 py-1 text-[11.5px] font-semibold text-[#fda4af] transition-colors hover:bg-[#d9778a]/20"
+          @click="retryTimeline"
+        >
+          <RefreshCw class="h-3 w-3" />
+          重试
+        </button>
+      </div>
       <div v-else-if="chartData" class="border border-[#9a7b42]/30 bg-[#13110f] p-3">
         <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-[12px]">
           <span class="font-semibold text-[#f5efe6]">蓝/红团队经济差走势（蓝方正值 · 红方负值）</span>

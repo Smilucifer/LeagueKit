@@ -3,6 +3,7 @@
 use crate::lcu::{auth_header, GameflowPhase, LcuCredentials};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -16,13 +17,15 @@ pub enum LcuWsEvent {
     GameflowPhaseChanged(GameflowPhase),
     GameflowSessionChanged { queue_id: Option<i64> },
     ChampSelectUpdated,
+    CurrentSummonerUpdated { deleted: bool },
     Disconnected(String),
 }
 
-const SUBSCRIBE_FRAMES: [&str; 3] = [
+const SUBSCRIBE_FRAMES: [&str; 4] = [
     r#"[5,"OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"]"#,
     r#"[5,"OnJsonApiEvent_lol-gameflow_v1_session"]"#,
     r#"[5,"OnJsonApiEvent_lol-champ-select_v1_session"]"#,
+    r#"[5,"OnJsonApiEvent_lol-summoner_v1_current-summoner"]"#,
 ];
 
 /// Parse an LCU WAMP event frame: `[8, "<topic>", {"uri": "...", "eventType": "...", "data": ...}]`.
@@ -63,6 +66,15 @@ pub fn parse_wamp_frame(raw: &str) -> Option<LcuWsEvent> {
             return None;
         }
         return Some(LcuWsEvent::ChampSelectUpdated);
+    }
+
+    if topic == "OnJsonApiEvent_lol-summoner_v1_current-summoner" {
+        let ev_type = payload
+            .get("eventType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let deleted = ev_type.eq_ignore_ascii_case("Delete");
+        return Some(LcuWsEvent::CurrentSummonerUpdated { deleted });
     }
 
     None
@@ -107,19 +119,51 @@ pub fn spawn_lcu_ws(
         };
 
         let connector = Connector::NativeTls(tls);
-        let (ws_stream, _) =
-            match connect_async_tls_with_config(req, None, false, Some(connector)).await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("ws connect failed: {e}"))));
-                    return;
-                }
-            };
+        let (ws_stream, _) = match tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_async_tls_with_config(req, None, false, Some(connector)),
+        )
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                let _ = tx.send((
+                    conn_id,
+                    LcuWsEvent::Disconnected(format!("ws connect failed: {e}")),
+                ));
+                return;
+            }
+            Err(_) => {
+                let _ = tx.send((
+                    conn_id,
+                    LcuWsEvent::Disconnected("ws connect timeout".to_string()),
+                ));
+                return;
+            }
+        };
 
         let (mut write, mut read) = ws_stream.split();
-        for frame in SUBSCRIBE_FRAMES {
-            if let Err(e) = write.send(Message::Text(frame.to_string())).await {
-                let _ = tx.send((conn_id, LcuWsEvent::Disconnected(format!("ws subscribe failed: {e}"))));
+        let subscribe_res = tokio::time::timeout(Duration::from_secs(5), async {
+            for frame in SUBSCRIBE_FRAMES {
+                write.send(Message::Text(frame.to_string())).await?;
+            }
+            Ok::<(), tokio_tungstenite::tungstenite::Error>(())
+        })
+        .await;
+        match subscribe_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = tx.send((
+                    conn_id,
+                    LcuWsEvent::Disconnected(format!("ws subscribe failed: {e}")),
+                ));
+                return;
+            }
+            Err(_) => {
+                let _ = tx.send((
+                    conn_id,
+                    LcuWsEvent::Disconnected("ws subscribe timeout".to_string()),
+                ));
                 return;
             }
         }
@@ -187,5 +231,26 @@ mod tests {
 
         let other = r#"[8,"OnJsonApiEvent_lol-chat_v1_me",{"data":{}}]"#;
         assert_eq!(parse_wamp_frame(other), None);
+    }
+
+    #[test]
+    fn parses_current_summoner_update_create_and_delete() {
+        let upd = r#"[8,"OnJsonApiEvent_lol-summoner_v1_current-summoner",{"data":{"puuid":"abc"},"eventType":"Update","uri":"/lol-summoner/v1/current-summoner"}]"#;
+        assert_eq!(
+            parse_wamp_frame(upd),
+            Some(LcuWsEvent::CurrentSummonerUpdated { deleted: false })
+        );
+
+        let cre = r#"[8,"OnJsonApiEvent_lol-summoner_v1_current-summoner",{"data":{"puuid":"abc"},"eventType":"Create","uri":"/lol-summoner/v1/current-summoner"}]"#;
+        assert_eq!(
+            parse_wamp_frame(cre),
+            Some(LcuWsEvent::CurrentSummonerUpdated { deleted: false })
+        );
+
+        let del = r#"[8,"OnJsonApiEvent_lol-summoner_v1_current-summoner",{"data":null,"eventType":"Delete","uri":"/lol-summoner/v1/current-summoner"}]"#;
+        assert_eq!(
+            parse_wamp_frame(del),
+            Some(LcuWsEvent::CurrentSummonerUpdated { deleted: true })
+        );
     }
 }
