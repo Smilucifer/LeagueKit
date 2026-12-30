@@ -1287,8 +1287,8 @@ use std::time::Instant;
         assert_eq!(slots[0].hero_rank, Some(48));
         assert!(!slots[0].synergy_reason.contains("本命 S"));
 
-        // #3: Apply combo boost with Eureka (1030) already picked
-        apply_dual_augment_combo_boost(&mut slots, &[1030], Some(&build), &hex);
+        // The combo partner may come from a bonus beyond the first four slots.
+        apply_dual_augment_combo_boost(&mut slots, &[1, 2, 3, 4, 5, 1030], Some(&build), &hex);
         assert!(
             slots[2].combo_partner_name.is_none(),
             "55-game noise combo must not annotate or promote"

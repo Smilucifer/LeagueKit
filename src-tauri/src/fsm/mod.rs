@@ -2,6 +2,8 @@ mod augment;
 mod emit;
 mod hero_build;
 mod hex_data;
+mod loadout;
+pub use loadout::ManualGrant;
 mod post_game;
 pub use emit::emit_overlay_preview;
 use emit::*;
@@ -21,7 +23,7 @@ use crate::storage::MatchStorage;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -140,6 +142,29 @@ fn advisory_time_bucket(game_time: f64) -> u8 {
     }
 }
 
+/// Called under the live-client write lock. Forced refreshes reuse the
+/// original sample time, so only accept them against the exact source snapshot.
+fn prepare_live_commit(
+    current: &LiveClientSnapshot,
+    next: &mut LiveClientSnapshot,
+    revision: u64,
+    refresh: bool,
+) -> bool {
+    if revision != next.augment_revision
+        || (refresh
+            && (current.live_sequence != next.live_sequence
+                || current.updated_at_ms != next.updated_at_ms
+                || current.active_champion_id != next.active_champion_id))
+    {
+        return false;
+    }
+    // Count transitions between committed polls only. An abandoned poll can
+    // populate the advisory cache but must never advance the death counter.
+    let died = !refresh && current.connected && !current.is_dead && next.is_dead;
+    next.death_audit_count = current.death_audit_count.saturating_add(u32::from(died));
+    true
+}
+
 pub struct AppRuntimeState {
     pub connection: RwLock<ConnectionSnapshot>,
     pub refresh_tx: mpsc::UnboundedSender<oneshot::Sender<ConnectionSnapshot>>,
@@ -168,7 +193,7 @@ pub struct AppRuntimeState {
     pub live_client: RwLock<LiveClientSnapshot>,
     pub last_emitted_live_client: RwLock<LiveClientSnapshot>,
     pub last_ocr_result: RwLock<Option<OcrAugmentResultEvent>>,
-    pub picked_augments: RwLock<Vec<u32>>,
+    picked_augments: RwLock<loadout::Loadout>,
     pub big_data_stages: RwLock<Arc<BigDataStageSnapshot>>,
     big_data_load_lock: AsyncMutex<hex_data::SourceRetry>,
     pub auto_detect: RwLock<ocr::AutoDetectWindowController>,
@@ -178,11 +203,11 @@ pub struct AppRuntimeState {
     pub match_db_write_gen: AtomicU64,
     pub in_progress_active: Arc<AtomicBool>,
     pub live_client_connected: AtomicBool,
-    pub death_audit_count: AtomicU32,
     pub live_sync_gen: AtomicU64,
     pub live_roster_task: StdMutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     pub live_player_fetch_cooldown: RwLock<HashMap<(String, String), Instant>>,
     pub session_gen: AtomicU64,
+    live_sequence: AtomicU64,
     pub post_game_sync_gen: AtomicU64,
     pub lcu_http: Client,
     pub sgp_http: Client,
@@ -246,7 +271,7 @@ impl AppRuntimeState {
             live_client: RwLock::new(LiveClientSnapshot::default()),
             last_emitted_live_client: RwLock::new(LiveClientSnapshot::default()),
             last_ocr_result: RwLock::new(None),
-            picked_augments: RwLock::new(Vec::new()),
+            picked_augments: RwLock::new(loadout::Loadout::default()),
             big_data_stages: RwLock::new(Arc::new(BigDataStageSnapshot::default())),
             big_data_load_lock: Default::default(),
             auto_detect: RwLock::new(ocr::AutoDetectWindowController::default()),
@@ -254,11 +279,11 @@ impl AppRuntimeState {
             match_db_write_gen: AtomicU64::new(0),
             in_progress_active: Arc::new(AtomicBool::new(false)),
             live_client_connected: AtomicBool::new(false),
-            death_audit_count: AtomicU32::new(0),
             live_sync_gen: AtomicU64::new(0),
             live_roster_task: StdMutex::new(None),
             live_player_fetch_cooldown: RwLock::new(HashMap::new()),
             session_gen: AtomicU64::new(0),
+            live_sequence: AtomicU64::new(0),
             post_game_sync_gen: AtomicU64::new(0),
             lcu_http,
             sgp_http,
@@ -450,7 +475,15 @@ impl AppRuntimeState {
         hero_build: Option<Arc<HexHeroBuildDetail>>,
     ) {
         let ddragon = Arc::clone(&*self.ddragon.read().await);
-        let picked = self.picked_augments.read().await.clone();
+        {
+            let conn = self.connection.read().await;
+            lc.can_correct_augments = loadout::can_correct(&conn.phase, conn.queue_id, lc);
+        }
+        let picked = {
+            let loadout = self.picked_augments.read().await;
+            loadout.write_status(lc);
+            loadout.ids.clone()
+        };
         let completed = self.auto_detect.read().await.rounds_completed;
         let layout_ver = self.layout_version.load(Ordering::Relaxed);
         let catalog_ver = self.catalog_version.load(Ordering::Acquire);
@@ -608,7 +641,6 @@ impl AppRuntimeState {
         lc.tactics = tactics;
         lc.build_advisories = advisories;
         lc.picked_augments = picked;
-        lc.death_audit_count = self.death_audit_count.load(Ordering::Relaxed);
         lc.current_round = ocr::tactics::infer_current_round(
             completed,
             lc.active_level,
@@ -617,6 +649,34 @@ impl AppRuntimeState {
         );
         lc.economy_hint = live::compute_live_economy_hint(lc);
         lc.stat_warnings = live::compute_live_stat_warnings(lc, lc.tactics.as_ref(), &ddragon);
+    }
+
+    pub async fn correct_live_augments(
+        &self,
+        app: &AppHandle,
+        revision: u64,
+        ids: Vec<u32>,
+        grants: Vec<ManualGrant>,
+        ignored_sources: Vec<u32>,
+    ) -> Result<(), String> {
+        let session = self.session_gen.load(Ordering::SeqCst);
+        let conn = self.connection.read().await.clone();
+        {
+            let lc = self.live_client.read().await;
+            if !loadout::can_correct(&conn.phase, conn.queue_id, &lc) {
+                return Err("请在海克斯大乱斗对局中校正强化".into());
+            }
+        }
+        let data = Arc::clone(&*self.hex_data.read().await);
+        {
+            let mut picks = self.picked_augments.write().await;
+            if session != self.session_gen.load(Ordering::SeqCst) {
+                return Err("对局已更换，请重新核对".into());
+            }
+            picks.correct(revision, ids, &grants, &ignored_sources, &data)?;
+        }
+        self.refresh_live_client_advisories(app).await;
+        Ok(())
     }
 
     pub async fn refresh_live_client_advisories(&self, app: &AppHandle) {
@@ -634,22 +694,41 @@ impl AppRuntimeState {
         };
         self.enrich_live_client_derived(&mut lc, hero_id, hero_build)
             .await;
-        {
+        self.publish_live_client(app, lc, my_session_gen, true).await;
+    }
+
+    // Both periodic polls and forced recalculations may finish after an edit.
+    // Validate their inputs at the point of publication, after the expensive work.
+    async fn publish_live_client(
+        &self,
+        app: &AppHandle,
+        mut lc: LiveClientSnapshot,
+        session: u64,
+        refresh: bool,
+    ) {
+        let loadout_changed = {
+            let picks = self.picked_augments.read().await;
             let mut guard = self.live_client.write().await;
-            // A force-refresh can finish after the next poll or a new session.
-            if self.session_gen.load(Ordering::SeqCst) != my_session_gen
-                || guard.updated_at_ms != lc.updated_at_ms
-                || guard.active_champion_id != lc.active_champion_id
+            let mut last = self.last_emitted_live_client.write().await;
+            if self.session_gen.load(Ordering::SeqCst) != session
+                || !prepare_live_commit(&guard, &mut lc, picks.revision, refresh)
             {
                 return;
             }
+            if !refresh {
+                self.live_client_connected.store(lc.connected, Ordering::Release);
+            }
+            lc.live_sequence = self.live_sequence.fetch_add(1, Ordering::SeqCst) + 1;
             *guard = lc.clone();
-        }
-        {
-            let mut emitted_guard = self.last_emitted_live_client.write().await;
-            *emitted_guard = lc.clone();
-        }
-        emit_live_client_targeted(app, &lc);
+            if !refresh && !live_client_should_emit(&last, &lc) {
+                return;
+            }
+            let changed = last.augment_revision != lc.augment_revision
+                || last.can_correct_augments != lc.can_correct_augments;
+            *last = lc.clone();
+            changed
+        };
+        emit_live_client_targeted(app, &lc, loadout_changed);
     }
 
     /// Return cached personal augment `(games, wins)` map keyed by `(puuid, match_db_write_gen)`,
@@ -694,33 +773,28 @@ impl AppRuntimeState {
         let hex_data = Arc::clone(&*self.hex_data.read().await);
         let ddragon = Arc::clone(&*self.ddragon.read().await);
         let big_data = Arc::clone(&*self.big_data_stages.read().await);
-        let live_client = self.live_client.read().await.clone();
-        let live_game_champ = self.live_game.read().await.local_champion_id;
         let special_rules = self.layout.read().await.effective_special_build_rules();
-        let picked_augments = self.picked_augments.read().await.clone();
-        let current_round = self.current_augment_round().await;
-
-        let hero_id = if live_client.active_champion_id > 0 {
-            live_client.active_champion_id
+        let completed = self.auto_detect.read().await.rounds_completed;
+        let (champion_id, picked_augments, owned_items, tactics, current_round) = {
+            let lc = self.live_client.read().await;
+            (
+                lc.active_champion_id,
+                lc.picked_augments.clone(),
+                lc.owned_item_ids.clone(),
+                lc.tactics.clone(),
+                augment::scoring_round(&lc, completed),
+            )
+        };
+        let hero_id = if champion_id > 0 {
+            champion_id
         } else {
-            live_game_champ
+            self.live_game.read().await.local_champion_id
         };
         let hero_build = if hero_id > 0 {
             self.hero_builds.get(hero_id)
         } else {
             None
         };
-        let owned_items = live_client.owned_item_ids;
-        let tactics = live_client.tactics.or_else(|| {
-            ocr::tactics::analyze_live_team_tactics(
-                &live_client.players,
-                &live_client.active_riot_id,
-                hero_id,
-                &live_client.active_champion_name,
-                &owned_items,
-                &ddragon,
-            )
-        });
         let local_puuid = self
             .connection
             .read()
@@ -781,22 +855,22 @@ pub async fn clear_live_state(app: &AppHandle, state: &AppRuntimeState) {
     state.dismiss_augments_watch();
     state.side_overlays_visible.store(true, Ordering::Relaxed);
     let empty_game = LiveGameSnapshot::default();
-    let empty_client = LiveClientSnapshot::default();
+    let mut empty_client = LiveClientSnapshot::default();
     {
         let mut g = state.live_game.write().await;
         *g = empty_game.clone();
     }
     {
+        let mut picks = state.picked_augments.write().await;
         let mut c = state.live_client.write().await;
+        picks.clear();
+        picks.write_status(&mut empty_client);
+        empty_client.live_sequence = state.live_sequence.fetch_add(1, Ordering::SeqCst) + 1;
         *c = empty_client.clone();
     }
     {
         let mut o = state.last_ocr_result.write().await;
         *o = None;
-    }
-    {
-        let mut p = state.picked_augments.write().await;
-        p.clear();
     }
     {
         let mut ad = state.auto_detect.write().await;
@@ -810,9 +884,8 @@ pub async fn clear_live_state(app: &AppHandle, state: &AppRuntimeState) {
         let mut emitted = state.last_emitted_live_client.write().await;
         *emitted = empty_client.clone();
     }
-    state.death_audit_count.store(0, Ordering::Relaxed);
     emit_live_snapshot_targeted(app, &empty_game);
-    emit_live_client_targeted(app, &empty_client);
+    emit_live_client_targeted(app, &empty_client, true);
     emit_hero_build_targeted(app, &Option::<HexHeroBuildDetail>::None);
     emit_ocr_clear_targeted(app);
 }
@@ -1195,7 +1268,6 @@ fn spawn_augment_ocr_watcher_with_sig(
         let mut last_emitted_event: Option<OcrAugmentResultEvent> = None;
         let mut last_strip_fp: Option<ocr::StripFingerprint> = precomputed_fp;
         let mut last_strip_sig: Option<u64> = precomputed_sig;
-        let mut last_scored_picked = Vec::new();
         let mut last_scored_build = None;
         let mut scan_idx: usize = 0;
         let mut current_card_count: usize = 3;
@@ -1366,18 +1438,17 @@ fn spawn_augment_ocr_watcher_with_sig(
             let mut context_changed = false;
             let mut body_cleared = false;
             if visible {
-                // The first scan may have started before the stage data arrived.
-                // An updated score must be published even on a static frame.
+                // Changes to scoring inputs never invalidate a confirmed title strip.
                 let stages = Arc::clone(&*state.big_data_stages.read().await);
-                let round = state.current_augment_round().await;
-                if !Arc::ptr_eq(&stages, &ctx.big_data) || round != ctx.current_round {
-                    if round != ctx.current_round {
-                        bonus = ocr::BonusReader::default();
-                    }
-                    let update = Arc::make_mut(&mut ctx);
-                    update.big_data = stages;
-                    update.current_round = round;
-                    context_changed = true;
+                let completed = state.auto_detect.read().await.rounds_completed;
+                let previous_round = ctx.current_round;
+                {
+                    let lc = state.live_client.read().await;
+                    context_changed =
+                        augment::refresh_scoring_context(&mut ctx, &lc, completed, &stages);
+                }
+                if previous_round != ctx.current_round {
+                    bonus = ocr::BonusReader::default();
                 }
                 if let Some(slot) = cursor_slot_before_scan {
                     clicks.last_hovered = Some((Instant::now(), slot));
@@ -1388,9 +1459,7 @@ fn spawn_augment_ocr_watcher_with_sig(
             }
 
             let body_changed = visible && bonus.collect().await;
-            let picked = state.picked_augments.read().await.clone();
-            let scores_changed = picked != last_scored_picked
-                || augment::build_changed(&last_scored_build, &latest_build)
+            let scores_changed = augment::build_changed(&last_scored_build, &latest_build)
                 || context_changed
                 || body_cleared
                 || body_changed;
@@ -1405,13 +1474,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                 {
                     augment::rescore(&ctx, &mut event, latest_build.as_deref(), bonus.texts());
                 }
-                ocr::apply_dual_augment_combo_boost(
-                    &mut event.slots,
-                    &picked,
-                    latest_build.as_deref(),
-                    &ctx.hex_data,
-                );
-                ocr::apply_personal_augment_memory(&mut event.slots, &ctx.personal_aug_map);
+                augment::annotate_picks(&ctx, &mut event, latest_build.as_deref());
                 event.timestamp_ms = lcu::now_ms();
                 {
                     let mut guard = state.last_ocr_result.write().await;
@@ -1422,7 +1485,6 @@ fn spawn_augment_ocr_watcher_with_sig(
                 }
                 emit_ocr_result_targeted(&app, &event);
                 last_emitted_event = Some(event);
-                last_scored_picked = picked;
                 last_scored_build = latest_build;
             }
             // Start expensive body inference only AFTER the title event. Results
@@ -1474,15 +1536,12 @@ fn spawn_augment_ocr_watcher_with_sig(
                     }
                 }
                 let mut added_pick = false;
-                if let Some(aug_id) = decision.picked_augment_id {
+                if let (Some(aug_id), Some((clicked_at, _))) = (decision.picked_augment_id, recent_click) {
                     let mut picked = state.picked_augments.write().await;
                     if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
-                    if !picked.contains(&aug_id) {
-                        picked.push(aug_id);
-                        added_pick = true;
-                    }
+                    added_pick = picked.record(aug_id, clicked_at, &ctx.hex_data);
                 }
                 if added_pick {
                     state.refresh_live_client_advisories(&app).await;
@@ -1710,6 +1769,7 @@ pub fn spawn_fsm_loop(
         let mut post_game_tracker = PostGameSyncTracker::default();
         let mut was_preview = false;
         let mut last_live_phase = GameflowPhase::Disconnected;
+        let mut active_game_id = None;
         let mut last_champ_select_refresh_at: Option<Instant> = None;
         let mut last_live_client_poll_at: Option<Instant> = None;
         let live_client_inflight = Arc::new(AtomicBool::new(false));
@@ -2190,6 +2250,7 @@ pub fn spawn_fsm_loop(
                 || matches!((last_account.as_deref(), expected_account.as_deref()), (Some(old), Some(new)) if old != new)
                 || matches!((last_account.as_deref(), current_account), (Some(old), Some(new)) if old != new);
             if account_changed {
+                active_game_id = None;
                 post_game_tracker = PostGameSyncTracker::default();
                 state.post_game_sync_gen.fetch_add(1, Ordering::SeqCst);
                 *state.personal_aug_cache.write().await = None;
@@ -2203,7 +2264,13 @@ pub fn spawn_fsm_loop(
                 last_account = current_account.map(str::to_owned);
             }
 
+            // The game ID is internal, but keep it up to date for the
+            // disconnect debounce fallback, even when the UI is unchanged.
             let snap_changed = !effective_snap.semantically_eq(&last_emitted_snap);
+            if !snap_changed && last_emitted_snap.game_id != effective_snap.game_id {
+                state.connection.write().await.game_id = effective_snap.game_id;
+                last_emitted_snap.game_id = effective_snap.game_id;
+            }
             if snap_changed {
                 {
                     let mut guard = state.connection.write().await;
@@ -2225,6 +2292,13 @@ pub fn spawn_fsm_loop(
             } else {
                 effective_snap.phase.clone()
             };
+            let new_game = loadout::switched_game(&mut active_game_id, &current_live_phase, effective_snap.game_id);
+            if new_game || (!account_changed && last_live_phase == GameflowPhase::InProgress
+                && current_live_phase == GameflowPhase::ChampSelect)
+            {
+                clear_live_state(&app, &state).await;
+                last_live_client_poll_at = None;
+            }
             state.in_progress_active.store(
                 current_live_phase == GameflowPhase::InProgress,
                 Ordering::Release,
@@ -2264,7 +2338,7 @@ pub fn spawn_fsm_loop(
             }
             let hydrate_roster = account_hydrated
                 && matches!(current_live_phase, GameflowPhase::ChampSelect | GameflowPhase::InProgress);
-            if current_live_phase != last_live_phase || account_changed || hydrate_roster {
+            if current_live_phase != last_live_phase || account_changed || new_game || hydrate_roster {
                 last_live_phase = current_live_phase.clone();
                 two_card_watch_started_at = None;
                 if let Ok(mut g) = two_card_last_fp.lock() {
@@ -2334,16 +2408,6 @@ pub fn spawn_fsm_loop(
                                 return;
                             }
 
-                            // Detect death transition (false -> true) to increment death-audit counter
-                            // so every trip to the grey screen triggers a fresh enemy-equipment audit!
-                            let just_died = {
-                                let prev = state_lc.live_client.read().await;
-                                prev.connected && !prev.is_dead && next_lc.is_dead
-                            };
-                            if just_died {
-                                state_lc.death_audit_count.fetch_add(1, Ordering::Relaxed);
-                            }
-
                             // Read picked_augments/special_rules AFTER all network awaits
                             // so manual clicks or OCR picks during the poll are never overwritten
                             state_lc
@@ -2354,29 +2418,7 @@ pub fn spawn_fsm_loop(
                                 )
                                 .await;
 
-                            if state_lc.session_gen.load(Ordering::SeqCst) == my_session_gen {
-                                // Always keep Rust-side `live_client` 1s-fresh for AutoDetectWindowController (`game_time`)
-                                // while gating WebView2 IPC emission on alive key-milestone changes!
-                                state_lc
-                                    .live_client_connected
-                                    .store(next_lc.connected, Ordering::Release);
-                                {
-                                    let mut guard = state_lc.live_client.write().await;
-                                    *guard = next_lc.clone();
-                                }
-                                let should_emit = {
-                                    let last_emitted = state_lc.last_emitted_live_client.read().await;
-                                    live_client_should_emit(&last_emitted, &next_lc)
-                                };
-                                if should_emit {
-                                    {
-                                        let mut emitted_guard =
-                                            state_lc.last_emitted_live_client.write().await;
-                                        *emitted_guard = next_lc.clone();
-                                    }
-                                    emit_live_client_targeted(&app_lc, &next_lc);
-                                }
-                            }
+                            state_lc.publish_live_client(&app_lc, next_lc, my_session_gen, false).await;
                         }
                         flag.store(false, Ordering::Release);
                     });
@@ -2511,16 +2553,19 @@ pub fn spawn_fsm_loop(
                                         .unwrap_or(true);
                                     if due {
                                         // Copy scalar fields and drop live_client read lock BEFORE locking auto_detect
-                                        let (is_kiwi, lc_connected, lc_game_time, lc_is_dead) = {
+                                        let (is_kiwi, lc_connected, lc_game_time, lc_is_dead, level) = {
                                             let lc = state.live_client.read().await;
                                             let kiwi = matches!(
                                                 effective_snap.queue_id,
                                                 Some(2400) | Some(3270)
                                             ) || lc.game_mode.eq_ignore_ascii_case("KIWI");
-                                            (kiwi, lc.connected, lc.game_time, lc.is_dead)
+                                            (kiwi, lc.connected, lc.game_time, lc.is_dead, lc.active_level)
                                         };
                                         let should_probe = {
                                             let mut ad = state.auto_detect.write().await;
+                                            if is_kiwi && lc_connected {
+                                                ad.observe_level(now, level);
+                                            }
                                             ad.should_probe_now(
                                                 now,
                                                 is_kiwi,
@@ -2954,6 +2999,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_refresh_cannot_restore_an_older_sample_at_the_same_timestamp() {
+        let current = LiveClientSnapshot {
+            connected: true,
+            is_dead: true,
+            updated_at_ms: 123,
+            live_sequence: 42,
+            augment_revision: 8,
+            ..Default::default()
+        };
+        let mut stale = LiveClientSnapshot {
+            is_dead: false,
+            live_sequence: 41,
+            ..current.clone()
+        };
+        assert!(!prepare_live_commit(&current, &mut stale, 8, true));
+    }
+
+    #[test]
+    fn only_committed_polls_count_a_death_once() {
+        let mut current = LiveClientSnapshot {
+            connected: true,
+            augment_revision: 7,
+            ..Default::default()
+        };
+        let mut dead = LiveClientSnapshot {
+            is_dead: true,
+            ..current.clone()
+        };
+        // A correction overtakes the first poll on the grey screen.
+        assert!(!prepare_live_commit(&current, &mut dead, 8, false));
+        assert_eq!(dead.death_audit_count, 0);
+        let mut corrected = LiveClientSnapshot {
+            augment_revision: 8,
+            ..current.clone()
+        };
+        assert!(prepare_live_commit(&current, &mut corrected, 8, true));
+        assert_eq!(corrected.death_audit_count, 0);
+        current = corrected;
+
+        dead.augment_revision = 8;
+        for _ in 0..2 {
+            let mut next = dead.clone();
+            assert!(prepare_live_commit(&current, &mut next, 8, false));
+            assert_eq!(next.death_audit_count, 1);
+            current = next;
+        }
+        let mut refreshed = current.clone();
+        assert!(prepare_live_commit(&current, &mut refreshed, 8, true));
+        assert_eq!(refreshed.death_audit_count, 1);
+        let mut alive = LiveClientSnapshot {
+            is_dead: false,
+            ..dead.clone()
+        };
+        assert!(prepare_live_commit(&current, &mut alive, 8, false));
+        assert!(prepare_live_commit(&alive, &mut dead, 8, false));
+        assert_eq!(dead.death_audit_count, 2);
+    }
+
+    #[test]
     fn same_port_account_change_does_not_sync_previous_players_match() {
         let mut tracker = PostGameSyncTracker::default();
         tracker.observe(&GameflowPhase::InProgress, Some("first"), Some(2400), None, 1000);
@@ -3170,6 +3274,12 @@ mod tests {
             }],
             ..Default::default()
         };
+
+        // A pending transmute changes the HUD even before we know the granted IDs.
+        let mut transmute = base.clone();
+        transmute.augment_revision += 1;
+        transmute.pending_transmutes.push(1238);
+        assert!(live_client_should_emit(&base, &transmute));
 
         let mut tick1 = base.clone();
         tick1.game_time = 101.0;

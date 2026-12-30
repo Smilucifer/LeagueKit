@@ -150,9 +150,42 @@ pub struct LiveStatWarning {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingGrant {
+    pub source_id: u32,
+    /// Unrecognized future transmute variants require explicit confirmation.
+    pub remaining: Option<u8>,
+}
+
+/// Main only needs an entry point and a reminder, not the HUD's regular telemetry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveAugmentStatus {
+    live_sequence: u64,
+    can_correct_augments: bool,
+    has_pending: bool,
+    pending_augment_count: Option<u8>,
+}
+
+impl LiveClientSnapshot {
+    pub fn augment_status(&self) -> LiveAugmentStatus {
+        LiveAugmentStatus {
+            live_sequence: self.live_sequence,
+            can_correct_augments: self.can_correct_augments,
+            has_pending: !self.pending_grants.is_empty(),
+            pending_augment_count: self.pending_augment_count,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveClientSnapshot {
+    pub live_sequence: u64,
+    pub can_correct_augments: bool,
+    pub pending_grants: Vec<PendingGrant>,
+    pub pending_augment_count: Option<u8>,
     pub connected: bool,
     pub game_time: f64,
     #[serde(skip_serializing)]
@@ -176,6 +209,8 @@ pub struct LiveClientSnapshot {
     pub tactics: Option<LiveTeamTactics>,
     pub build_advisories: Vec<BuildAdvisory>,
     pub picked_augments: Vec<u32>,
+    pub pending_transmutes: Vec<u32>,
+    pub augment_revision: u64,
     pub current_round: u8,
     #[serde(default)]
     pub death_audit_count: u32,
@@ -821,6 +856,12 @@ fn parse_live_client_raw(
         tactics: None,
         build_advisories: Vec::new(),
         picked_augments: Vec::new(),
+        pending_transmutes: Vec::new(),
+        live_sequence: 0,
+        can_correct_augments: false,
+        pending_grants: Vec::new(),
+        pending_augment_count: Some(0),
+        augment_revision: 0,
         current_round: 1,
         death_audit_count: 0,
         live_stats,

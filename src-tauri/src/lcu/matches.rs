@@ -673,6 +673,21 @@ fn val_i64(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(|x| x.as_i64()).unwrap_or(0)
 }
 
+// These are the final granted augments, not the number of choice screens.
+fn match_augments(stats: &Value) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for key in [
+        "playerAugment1", "playerAugment2", "playerAugment3",
+        "playerAugment4", "playerAugment5", "playerAugment6",
+    ] {
+        let id = val_u32(stats, key);
+        if id > 0 && !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 fn val_u32(v: &Value, key: &str) -> u32 {
     v.get(key)
         .and_then(|x| {
@@ -837,20 +852,7 @@ fn parse_sgp_game(g: &Value) -> Option<NormalizedMatch> {
             val_u32(p, "item5"),
             val_u32(p, "item6"),
         ];
-        let mut augments = Vec::new();
-        for aug_key in [
-            "playerAugment1",
-            "playerAugment2",
-            "playerAugment3",
-            "playerAugment4",
-            "playerAugment5",
-            "playerAugment6",
-        ] {
-            let id = val_u32(p, aug_key);
-            if id > 0 {
-                augments.push(id);
-            }
-        }
+        let augments = match_augments(p);
         let immob = p
             .get("challenges")
             .and_then(|c| val_opt_f64(c, "enemyChampionImmobilizations"));
@@ -1017,20 +1019,7 @@ pub fn parse_lcu_game_detail(root: &Value) -> Option<NormalizedMatch> {
             val_u32(stats, "item5"),
             val_u32(stats, "item6"),
         ];
-        let mut augments = Vec::new();
-        for aug_key in [
-            "playerAugment1",
-            "playerAugment2",
-            "playerAugment3",
-            "playerAugment4",
-            "playerAugment5",
-            "playerAugment6",
-        ] {
-            let id = val_u32(stats, aug_key);
-            if id > 0 {
-                augments.push(id);
-            }
-        }
+        let augments = match_augments(stats);
 
         participants.push(NormalizedParticipant {
             puuid,
@@ -2914,6 +2903,34 @@ mod tests {
             cached_player_sgp_host(pid),
             Some(("https://hn10-k8s-sgp.lol.qq.com:21019", "HN10"))
         );
+    }
+
+    #[test]
+    fn six_augments_survive_both_history_formats_and_sparse_slots() {
+        let mut player = serde_json::json!({
+            "puuid":"me", "championId":1, "teamId":100, "win":true,
+            "kills":1, "deaths":0, "assists":1,
+            "playerAugment1":101,"playerAugment2":102,"playerAugment3":103,
+            "playerAugment4":104,"playerAugment5":105,"playerAugment6":106
+        });
+        let check = |p: &Value, want: &[u32]| {
+            let mut game = serde_json::json!({
+                "gameId":42, "gameCreation":1778860291493i64, "gameDuration":900,
+                "queueId":2400, "gameMode":"KIWI", "participants":[p]
+            });
+            let sgp = parse_sgp_game(&serde_json::json!({"json":game})).unwrap();
+            assert_eq!(sgp.participants[0].augments, want);
+            game["participants"][0] = serde_json::json!({
+                "participantId":1,"championId":1,"teamId":100,"stats":p
+            });
+            game["participantIdentities"] = serde_json::json!([{"participantId":1,"player":{"puuid":"me"}}]);
+            let lcu = parse_lcu_game_detail(&game).unwrap();
+            assert_eq!(lcu.participants[0].augments, want);
+        };
+        check(&player, &[101,102,103,104,105,106]);
+        player["playerAugment2"] = 0.into();
+        player["playerAugment5"] = 101.into();
+        check(&player, &[101,103,104,106]);
     }
 
     #[test]

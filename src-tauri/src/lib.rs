@@ -326,6 +326,8 @@ pub fn run() {
             commands::matches::export_annual_report_png,
             commands::live::get_live_game_snapshot,
             commands::live::get_live_client_snapshot,
+            commands::live::get_live_augment_status,
+            commands::live::correct_live_augments,
             commands::live::get_hero_build_detail,
             commands::live::refresh_live_game,
             commands::live::get_last_ocr_result,

@@ -106,7 +106,7 @@ colors:
 排印体系面向 Windows 11 高分屏（100% / 125% / 150% DPI）构建三轨精密分工，兼顾典藏仪式感与高密度遥测扫视效率：
 
 - **展示数字与品牌铭文轨道（Display）**：`Cinzel, "Noto Sans SC", Georgia, serif`。严格限定用于预估海斗隐藏分（`2486`）、近 20 场综合评分（`7.82`）、单局评分（`9.1` / `8.4` / `8.7`）与左上角 `LEAGUEKIT` 品牌字标；禁止滥用于正文或表格行。
-- **精密数据与工程微标轨道（Tech / Telemetry）**：`Rajdhani, "Cascadia Mono", "Noto Sans SC", sans-serif`。专用于胜率百分比、KDA（`14/4/19`）、LP、伤害数值（`54.2k`）、召唤师编号（`#38492`）、版本角标（`v1.9.0 · 典藏版`）、连接标识（`WS · SGP`）与导航数量微标（`5×2`、`101`）。
+- **精密数据与工程微标轨道（Tech / Telemetry）**：`Rajdhani, "Cascadia Mono", "Noto Sans SC", sans-serif`。专用于胜率百分比、KDA（`14/4/19`）、LP、伤害数值（`54.2k`）、召唤师编号（`#38492`）、版本角标（`v1.10.0`）、连接标识（`WS · SGP`）与导航数量微标（`5×2`、`101`）。
 - **正文与中文 UI 轨道（UI Sans）**：`"Noto Sans SC", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif`。承载所有中文导航、召唤师昵称、英雄名、海克斯中文名、10 秒复盘摘要、结构弱点说明与设置表单。
 - **双铁律**：
   1. 全站所有数值、评分、百分比、场次与时间列必须同时声明 `font-variant-numeric: tabular-nums` 与 `font-feature-settings: "tnum" 1`，杜绝跨行错位与刷新抖动。
@@ -214,7 +214,7 @@ typography:
 ### 1. 常驻应用壳层
 
 - **左侧 `178px` 暗曜鎏金导航栏（`sidebar-rail`）**：底色 `{colors.bg-chrome}`，右边界 `1px solid rgba(154, 123, 66, 0.30)`。
-  - **顶部品牌区**：`32px` 六边形鎏金品牌徽标 + `LEAGUEKIT`（`Cinzel`）与 `v1.9.0 · 典藏版`（`Rajdhani`）。
+  - **顶部品牌区**：`28px` 六边形鎏金品牌徽标 + `LEAGUEKIT`（`Cinzel`）与 `v1.10.0`（`Rajdhani`）。
   - 导航使用 `战绩`、`本局`、`海克斯`、`设置` 四个短标签。收起导航时为图标保留可访问名称。
   - 左下角显示连接状态和当前玩家。悬停可查看连接来源、大区和战绩通道。
 - **顶部 `46px` 实用顶栏（`topbar`）**：底色 `{colors.bg-chrome}`，底边界 `1px solid rgba(154, 123, 66, 0.30)`，兼任无边框窗口拖拽区。
@@ -299,7 +299,7 @@ spacing:
 
 - **`chamfer-lg` (`14px`)**：全景召唤师指挥横幅、右侧贯通诊断面板、车队化学反应矩阵主容器。
 - **`chamfer-md` (`10px`)**：战绩卡、年度报告典藏 CTA、`5×2` 本局对局玩家竖卡、健康体检条与设置分组卡。
-- **`chamfer-sm` (`6px`)**：导航项、分段切换槽与按钮、顶栏搜索框、KPI 小卡、4 格海克斯符文槽、梯队徽标、常用英雄行卡与同队胜率卡。
+- **`chamfer-sm` (`6px`)**：导航项、分段切换槽与按钮、顶栏搜索框、KPI 小卡、海克斯符文槽、梯队徽标、常用英雄行卡与同队胜率卡。
 
 ### `1px` 鎏金包边与菱形铆钉工艺
 
@@ -395,7 +395,7 @@ motion:
 ### 4. 切角战绩卡与展开详情
 - 胜局卡底 `{colors.surface-charcoal}` 配左 `4px` `{colors.victory}` 竖条；败局卡底 `{colors.surface-defeat}` 配左 `4px` `{colors.defeat}` 竖条。
 - 收起时显示胜负、英雄、时长、KDA、参团、装备、技能、海克斯强化、伤害与承伤条、一个高光标签和单局评分。英雄名 `16px`，KDA `18px`，评分 `23px`，次要信息至少 `12px`。
-- 装备和饰品同排展示，技能与至多四个强化在下一排。点击整行或按 Enter、空格切换详情，并同步 `aria-expanded`。
+- 装备和饰品同排展示，技能与至多六个强化在下一排。详情超过四个时使用三列两行，其他列保持对齐。点击整行或按 Enter、空格切换详情，并同步 `aria-expanded`。
 - 展开后显示强化全名、其他高光和复盘。总览按队展示十人，突出本人，点击玩家名可查战绩。其余标签为详尽表格、事件、构建和时间线。
 - **单局评分与荣誉**：评分用 `typography.display-score-card`；`MVP` 实心 `{colors.primary}` 底配 `{colors.bg-obsidian}` 字，`SVP` 实心 `{colors.prismatic}` 底配 `{colors.bg-obsidian}` 字。
 

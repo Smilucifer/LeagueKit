@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ownedAugments } from "@/lib/augmentLoadout";
 import { computed, ref, watch } from "vue";
 import { matchKey, useMatchesStore, type DetailSubTab } from "@/stores/matches";
 import {
@@ -274,7 +275,7 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
       </div>
     </div>
 
-    <!-- TAB 1: OVERVIEW (Fixed-Width Aligned Flex Rows — 2/3/4 Augments & Dual Damage/Taken Bars) -->
+    <!-- TAB 1: OVERVIEW -->
     <div v-if="activeSubTab === 'overview'" class="flex flex-col gap-2.5 overflow-x-auto p-2.5 pb-3.5">
       <div
         v-for="teamId in [100, 200]"
@@ -390,26 +391,27 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
               </div>
             </div>
 
-            <!-- KIWI Augments (STRICT Fixed 96px 4-Slot Sharp 1px Grid) -->
-            <div v-if="isKiwi" class="grid w-[96px] shrink-0 grid-cols-4 gap-0.5">
-              <template v-for="slot in 4" :key="slot">
+            <!-- Keep damage and gear aligned even when only one player has a bonus. -->
+            <div v-if="isKiwi" data-match-augments class="grid w-[96px] shrink-0 justify-center gap-0.5"
+              :class="p.augments.length > 4 ? 'grid-cols-[repeat(3,22px)]' : 'grid-cols-4'">
+              <template v-for="id in ownedAugments(p.augments)" :key="id">
                 <div
-                  v-if="p.augments[slot - 1]"
                   class="grid h-[22px] w-[22px] place-items-center overflow-hidden border p-0.5"
-                  :class="augBorder(p.augments[slot - 1])"
-                  :title="augTitle(p.augments[slot - 1])"
+                  :class="augBorder(id)"
+                  :title="augTitle(id)"
                 >
                   <img
-                    v-if="matchesStore.augmentMeta(p.augments[slot - 1])?.iconUrl"
-                    :src="matchesStore.augmentMeta(p.augments[slot - 1])!.iconUrl"
+                    v-if="matchesStore.augmentMeta(id)?.iconUrl"
+                    :src="matchesStore.augmentMeta(id)!.iconUrl"
                     loading="lazy"
                     decoding="async"
                     class="h-full w-full object-contain"
                   />
                   <Sparkles v-else class="h-3 w-3 text-[#e9d5ff]" />
                 </div>
-                <div v-else class="h-[22px] w-[22px] border border-[#9a7b42]/20 bg-[#191613]" />
               </template>
+              <div v-for="n in Math.max(0, 4 - p.augments.length)" :key="'empty-' + n"
+                class="h-[22px] w-[22px] border border-[#9a7b42]/20 bg-[#191613]" />
             </div>
 
             <!-- Side-by-Side Damage Dealt & Taken Bars (Preserved 124px Dual Progress Bars) -->

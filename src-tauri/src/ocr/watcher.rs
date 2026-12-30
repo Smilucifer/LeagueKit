@@ -310,21 +310,50 @@ pub fn heal_augment_event_with_prev(
     healed
 }
 
+#[test]
+fn bonus_level_opens_only_one_bounded_window_and_never_awards_an_id() {
+    let mut ad = AutoDetectWindowController {
+        rounds_completed: 4,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    ad.observe_level(now, 20);
+    assert!(!ad.should_probe_now(now, true, true, 900., false));
+    ad.observe_level(now, 21);
+    assert!(ad.should_probe_now(now, true, true, 900., false));
+    let later = now + Duration::from_secs(30);
+    ad.observe_level(later, 21);
+    assert!(!ad.should_probe_now(later, true, true, 930., false));
+    assert_eq!(ad.rounds_completed, 4);
+    ad.reset();
+    ad.rounds_completed = 4;
+    ad.observe_level(later, 21);
+    assert!(ad.should_probe_now(later, true, true, 900., false));
+}
+
 /// Smart-windowed KIWI auto-detect scheduler:
-/// In KIWI (standard, extra-21, KDA cards, quests), augments are ONLY selectable at opening fountain
-/// or after dying. Therefore we keep normal alive combat strictly 0% CPU / 0 captures, with NO 4-round cap:
+/// No four-round cap. Only probe during bounded windows or while dead:
 /// 1. Opening fountain window (`game_time <= 120s` before Round 1 is picked), plus 10s reconnect grace if joining late
 /// 2. Every death (`is_dead == true`) and 45s post-respawn window (`true -> false`), unlimited rounds!
+/// 3. Briefly at level 21, in case a map bonus opens another selection.
 #[derive(Debug, Default)]
 pub struct AutoDetectWindowController {
     pub rounds_completed: u8,
     pub was_dead: bool,
     pub saw_connected: bool,
+    saw_level_21: bool,
     pub window_until: Option<Instant>,
     pub cooldown_until: Option<Instant>,
 }
 
 impl AutoDetectWindowController {
+    pub fn observe_level(&mut self, now: Instant, level: i32) {
+        if level >= 21 && !self.saw_level_21 {
+            self.saw_level_21 = true;
+            self.extend_window(now, Duration::from_secs(15));
+        }
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }

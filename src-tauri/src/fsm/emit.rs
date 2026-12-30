@@ -83,14 +83,19 @@ pub fn emit_overlay_preview(app: &AppHandle, active: bool) {
 
 /// Emit `live:client` strictly to consuming overlay surfaces (`overlay-build` and `overlay-death`).
 /// `main` and `overlay-augments` do not consume live client telemetry.
-pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot) {
+pub(super) fn emit_live_client_targeted(app: &AppHandle, lc: &LiveClientSnapshot, loadout_changed: bool) {
+    if loadout_changed {
+        let _ = app.emit_to("main", "live:augment-status", lc.augment_status());
+    }
     if !lc.connected {
         for label in ["overlay-build", "overlay-death"] {
             let _ = app.emit_to(label, "live:client", lc);
         }
         return;
     }
-    if is_window_visible(app, "overlay-build") {
+    // A player may switch to the main window to correct a transmute while
+    // the game HUD is hidden. Update it before the next F6 reveal.
+    if loadout_changed || is_window_visible(app, "overlay-build") {
         let _ = app.emit_to("overlay-build", "live:client", lc);
     }
     if is_window_visible(app, "overlay-death") || lc.is_dead || lc.economy_hint.is_some() {
@@ -151,6 +156,8 @@ pub(super) fn live_client_should_emit(prev: &LiveClientSnapshot, next: &LiveClie
         || prev.tactics != next.tactics
         || prev.build_advisories != next.build_advisories
         || prev.picked_augments != next.picked_augments
+        || prev.augment_revision != next.augment_revision
+        || prev.can_correct_augments != next.can_correct_augments
         || prev.active_archetype_key != next.active_archetype_key
         || prev.archetype_switch_notice != next.archetype_switch_notice
         || prev.death_audit_count != next.death_audit_count

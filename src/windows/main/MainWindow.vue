@@ -20,6 +20,7 @@ import {
 import { useWindowGestures } from "@/composables/useWindowGestures";
 import { useAppStore, type MainTab } from "@/stores/app";
 import { useMatchesStore } from "@/stores/matches";
+import { useLiveStore } from "@/stores/live";
 import { formatGameflowPhase } from "@/lib/scoreTheme";
 import SideHotkeyHint from "@/components/SideHotkeyHint.vue";
 import MatchHistoryView from "./MatchHistoryView.vue";
@@ -34,6 +35,7 @@ const AnnualReportModal = shallowRef<typeof import("@/components/AnnualReportMod
 
 const store = useAppStore();
 const matchesStore = useMatchesStore();
+const liveStore = useLiveStore();
 const searchInput = ref("");
 const reportTarget = shallowRef<{ puuid: string; gameName: string; tagLine: string; year: number } | null>(null);
 const modalTitle = computed(() => {
@@ -270,7 +272,8 @@ async function onSearchSubmit() {
               ? 'border border-[#d8b46a]/60 bg-[#241d13] font-semibold text-[#f0d9a0]'
               : 'border border-transparent font-medium text-[#a99e8e] hover:bg-[#191613] hover:text-[#f5efe6]',
           ]"
-          :title="item.label"
+          :title="item.id === 'ongoing-game' && liveStore.pendingAugmentLabel
+            ? '本局 · 质变' + liveStore.pendingAugmentLabel : item.label"
           @click="selectTab(item.id)"
         >
           <span class="flex min-w-0 items-center gap-2 whitespace-nowrap">
@@ -298,7 +301,12 @@ async function onSearchSubmit() {
           </span>
 
           <span
-            v-if="!store.sidebarCollapsed && store.activeTab === item.id"
+            v-if="item.id === 'ongoing-game' && liveStore.pendingAugmentLabel"
+            class="shrink-0 rounded bg-[#352043] px-1.5 py-0.5 text-[12px] font-medium text-[#e9d5ff]"
+            :class="{ '!size-2 !p-0 !bg-[#d8b4fe]': store.sidebarCollapsed }"
+          >{{ store.sidebarCollapsed ? "" : liveStore.pendingAugmentLabel }}</span>
+          <span
+            v-else-if="!store.sidebarCollapsed && store.activeTab === item.id"
             class="h-1.5 w-1.5 shrink-0 rotate-45 bg-[#f0d9a0]"
           />
         </button>

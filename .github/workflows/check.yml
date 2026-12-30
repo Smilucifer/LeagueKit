@@ -74,5 +74,9 @@ jobs:
           python -m pip install playwright==1.59.0
           pnpm test:window
 
+      - name: Test six-augment layouts and in-game corrections
+        timeout-minutes: 5
+        run: python -B -X utf8 tests/layout_ui.py
+
       - name: Run Rust Clippy
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

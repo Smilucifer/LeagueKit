@@ -23,6 +23,25 @@ pub async fn get_live_client_snapshot(
 }
 
 #[tauri::command]
+pub async fn get_live_augment_status(
+    state: State<'_, ManagedState>,
+) -> Result<crate::lcu::live::LiveAugmentStatus, String> {
+    Ok(state.0.live_client.read().await.augment_status())
+}
+
+#[tauri::command]
+pub async fn correct_live_augments(
+    app: AppHandle,
+    state: State<'_, ManagedState>,
+    revision: u64,
+    ids: Vec<u32>,
+    grants: Vec<fsm::ManualGrant>,
+    ignored_sources: Vec<u32>,
+) -> Result<(), String> {
+    state.0.correct_live_augments(&app, revision, ids, grants, ignored_sources).await
+}
+
+#[tauri::command]
 pub async fn get_hero_build_detail(
     app: AppHandle,
     state: State<'_, ManagedState>,

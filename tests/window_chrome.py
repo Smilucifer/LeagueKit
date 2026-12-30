@@ -178,7 +178,7 @@ def test_legacy_release(page):
 
 def test_gestures(page, native):
     errors = open_main(page, webview=native)
-    page.evaluate("appStore.updateInfo = {updateAvailable:true, latestVersion:'1.9.1'}")
+    page.evaluate("appStore.updateInfo = {updateAvailable:true, latestVersion:'1.10.1'}")
     grip = page.get_by_title("拖动窗口，双击最大化或还原", exact=True)
     bar = page.locator(".mac-titlebar")
     box = grip.bounding_box()
@@ -361,7 +361,7 @@ def test_titlebar(page):
       appStore.hotkeyStatus = { riotElevated: true, selfElevated: false,
         sideBound: true, sideCombo: 'Ctrl+Alt+Shift+NumpadSubtract' }
       appStore.windowMode = { found: true, overlayCompatible: false }
-      appStore.updateInfo = { updateAvailable: true, latestVersion: '1.9.1' }
+      appStore.updateInfo = { updateAvailable: true, latestVersion: '1.10.1' }
     }""")
     for width in (1100, 1280, 1438, 1450, 1500):
         page.set_viewport_size({"width": width, "height": 700})

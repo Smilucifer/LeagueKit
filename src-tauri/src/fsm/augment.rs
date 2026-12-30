@@ -1,4 +1,4 @@
-use super::{HexHeroBuildDetail, OcrContext};
+use super::{BigDataStageSnapshot, HexHeroBuildDetail, LiveClientSnapshot, OcrContext};
 use crate::ocr::{self, AugmentWatchAction, OcrAugmentResultEvent};
 use crate::overlay::ScreenRect;
 use std::sync::Arc;
@@ -47,33 +47,34 @@ impl ClickTracker {
     }
 
     fn record(&mut self, ev: Option<ocr::CardClickEvent>) {
+        let Some(ev) = ev else { return };
         let last_click = &mut self.last_click;
+        // A latched edge can reuse a confirmed slot, but assigning a new time
+        // to that slot would make an old click appear to follow a manual save.
+        let confirmed =
+            last_click.is_some_and(|(t, s)| s.is_some() && t.elapsed() <= Duration::from_secs(2));
         let last_hovered = self.last_hovered;
         let recent_hover = last_hovered
             .filter(|(t, _)| t.elapsed() <= Duration::from_millis(1500))
             .map(|(_, s)| s);
         match ev {
-            Some(ocr::CardClickEvent::OnSlot {
+            ocr::CardClickEvent::OnSlot {
                 slot,
                 is_realtime_down,
-            }) => {
-                let slot_opt = if is_realtime_down {
-                    Some(slot)
+            } => {
+                let picked = if is_realtime_down {
+                    slot
+                } else if confirmed {
+                    return;
                 } else {
-                    last_click
-                        .filter(|(t, _)| t.elapsed() <= Duration::from_secs(2))
-                        .and_then(|(_, s)| s)
-                        .or(recent_hover)
-                        .or(Some(slot))
+                    recent_hover.unwrap_or(slot)
                 };
-                *last_click = Some((Instant::now(), slot_opt));
+                *last_click = Some((Instant::now(), Some(picked)));
             }
-            Some(ocr::CardClickEvent::FlickedAway) => {
+            ocr::CardClickEvent::FlickedAway => {
                 // Never overwrite a confirmed slot click within 2s (e.g. player picked card 0
                 // then immediately left-clicked shop or minimap before the watcher dismissed).
-                if last_click
-                    .is_some_and(|(t, s)| s.is_some() && t.elapsed() <= Duration::from_secs(2))
-                {
+                if confirmed {
                     return;
                 }
                 // Fast click-and-flick: require a tight <=350ms hover window so hovering a card
@@ -85,12 +86,11 @@ impl ClickTracker {
                     *last_click = Some((Instant::now(), Some(hovered_slot)));
                 }
             }
-            Some(ocr::CardClickEvent::Reroll { slot }) => {
+            ocr::CardClickEvent::Reroll { slot } => {
                 self.pending[slot] = true;
                 self.last_click = None;
                 self.last_hovered = None;
             }
-            None => {}
         }
     }
 
@@ -176,6 +176,41 @@ pub(super) fn should_publish(
     }
 }
 
+pub(super) fn scoring_round(lc: &LiveClientSnapshot, completed: u8) -> u8 {
+    if lc.current_round > 0 {
+        lc.current_round
+    } else {
+        // OCR can open before the first live sample.
+        ocr::tactics::infer_current_round(completed, lc.active_level, lc.game_time, None)
+    }
+}
+
+/// Read all live scoring inputs from one committed snapshot. Ignore newer
+/// timestamps, gold ticks and pending grants that do not change a score.
+pub(super) fn refresh_scoring_context(
+    ctx: &mut Arc<OcrContext>,
+    lc: &LiveClientSnapshot,
+    completed: u8,
+    stages: &Arc<BigDataStageSnapshot>,
+) -> bool {
+    let round = scoring_round(lc, completed);
+    if Arc::ptr_eq(stages, &ctx.big_data)
+        && round == ctx.current_round
+        && ctx.picked_augments == lc.picked_augments
+        && ctx.owned_items == lc.owned_item_ids
+        && ctx.tactics == lc.tactics
+    {
+        return false;
+    }
+    let ctx = Arc::make_mut(ctx);
+    ctx.current_round = round;
+    ctx.big_data = Arc::clone(stages);
+    ctx.picked_augments.clone_from(&lc.picked_augments);
+    ctx.owned_items.clone_from(&lc.owned_item_ids);
+    ctx.tactics.clone_from(&lc.tactics);
+    true
+}
+
 /// Use the final resolved IDs, including icon recoveries. Re-matching raw
 /// strings can choose a different card when an original title was ambiguous.
 pub(super) fn rescore(
@@ -186,6 +221,11 @@ pub(super) fn rescore(
 ) {
     event.current_round = ctx.current_round;
     event.big_data_matches = ctx.big_data.high_matches;
+    event.enemy_summary = ctx
+        .tactics
+        .as_ref()
+        .map(|t| format!("{}（{}）", t.enemy_summary, t.enemy_damage_hint));
+    event.self_archetype_label = ctx.tactics.as_ref().map(|t| t.self_archetype_label.clone());
     let titles = event.slots.iter().map(|s| s.raw_text.clone()).collect();
     let matched: Vec<_> = event
         .slots
@@ -211,6 +251,20 @@ pub(super) fn rescore(
     );
 }
 
+pub(super) fn annotate_picks(
+    ctx: &OcrContext,
+    event: &mut OcrAugmentResultEvent,
+    build: Option<&HexHeroBuildDetail>,
+) {
+    ocr::apply_dual_augment_combo_boost(
+        &mut event.slots,
+        &ctx.picked_augments,
+        build,
+        &ctx.hex_data,
+    );
+    ocr::apply_personal_augment_memory(&mut event.slots, &ctx.personal_aug_map);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +288,33 @@ mod tests {
     }
 
     #[test]
+    fn reusing_a_confirmed_slot_keeps_its_pre_correction_timestamp() {
+        let saved = Instant::now();
+        let original = (saved - Duration::from_millis(50), Some(1));
+        let mut clicks = ClickTracker {
+            last_click: Some(original),
+            last_hovered: Some((saved, 2)),
+            ..Default::default()
+        };
+        clicks.record(Some(ocr::CardClickEvent::OnSlot {
+            slot: 2,
+            is_realtime_down: false,
+        }));
+        assert_eq!(clicks.last_click, Some(original));
+        clicks.record(Some(ocr::CardClickEvent::FlickedAway));
+        assert_eq!(clicks.last_click, Some(original));
+
+        // A newly observed press still supersedes the previous slot immediately.
+        clicks.record(Some(ocr::CardClickEvent::OnSlot {
+            slot: 2,
+            is_realtime_down: true,
+        }));
+        let (at, slot) = clicks.last_click.unwrap();
+        assert!(at >= saved);
+        assert_eq!(slot, Some(2));
+    }
+
+    #[test]
     fn only_a_visible_frame_may_change_click_geometry() {
         assert_eq!(click_layout(3, 4, true), 4);
         assert_eq!(click_layout(4, 3, false), 4);
@@ -245,9 +326,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn icon_only_id_survives_repeated_build_and_bonus_updates() {
-        use crate::sources::hex101::{AugmentCatalogItem, HexHeroAugmentPick};
+    fn icon_only_cards() -> (OcrContext, OcrAugmentResultEvent) {
+        use crate::sources::hex101::AugmentCatalogItem;
         let mut ctx = OcrContext {
             current_round: 2,
             ..Default::default()
@@ -281,7 +361,7 @@ mod tests {
             &ctx.big_data,
             &ctx.ddragon,
         );
-        let mut event = OcrAugmentResultEvent {
+        let event = OcrAugmentResultEvent {
             timestamp_ms: 0,
             elapsed_ms: 0,
             source: "test".into(),
@@ -295,6 +375,135 @@ mod tests {
             card_count: 3,
             slots,
         };
+        (ctx, event)
+    }
+
+    #[test]
+    fn scoring_uses_the_published_round_until_the_next_live_update() {
+        let mut ctx = Arc::new(OcrContext::default());
+        let stages = ctx.big_data.clone();
+        let mut lc = LiveClientSnapshot {
+            connected: true,
+            current_round: 5,
+            ..Default::default()
+        };
+        assert!(refresh_scoring_context(&mut ctx, &lc, 4, &stages));
+        assert!(!refresh_scoring_context(&mut ctx, &lc, 5, &stages));
+        assert_eq!(ctx.current_round, 5);
+        lc.current_round = 6;
+        assert!(refresh_scoring_context(&mut ctx, &lc, 5, &stages));
+        assert_eq!(ctx.current_round, 6);
+
+        // OCR can still start before Live Client Data becomes available.
+        let empty = LiveClientSnapshot::default();
+        assert!(refresh_scoring_context(&mut ctx, &empty, 1, &stages));
+        assert_eq!(ctx.current_round, 2);
+    }
+
+    #[test]
+    fn static_cards_ignore_pending_only_updates_but_refresh_a_sixth_combo_partner() {
+        use crate::sources::hex101::HexAugmentCombo;
+        let (ctx, mut event) = icon_only_cards();
+        let stages = ctx.big_data.clone();
+        let mut ctx = Arc::new(ctx);
+        let mut lc = LiveClientSnapshot {
+            pending_transmutes: vec![1243],
+            augment_revision: 1,
+            ..Default::default()
+        };
+        assert!(!refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+        let build = HexHeroBuildDetail {
+            augment_combos: vec![HexAugmentCombo {
+                augment_ids: [1, 9],
+                sample_count: 3000,
+                pick_rate: 0.2,
+                win_rate: 0.7,
+            }],
+            ..Default::default()
+        };
+        for (held, expected) in [(6, Some("#9")), (5, None)] {
+            lc.augment_revision += 1;
+            lc.picked_augments = (4..4 + held).collect();
+            assert!(refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+            rescore(&ctx, &mut event, Some(&build), &[]);
+            annotate_picks(&ctx, &mut event, Some(&build));
+            assert_eq!(event.slots[0].combo_partner_name.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn static_cards_follow_committed_conversions_items_and_labels() {
+        use crate::lcu::live::LiveClientPlayerState;
+        use ocr::tactics::{analyze_live_team_tactics, apply_stat_conversion_augments_to_tactics};
+
+        let (mut ctx, mut event) = icon_only_cards();
+        let catalog = &mut Arc::make_mut(&mut ctx.hex_data).catalog;
+        catalog.get_mut(&1).unwrap().tooltip = "攻击速度".into();
+        catalog.get_mut(&2).unwrap().tooltip = "生命值".into();
+        let player = LiveClientPlayerState {
+            riot_id: "me".into(),
+            champion_name: "拉克丝".into(),
+            team: "ORDER".into(),
+            is_dead: false,
+            respawn_timer: 0.0,
+            item_ids: vec![],
+        };
+        let mage =
+            analyze_live_team_tactics(&[player], "me", 99, "拉克丝", &[], &ctx.ddragon).unwrap();
+        ctx.tactics = Some(mage.clone());
+        let mut lc = LiveClientSnapshot {
+            connected: true,
+            tactics: Some(mage.clone()),
+            ..Default::default()
+        };
+        let stages = ctx.big_data.clone();
+        let mut ctx = Arc::new(ctx);
+        assert!(!refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+        rescore(&ctx, &mut event, None, &[]);
+        assert_eq!(event.slots[0].verdict, "conflict");
+
+        lc.picked_augments.push(1206);
+        let tactics = lc.tactics.as_mut().unwrap();
+        apply_stat_conversion_augments_to_tactics(tactics, &lc.picked_augments);
+        assert!(refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+        rescore(&ctx, &mut event, None, &[]);
+        assert_eq!(ctx.picked_augments, [1206]);
+        assert_ne!(event.slots[0].verdict, "conflict");
+
+        let tactics = lc.tactics.as_mut().unwrap();
+        tactics.self_archetype_label = "拉克丝·物理流".into();
+        tactics.enemy_summary = "2坦".into();
+        assert!(refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+        rescore(&ctx, &mut event, None, &[]);
+        assert_eq!(event.self_archetype_label.as_deref(), Some("拉克丝·物理流"));
+        assert_eq!(event.enemy_summary.as_deref(), Some("2坦（均衡）"));
+
+        lc.owned_item_ids.push(3084);
+        assert!(refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+        rescore(&ctx, &mut event, None, &[]);
+        assert!(event.slots[1].synergy_reason.contains("心之钢"));
+        lc.live_sequence += 1;
+        lc.updated_at_ms += 1000;
+        lc.current_gold += 2.0;
+        assert!(!refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+
+        lc.picked_augments.clear();
+        lc.tactics = Some(mage);
+        assert!(refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+        rescore(&ctx, &mut event, None, &[]);
+        assert!(ctx.picked_augments.is_empty());
+        assert_eq!(event.slots[0].verdict, "conflict");
+        lc.tactics = None;
+        assert!(refresh_scoring_context(&mut ctx, &lc, 1, &stages));
+        rescore(&ctx, &mut event, None, &[]);
+        assert_eq!(event.enemy_summary, None);
+        assert_eq!(event.self_archetype_label, None);
+    }
+
+    #[test]
+    fn icon_only_id_survives_repeated_build_and_bonus_updates() {
+        use crate::sources::hex101::HexHeroAugmentPick;
+        let (ctx, mut event) = icon_only_cards();
         let mut build = HexHeroBuildDetail::default();
         build.augments.push(HexHeroAugmentPick {
             augment_id: 2,

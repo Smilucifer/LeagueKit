@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ownedAugments } from "@/lib/augmentLoadout";
 import { computed } from "vue";
 import { useMatchesStore } from "@/stores/matches";
 import { computeSingleMatchPills } from "@/lib/matchTags";
@@ -26,6 +27,7 @@ const emit = defineEmits<{
 const matchesStore = useMatchesStore();
 
 const isKiwi = computed(() => isKiwiQueue(props.match.queueId));
+const augments = computed(() => ownedAugments(props.match.me.augments));
 const champion = computed(() => matchesStore.championMeta(props.match.me.championId));
 const spellIcons = computed(() => [props.match.me.spell1Id, props.match.me.spell2Id]
   .map((spell) => matchesStore.summonerSpellIconUrl(spell)));
@@ -264,7 +266,7 @@ function hideBrokenImage(event: Event) {
             </div>
             <template v-if="isKiwi">
               <div
-                v-for="id in match.me.augments.slice(0, 4).filter(Boolean)"
+                v-for="id in augments"
                 :key="id"
                 class="gear-slot relative grid shrink-0 place-items-center overflow-hidden rounded-full border bg-[#1e1926]"
                 :class="[augBorder(id), augRarityTextCls(id)]"
@@ -363,12 +365,12 @@ function hideBrokenImage(event: Event) {
       </div>
       <div v-if="expanded" class="border-t border-[#9a7b42]/25 bg-[#0e0c0a]/85 text-[13px]">
         <div
-          v-if="(isKiwi && match.me.augments.some(Boolean)) || pills.length > 1"
+          v-if="(isKiwi && augments.length) || pills.length > 1"
           class="flex flex-wrap items-center gap-2 px-4 pt-2 text-[13px]"
         >
           <template v-if="isKiwi">
             <span
-              v-for="id in match.me.augments.filter(Boolean)"
+              v-for="id in augments"
               :key="id"
               class="border px-1.5 py-0.5"
               :class="[augBorder(id), augRarityTextCls(id)]"
@@ -413,6 +415,11 @@ function hideBrokenImage(event: Event) {
 .gear-slot {
   width: var(--slot);
   height: var(--slot);
+}
+.loadout > div:has(> :nth-child(8)) .gear-slot {
+  width: min(var(--slot), calc((100% - 21px) / 8));
+  height: auto;
+  aspect-ratio: 1;
 }
 @container (width < 888px) {
   .match-summary {

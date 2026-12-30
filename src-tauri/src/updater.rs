@@ -642,6 +642,8 @@ mod tests {
 
     #[test]
     fn semver_comparison_handles_multi_digit_and_prefixes() {
+        assert!(is_newer_version("1.9.0", "v1.10.0"));
+        assert!(!is_newer_version("1.10.0", "v1.9.0"));
         assert!(is_newer_version("1.0.0", "1.0.1"));
         assert!(is_newer_version("v1.0.2", "v1.0.10"));
         assert!(is_newer_version("1.0.9", "1.1.0"));

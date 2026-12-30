@@ -726,6 +726,45 @@ test("a bootstrap build reply from a previous match is ignored even for the same
   assert.equal(live.heroBuild, null);
 });
 
+test("a late poll or F6 replay cannot roll back a manual augmentation or a reset", async (t) => {
+  const { load, emit } = fixture(t);
+  const live = load("@/stores/live").useLiveStore();
+  await live.bootstrap("overlay-build");
+  const old = { connected: true, updatedAtMs: 1000, activeChampionId: 1,
+    pickedAugments: [1,2,3,4], pendingTransmutes: [1243], augmentRevision: 7 };
+  const edited = { ...old, pickedAugments: [1,2,3,4,5,6], pendingTransmutes: [], augmentRevision: 8 };
+  emit("live:client", edited);
+  emit("live:client", old);
+  assert.equal(live.client.pickedAugments.length, 6);
+  emit("live:client", { ...edited, liveSequence: 20 });
+  emit("live:client", { ...old, liveSequence: 19, updatedAtMs: 1010 });
+  assert.equal(live.client.augmentRevision, 8);
+  emit("live:client", { connected: false, updatedAtMs: 0, liveSequence: 21 });
+  emit("live:client", { ...edited, liveSequence: 20 });
+  assert.equal(live.client.connected, false);
+  emit("live:client", { ...old, liveSequence: 22, updatedAtMs: 900 });
+  emit("live:client", { connected: false, updatedAtMs: 0, liveSequence: 21 });
+  assert.equal(live.client.connected, true);
+});
+
+test("main receives a small ordered correction status even when queue metadata is missing", async (t) => {
+  const pending = Promise.withResolvers();
+  const { load, emit, listeners } = fixture(t, { get_live_augment_status: () => pending.promise });
+  const live = load("@/stores/live").useLiveStore();
+  const init = live.bootstrap("main");
+  await tick();
+  const status = { liveSequence: 8, canCorrectAugments: true, pendingAugmentCount: 2, hasPending: true };
+  emit("live:augment-status", status);
+  pending.resolve({ ...status, liveSequence: 7, canCorrectAugments: false });
+  await init;
+  assert.equal(live.augmentStatus.pendingAugmentCount, 2);
+  assert.equal(live.augmentStatus.canCorrectAugments, true);
+  assert.equal(listeners.has("live:client"), false);
+  emit("live:augment-status", { liveSequence: 9, canCorrectAugments: false, hasPending: false });
+  emit("live:augment-status", status);
+  assert.equal(live.augmentStatus.canCorrectAugments, false);
+});
+
 test("the live game client can correct the roster champion even when its build was already cached", async (t) => {
   const { load, emit } = fixture(t, {
     get_live_game_snapshot: () => ({ ...draft(1, 1), phase: "InProgress" }),

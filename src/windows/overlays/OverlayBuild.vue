@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ownedAugments } from "@/lib/augmentLoadout";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import SideHotkeyHint from "@/components/SideHotkeyHint.vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
@@ -100,11 +101,8 @@ const pickedAugmentBadges = computed(() => {
   const catVer = matchesStore.hexData.fetchedAtMs;
   const key = `${catVer}|${ids.join(",")}`;
   if (key === prevPickedKey) return prevPickedBadges;
-  const seen = new Set<number>();
   const result: Array<{ id: number; name: string; level: string; iconUrl: string }> = [];
-  for (const aid of ids) {
-    if (!aid || aid <= 0 || seen.has(aid)) continue;
-    seen.add(aid);
+  for (const aid of ownedAugments(ids)) {
     const meta = matchesStore.augmentMeta(aid);
     result.push({
       id: aid,
@@ -112,7 +110,6 @@ const pickedAugmentBadges = computed(() => {
       level: meta?.level ?? "",
       iconUrl: meta?.smallIconUrl || meta?.iconUrl || "",
     });
-    if (result.length >= 4) break;
   }
   prevPickedKey = key;
   prevPickedBadges = result;
@@ -120,6 +117,12 @@ const pickedAugmentBadges = computed(() => {
 });
 
 const isDead = computed(() => Boolean(liveStore.client.connected && liveStore.client.isDead));
+const pendingTransmute = computed(() => {
+  const { pendingTransmutes, pendingAugmentCount } = liveStore.client;
+  if (!pendingTransmutes?.length) return "";
+  return pendingAugmentCount ? `质变待补 ${pendingAugmentCount} 个` : "质变待补";
+});
+const badgeCount = computed(() => pickedAugmentBadges.value.length);
 
 const deathAuditCount = computed(() => liveStore.client.deathAuditCount ?? 0);
 
@@ -175,7 +178,7 @@ const totalAdvisoryCount = computed(
 );
 
 const isDense = computed(
-  () => totalAdvisoryCount.value >= 3 || (isDead.value && totalAdvisoryCount.value >= 2)
+  () => totalAdvisoryCount.value + (pendingTransmute.value ? 1 : 0) >= (isDead.value ? 2 : 3)
 );
 
 // Section C: Full Progression Data
@@ -443,7 +446,7 @@ function fitRows() {
 // update the footer in place and do not change the available vertical space.
 watch([
   frame, sideHotkey, build, isDead, augmentAdvisories, counterAdvisories,
-  activeArchetypeKey, archetypeSwitchNotice, archetypeNote, pickedAugmentBadges,
+  activeArchetypeKey, archetypeSwitchNotice, archetypeNote, pickedAugmentBadges, pendingTransmute,
   () => matchesStore.ddragon,
   () => tactics.value?.enemyDamageHint,
   () => threatTags.value.join("|"),
@@ -481,15 +484,12 @@ onUnmounted(() => window.removeEventListener("resize", fitRows));
     <!-- Inner Frame -->
     <div
       ref="frame"
-      class="flex grow shrink-0 flex-col px-2.5 pt-1.5 pb-1.5"
+      class="build-frame flex grow shrink-0 flex-col px-2.5 pt-1.5 pb-1.5"
       :class="isDense ? 'gap-1' : 'gap-1.5'"
     >
       <!-- 1. Header: Champion Badge + Live Archetype + Picked Augments + Hotkey -->
-      <div
-        class="flex shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.09] pb-1"
-        :class="{ 'flex-wrap': sideHotkey.length > 9 }"
-      >
-        <div class="flex min-w-0 items-center gap-1.5">
+      <header class="flex shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b border-white/[0.09] pb-1">
+        <div class="flex min-w-[74px] flex-1 items-center gap-1.5">
           <div
             v-if="champMeta?.iconUrl"
             class="h-5 w-5 shrink-0 overflow-hidden rounded-md border border-[#f5c97a]/70 bg-[#1a150c]"
@@ -509,47 +509,57 @@ onUnmounted(() => window.removeEventListener("resize", fitRows));
             {{ champTitle }}
           </span>
           <span
-            class="hidden truncate text-[12px] font-semibold leading-tight text-[#cbd5e1] min-[330px]:block"
+            class="hidden truncate text-[12px] font-semibold leading-tight text-[#cbd5e1]"
+            :class="badgeCount > 4 ? 'min-[410px]:block' : 'min-[330px]:block'"
             :title="tactics?.selfArchetypeLabel || archetypeNote"
           >
             {{ archetypeNote }}
           </span>
         </div>
 
-        <div class="flex shrink-0 items-center gap-1">
-          <!-- Up to 4 Picked Augment Mini-Icons -->
-          <div v-if="pickedAugmentBadges.length" class="hidden items-center gap-0.5 min-[360px]:flex">
-            <div
-              v-for="aug in pickedAugmentBadges"
-              :key="aug.id"
-              class="flex h-[18px] w-[18px] items-center justify-center overflow-hidden rounded border"
-              :class="augmentRarityBorderCls(aug.level)"
-              :title="aug.name"
+        <div v-if="badgeCount" class="shrink-0 items-center gap-px min-[330px]:gap-0.5"
+          :class="badgeCount > 4 ? 'grid grid-cols-3 min-[310px]:flex' : 'flex'">
+          <div
+            v-for="aug in pickedAugmentBadges"
+            :key="aug.id"
+            :data-picked-augment="aug.id"
+            class="flex size-[14px] items-center justify-center overflow-hidden rounded border min-[290px]:size-4 min-[360px]:size-[18px]"
+            :class="augmentRarityBorderCls(aug.level)"
+            :title="aug.name"
+          >
+            <img
+              v-if="aug.iconUrl"
+              :src="aug.iconUrl"
+              :alt="aug.name"
+              decoding="async"
+              width="18"
+              height="18"
+              class="h-full w-full object-cover"
+            />
+            <svg
+              v-else
+              class="h-2.5 w-2.5 text-[#f5c97a]"
+              viewBox="0 0 12 12"
+              fill="currentColor"
+              aria-hidden="true"
             >
-              <img
-                v-if="aug.iconUrl"
-                :src="aug.iconUrl"
-                :alt="aug.name"
-                decoding="async"
-                width="18"
-                height="18"
-                class="h-full w-full object-cover"
-              />
-              <svg
-                v-else
-                class="h-2.5 w-2.5 text-[#f5c97a]"
-                viewBox="0 0 12 12"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <path d="M6 1L11 6L6 11L1 6L6 1Z" />
-              </svg>
-            </div>
+              <path d="M6 1L11 6L6 11L1 6L6 1Z" />
+            </svg>
           </div>
-
-          <SideHotkeyHint :combo="sideHotkey" label="显隐侧栏" />
         </div>
-      </div>
+
+        <SideHotkeyHint
+          class="ml-auto"
+          :class="{ 'compact-hotkey': sideHotkey.length > 22 }"
+          :combo="sideHotkey"
+          label="显隐侧栏"
+        />
+        <div v-if="pendingTransmute" role="status"
+          class="flex w-full items-center justify-between rounded border-l-2 border-[#c084fc] bg-[#261a34] px-1.5 py-0.5 text-[12px] font-bold leading-tight text-[#e9d5ff]">
+          <span>{{ pendingTransmute }}</span>
+          <span class="text-[#f5c97a]">本局 → 校正强化</span>
+        </div>
+      </header>
 
       <BuildNextGoalFooter />
 
@@ -557,7 +567,7 @@ onUnmounted(() => window.removeEventListener("resize", fitRows));
       <div
         v-if="tactics || isDead"
         :data-build-row="isDead ? undefined : 'enemy'"
-        class="shrink-0 rounded-lg border px-2 py-1"
+        class="build-enemy shrink-0 rounded-lg border px-2 py-1"
         :class="
           isDead
             ? 'border-[#f59e0b]/55 bg-gradient-to-r from-[#281316] via-[#21160f] to-[#121622]'
@@ -565,7 +575,7 @@ onUnmounted(() => window.removeEventListener("resize", fitRows));
         "
       >
         <!-- Death-Audit Highlight Pill -->
-        <div v-if="isDead" class="mb-1 flex items-center justify-between gap-1.5">
+        <div v-if="isDead" class="flex items-center justify-between gap-1.5">
           <span
             class="inline-flex items-center gap-1 rounded border border-[#fb7185]/70 bg-gradient-to-r from-[#7f1d1d]/90 to-[#78350f]/90 px-1.5 py-[2px] text-[10px] font-extrabold leading-none text-[#fef3c7] shadow-[0_0_8px_rgba(245,158,11,0.22)]"
           >
@@ -578,7 +588,8 @@ onUnmounted(() => window.removeEventListener("resize", fitRows));
         </div>
 
         <!-- Enemy Comp & Damage Profile Line -->
-        <div v-if="tactics" class="flex items-center justify-between gap-1.5 text-[11px] leading-tight">
+        <div v-if="tactics" :data-build-row="isDead ? 'enemy' : undefined"
+          class="flex items-center justify-between gap-1.5 text-[11px] leading-tight" :class="{ 'mt-1': isDead }">
           <span class="min-w-0 truncate font-medium text-[#dbe4f0]" :title="tactics.enemySummary">
             敌方 {{ tactics.enemySummary }}
           </span>
@@ -603,7 +614,7 @@ onUnmounted(() => window.removeEventListener("resize", fitRows));
       <!-- 2.5 Live Stat Overflow / Penetration Gap Warnings (max 2 compact lines) -->
       <div
         v-if="liveStore.client.statWarnings && liveStore.client.statWarnings.length > 0"
-        class="flex shrink-0 flex-col gap-1"
+        class="build-warnings flex shrink-0 flex-col gap-1"
       >
         <div
           v-for="(w, wi) in liveStore.client.statWarnings.slice(0, 2)"
@@ -1041,7 +1052,33 @@ onUnmounted(() => window.removeEventListener("resize", fitRows));
 </template>
 
 <style scoped>
+/* Keep even Ctrl+Alt+Shift+NumpadSubtract on one line in the narrow HUD. */
+@media (max-width: 295px) {
+  .build-frame .compact-hotkey {
+    gap: 4px;
+    font-size: 11px;
+  }
+  .compact-hotkey :deep(kbd) {
+    padding-inline: 3px;
+    font-size: 11px;
+    letter-spacing: -0.2px;
+  }
+}
 @media (max-height: 345px) {
+  .build-frame {
+    padding-block: 2px;
+    gap: 2px;
+  }
+  .build-frame header {
+    padding-bottom: 1px;
+  }
+  .build-warnings {
+    gap: 2px;
+  }
+  .build-warnings > div,
+  .build-enemy {
+    padding-block: 1px;
+  }
   .build-progression {
     gap: 4px;
   }

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { RefreshCw, Users, Zap, StickyNote, Sparkles } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
+import LiveAugmentEditor from "@/components/LiveAugmentEditor.vue";
 import {
   aggregateScoreColor,
   formatAggregateScore,
@@ -38,6 +39,21 @@ const isActiveMatch = computed(() => {
 const isInProgress = computed(
   () => appStore.connection.phase === "InProgress" || liveStore.game.phase === "InProgress"
 );
+// Both the HUD and the main window use the same Rust-side game mode check.
+const canEditAugments = computed(() => liveStore.augmentStatus?.canCorrectAugments === true);
+const editingAugments = ref(false);
+const savingAugments = ref(false);
+const savedAugments = ref(false);
+watch(canEditAugments, () => {
+  editingAugments.value = false;
+  savingAugments.value = false;
+  savedAugments.value = false;
+});
+watch(savedAugments, (saved, _, cleanup) => {
+  if (!saved) return;
+  const timer = window.setTimeout(() => { savedAugments.value = false; }, 2500);
+  cleanup(() => window.clearTimeout(timer));
+});
 
 // Always put my team on the top row (Akari style) while keeping authentic Blue/Red color badges
 const topTeam = computed(() => {
@@ -193,7 +209,21 @@ const teamRows = computed(() => [
           </span>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <span v-if="savedAugments" role="status" class="text-[12px] text-[#86efac]">本局强化已保存</span>
+          <button
+            v-if="canEditAugments"
+            type="button"
+            aria-label="校正本局强化"
+            :aria-expanded="editingAugments"
+            :disabled="savingAugments"
+            class="chamfer-sm cursor-pointer border border-[#9a7b42]/45 bg-[#191613] px-2.5 py-1 text-[12px] font-semibold text-[#f5efe6] hover:border-[#d8b46a]"
+            :class="{ '!border-[#c084fc]/70 !text-[#e9d5ff]': liveStore.pendingAugmentLabel }"
+            @click="savedAugments = false; editingAugments = !editingAugments"
+          >
+            {{ editingAugments ? "收起强化" : "校正强化" }}
+            <span v-if="!editingAugments && liveStore.pendingAugmentLabel"> · {{ liveStore.pendingAugmentLabel }}</span>
+          </button>
           <button
             v-if="teamRows.some((team) => team.players.some((card) => card.recentMatches.length > 3 || card.funTags.length))"
             type="button"
@@ -224,6 +254,13 @@ const teamRows = computed(() => [
         </div>
       </div>
     </div>
+
+    <LiveAugmentEditor
+      v-if="canEditAugments && editingAugments"
+      @saving="savingAugments = $event"
+      @saved="savedAugments = true"
+      @close="editingAugments = false"
+    />
 
     <!-- ARAM/KIWI ChampSelect Bench Champions Strip -->
     <section

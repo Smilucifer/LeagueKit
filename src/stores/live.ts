@@ -5,6 +5,7 @@ import { cachedIconUrl } from "@/lib/iconCache";
 import type {
   EntityPatchNote,
   HexHeroBuildDetail,
+  LiveAugmentStatus,
   LiveClientSnapshot,
   LiveGameSnapshot,
   OcrAugmentResultEvent,
@@ -59,6 +60,12 @@ const EMPTY_LIVE_CLIENT: LiveClientSnapshot = {
 export const useLiveStore = defineStore("live", () => {
   const game = shallowRef<LiveGameSnapshot>(markRaw({ ...EMPTY_LIVE_GAME }));
   const client = shallowRef<LiveClientSnapshot>(markRaw({ ...EMPTY_LIVE_CLIENT }));
+  const augmentStatus = shallowRef<LiveAugmentStatus | null>(null);
+  const pendingAugmentLabel = computed(() => {
+    const status = augmentStatus.value;
+    if (!status?.canCorrectAugments || !status.hasPending) return "";
+    return status.pendingAugmentCount ? `待补 ${status.pendingAugmentCount} 个` : "待补录";
+  });
   const heroBuild = shallowRef<HexHeroBuildDetail | null>(null);
   const ocrResult = shallowRef<OcrAugmentResultEvent | null>(null);
   const patchNotes = shallowRef<PatchNotesSnapshot>(markRaw({ ...EMPTY_PATCH_NOTES }));
@@ -172,8 +179,22 @@ export const useLiveStore = defineStore("live", () => {
   }
 
   function applyClient(snap: LiveClientSnapshot) {
-    if (snap.updatedAtMs >= client.value.updatedAtMs) {
-      client.value = markRaw(rewriteClientIcons(snap));
+    const previous = client.value;
+    // A force refresh reuses the sample time, and a disconnect has time zero.
+    // Use publication order for polls, forced updates, F6 replay and reset alike.
+    if (previous.liveSequence != null || snap.liveSequence != null) {
+      if ((snap.liveSequence ?? -1) <= (previous.liveSequence ?? -1)) return;
+    } else if (snap.updatedAtMs !== 0) {
+      if (snap.updatedAtMs < previous.updatedAtMs) return;
+      if (snap.updatedAtMs === previous.updatedAtMs &&
+          (snap.augmentRevision ?? 0) < (previous.augmentRevision ?? 0)) return;
+    }
+    client.value = markRaw(rewriteClientIcons(snap));
+  }
+
+  function applyAugmentStatus(next: LiveAugmentStatus) {
+    if (!augmentStatus.value || next.liveSequence > augmentStatus.value.liveSequence) {
+      augmentStatus.value = markRaw(next);
     }
   }
 
@@ -192,12 +213,12 @@ export const useLiveStore = defineStore("live", () => {
 
     // Subscribe first so a live update cannot fall between the initial read and registration.
     const subscriptions: Promise<void>[] = [];
+    if (surface === "main") subscriptions.push(subscribe("live:augment-status", applyAugmentStatus));
     if (needGame) subscriptions.push(subscribe("live:snapshot", applyGame));
     if (needClient) {
       subscriptions.push(subscribe<LiveClientSnapshot>("live:client", (snap) => {
         const previousChampion = buildChampion.value;
-        if (snap.updatedAtMs === 0) client.value = markRaw(snap);
-        else applyClient(snap);
+        applyClient(snap);
         if (needBuild && snap.connected && previousChampion !== buildChampion.value) {
           loadCurrentBuild();
         }
@@ -219,6 +240,7 @@ export const useLiveStore = defineStore("live", () => {
     await Promise.all(subscriptions);
 
     const snapshots: Promise<void>[] = [];
+    if (surface === "main") snapshots.push(readOnce("get_live_augment_status", applyAugmentStatus));
     if (needGame) {
       snapshots.push(readOnce<LiveGameSnapshot>("get_live_game_snapshot", (snap) => {
         applyGame(snap);
@@ -229,7 +251,7 @@ export const useLiveStore = defineStore("live", () => {
       const initialClient = client.value;
       snapshots.push(readOnce<LiveClientSnapshot>("get_live_client_snapshot", (snap) => {
         // A stream reset uses timestamp zero. It must still take precedence over a pending read.
-        if (client.value === initialClient) applyClient(snap);
+        if (client.value === initialClient || snap.liveSequence != null) applyClient(snap);
         if (needBuild) loadCurrentBuild();
       }));
     }
@@ -280,6 +302,8 @@ export const useLiveStore = defineStore("live", () => {
   return {
     game,
     client,
+    augmentStatus,
+    pendingAugmentLabel,
     heroBuild,
     ocrResult,
     patchNotes,

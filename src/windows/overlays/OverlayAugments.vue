@@ -113,6 +113,8 @@ const bigDataLabel = computed(() => {
 });
 
 const displayRound = computed(() => liveStore.ocrResult?.currentRound || 1);
+// The statistics provider only has four rounds, even for bonus selections.
+const stageLabel = computed(() => displayRound.value > 4 ? "参考R4" : `R${displayRound.value}`);
 
 function topAccentBarCls(slot: OcrAugmentSlot): string {
   if (!slot.matched) return "bg-white/15";
@@ -501,10 +503,10 @@ function goldTooltip(slot: OcrAugmentSlot): string {
                     {{
                       slot.stageWinRate !== null
                         ? slot.stageScope === "hero_stage"
-                          ? `R${displayRound} 本英雄`
+                          ? `${stageLabel} 本英雄`
                           : slot.stageScope === "hero_all"
                             ? "本英雄高分"
-                            : `R${displayRound} 全局`
+                            : `${stageLabel} 全局`
                         : "全局胜率"
                     }}
                   </div>

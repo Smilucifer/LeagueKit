@@ -125,7 +125,16 @@ export interface LiveStatWarning {
   detail: string;
 }
 
+export interface LiveAugmentStatus {
+  liveSequence: number;
+  canCorrectAugments: boolean;
+  hasPending: boolean;
+  pendingAugmentCount: number | null;
+}
+
 export interface LiveClientSnapshot {
+  liveSequence?: number;
+  canCorrectAugments?: boolean;
   connected: boolean;
   gameTime: number;
   activeChampionId: number;
@@ -139,6 +148,10 @@ export interface LiveClientSnapshot {
   tactics: LiveTeamTactics | null;
   buildAdvisories: BuildAdvisory[];
   pickedAugments: number[];
+  pendingTransmutes?: number[];
+  pendingGrants?: { sourceId: number; remaining: number | null }[];
+  pendingAugmentCount?: number | null;
+  augmentRevision?: number;
   currentRound: number;
   deathAuditCount?: number;
   economyHint?: LiveEconomyHint | null;
