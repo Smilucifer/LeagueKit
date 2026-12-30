@@ -4,9 +4,64 @@ import { useAppStore } from "@/stores/app";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
 import type { SurfaceName } from "@/types/ipc";
+import StartupWindow from "@/components/StartupWindow.vue";
+
+// Vue replaces the loading shell on both success and failure. Keep its
+// controls alive through the browser's click, which follows pointerup / Space.
+async function loadMainWindow() {
+  const controller = new AbortController();
+  const options = { capture: true, signal: controller.signal };
+  const inHeader = (e: Event) =>
+    e.target instanceof Element && e.target.closest("[data-window-boot] header");
+  const pressed = new Set<number | "Space">();
+  let finish: (() => void) | undefined;
+
+  function release(key?: number | "Space") {
+    if (key === undefined) pressed.clear();
+    else pressed.delete(key);
+    if (finish && !pressed.size) window.setTimeout(() => {
+      if (!pressed.size) finish?.();
+    }, 0);
+  }
+
+  window.addEventListener("pointerdown", (e) => {
+    if (e.isPrimary && e.button === 0 && inHeader(e)) pressed.add(e.pointerId);
+  }, options);
+  window.addEventListener("pointerup", (e) => release(e.pointerId), options);
+  window.addEventListener("pointercancel", (e) => release(e.pointerId), options);
+  window.addEventListener("keydown", (e) => {
+    if (e.key === " " && inHeader(e)) pressed.add("Space");
+  }, options);
+  window.addEventListener("keyup", (e) => {
+    if (e.key === " ") release("Space");
+  }, options);
+  window.addEventListener("blur", () => release(), { signal: controller.signal });
+
+  try {
+    return await import("@/windows/main/MainWindow.vue");
+  } finally {
+    if (pressed.size) {
+      // Windows can swallow a release during a native move or focus change.
+      await new Promise<void>((resolve) => {
+        const limit = window.setTimeout(resolve, 2000);
+        finish = () => {
+          window.clearTimeout(limit);
+          resolve();
+        };
+      });
+    }
+    controller.abort();
+  }
+}
 
 // Surface-level async code-splitting: each WebView2 process ONLY loads & parses its own bundle
-const MainWindow = defineAsyncComponent(() => import("@/windows/main/MainWindow.vue"));
+const MainWindow = defineAsyncComponent({
+  loader: loadMainWindow,
+  // Keep a working titlebar in the entry bundle if either lazy asset stalls.
+  loadingComponent: StartupWindow,
+  errorComponent: StartupWindow,
+  delay: 120,
+});
 const OverlayAugments = defineAsyncComponent(
   () => import("@/windows/overlays/OverlayAugments.vue")
 );

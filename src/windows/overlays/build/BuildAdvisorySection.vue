@@ -25,7 +25,11 @@ function isItemOwned(iid: number): boolean {
 
 <template>
   <!-- Section A: 符文联动出装 (Augment-Linked Synergy) -->
-  <div v-if="augmentAdvisories.length" class="flex shrink-0 flex-col gap-1">
+  <div
+    v-if="augmentAdvisories.length"
+    :data-build-row="augmentAdvisories[0].kind === 'destiny_weapon' && !augmentAdvisories[0].satisfied ? 'locked' : 'synergy'"
+    class="flex shrink-0 flex-col gap-1"
+  >
     <div class="flex items-center justify-between px-0.5 text-[10px] font-bold leading-none">
       <span class="inline-flex items-center gap-1 text-[#f5c97a]">
         <svg class="h-2.5 w-2.5 shrink-0" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -37,8 +41,9 @@ function isItemOwned(iid: number): boolean {
     </div>
 
     <div
-      v-for="adv in augmentAdvisories"
+      v-for="(adv, index) in augmentAdvisories"
       :key="adv.id"
+      :data-build-row="index ? 'synergy2' : undefined"
       class="rounded-lg border px-2 shadow-[inset_0_1px_0_rgba(254,240,138,0.16)]"
       :class="[
         adv.kind === 'destiny_weapon' && !adv.satisfied
@@ -122,7 +127,7 @@ function isItemOwned(iid: number): boolean {
   </div>
 
   <!-- Section B: 针对出装推荐 (Enemy-Equipment Counter-Builds) -->
-  <div v-if="counterAdvisories.length" class="flex shrink-0 flex-col gap-1">
+  <div v-if="counterAdvisories.length" data-build-row="counter" class="flex shrink-0 flex-col gap-1">
     <div class="flex items-center justify-between px-0.5 text-[10px] font-bold leading-none">
       <span class="inline-flex items-center gap-1 text-[#fda4af]">
         <svg class="h-2.5 w-2.5 shrink-0" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -136,8 +141,9 @@ function isItemOwned(iid: number): boolean {
     </div>
 
     <div
-      v-for="adv in counterAdvisories"
+      v-for="(adv, index) in counterAdvisories"
       :key="adv.id"
+      :data-build-row="index ? 'counter' + (index + 1) : undefined"
       class="rounded-lg border px-2"
       :class="[counterCardCls(adv.kind, adv.satisfied), isDense ? 'py-1' : 'py-1.5']"
     >

@@ -64,5 +64,15 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test window controls in Edge and Windows
+        timeout-minutes: 10
+        run: |
+          python -m pip install playwright==1.59.0
+          pnpm test:window
+
       - name: Run Rust Clippy
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

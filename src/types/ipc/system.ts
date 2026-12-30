@@ -41,6 +41,8 @@ export interface ConnectionSnapshot {
 }
 
 export interface HotkeyBindStatus {
+  revision?: number;
+  pending?: boolean;
   ocrCombo: string;
   ocrBound: boolean;
   ocrError: number;
@@ -142,6 +144,12 @@ export interface OverlayLayoutConfig {
   build: OverlayBox;
   players: OverlayBox;
   draft: OverlayBox;
+}
+
+// IPC metadata is not part of the editable or persisted layout.
+export interface OverlayLayoutSnapshot extends OverlayLayoutConfig {
+  layoutRevision?: number;
+  hotkeyStatus?: HotkeyBindStatus;
 }
 
 export interface OverlayStateEvent {

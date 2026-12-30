@@ -10,8 +10,8 @@ import {
   singleMatchScoreColor,
 } from "@/lib/scoreTheme";
 import MatchDetailPanel from "@/components/MatchDetailPanel.vue";
-import type { ScoredMatchItem, ScoredParticipant } from "@/types/ipc";
-import { Sparkles, ChevronDown } from "lucide-vue-next";
+import type { ScoredMatchItem } from "@/types/ipc";
+import { ChevronDown } from "lucide-vue-next";
 
 const props = defineProps<{
   match: ScoredMatchItem;
@@ -26,14 +26,11 @@ const emit = defineEmits<{
 const matchesStore = useMatchesStore();
 
 const isKiwi = computed(() => isKiwiQueue(props.match.queueId));
-const blueTeam = computed<ScoredParticipant[]>(() =>
-  props.match.participants.filter((p) => p.teamId === 100)
-);
-const redTeam = computed<ScoredParticipant[]>(() =>
-  props.match.participants.filter((p) => p.teamId === 200)
-);
-const myTeam = computed<ScoredParticipant[]>(() =>
-  props.match.me.teamId === 100 ? blueTeam.value : redTeam.value
+const champion = computed(() => matchesStore.championMeta(props.match.me.championId));
+const spellIcons = computed(() => [props.match.me.spell1Id, props.match.me.spell2Id]
+  .map((spell) => matchesStore.summonerSpellIconUrl(spell)));
+const myTeam = computed(() =>
+  props.match.participants.filter((p) => p.teamId === props.match.me.teamId)
 );
 const pills = computed(() => computeSingleMatchPills(props.match, props.match.me, 5));
 
@@ -139,9 +136,8 @@ function insightChipCls(tone: string): string {
   }
 }
 
-function openPlayer(p: ScoredParticipant) {
-  if (!p.puuid) return;
-  matchesStore.openPlayerTab(p);
+function hideBrokenImage(event: Event) {
+  (event.target as HTMLImageElement).hidden = true;
 }
 </script>
 
@@ -170,278 +166,173 @@ function openPlayer(p: ScoredParticipant) {
         :class="match.isRemake ? 'bg-[#94a3b8]' : match.me.win ? 'bg-[#7aa2f7]' : 'bg-[#d9778a]'"
       />
 
-      <!-- Collapsed Match Row: Hero | Spells·Augments·KDA·Damage/Taken Bars / Items·Pills | 10-Player Roster | Score | Chevron -->
       <div
         role="button"
         tabindex="0"
         :aria-expanded="expanded"
-        class="flex cursor-pointer items-center gap-1 py-2 pl-2.5 pr-1.5 transition-colors duration-100 hover:bg-[#191613]/65 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#d8b46a]/70 @[840px]:gap-1.5 @[840px]:pl-3 @[840px]:pr-2"
+        :title="expanded ? '收起对局详情' : '查看阵容与对局详情'"
+        class="match-summary cursor-pointer transition-colors hover:bg-[#211d18]/65 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#d8b46a]"
         @click="emit('toggle', match.gameId)"
-        @keydown.enter.space.prevent="emit('toggle', match.gameId)"
+        @keydown.enter.prevent="emit('toggle', match.gameId)"
+        @keydown.space.prevent="emit('toggle', match.gameId)"
       >
-        <!-- Left: Champ Portrait + Outcome Badge + Champion Name + Queue/Time -->
-        <div class="flex w-[128px] shrink-0 flex-col justify-between gap-1 @[840px]:w-[154px]">
-          <div class="flex items-center gap-1.5 @[840px]:gap-2">
-            <div class="relative h-11 w-11 shrink-0">
+        <div class="flex min-w-0 items-center gap-3">
+          <div class="relative size-[48px] shrink-0">
+            <div class="chamfer-sm relative grid size-full place-items-center bg-[#282117] text-[16px] text-[#d8b46a]">
+              {{ champion?.name?.slice(0, 1) || "?" }}
               <img
-                v-if="matchesStore.championMeta(match.me.championId)?.iconUrl"
-                :src="matchesStore.championMeta(match.me.championId)!.iconUrl"
-                :alt="matchesStore.championMeta(match.me.championId)!.name"
+                v-if="champion?.iconUrl"
+                :key="champion.iconUrl"
+                :src="champion.iconUrl"
+                alt=""
                 loading="lazy"
                 decoding="async"
-                class="chamfer-sm h-11 w-11 border object-cover"
-                :class="
-                  match.isRemake
-                    ? 'border-[#94a3b8]/65'
-                    : match.me.win
-                      ? 'border-[#7aa2f7]/80'
-                      : 'border-[#d9778a]/80'
-                "
+                class="absolute inset-0 size-full object-cover"
+                @error="hideBrokenImage"
               />
-              <div
-                v-else
-                class="chamfer-sm h-11 w-11 border border-[#9a7b42]/40 bg-[#191613]"
-              />
+            </div>
+            <span class="font-tech absolute -right-1 -bottom-1 border border-[#9a7b42]/60 bg-[#0b0a09] px-1 text-[12px] leading-tight text-[#f5efe6]">
+              {{ match.me.champLevel }}
+            </span>
+          </div>
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
               <span
-                class="font-tech absolute -bottom-1 -right-1 border border-[#9a7b42]/60 bg-[#0b0a09] px-1 py-[1px] text-[10px] font-bold leading-none text-[#f5efe6]"
-              >
-                {{ match.me.champLevel }}
+                class="shrink-0 text-[14px] font-bold"
+                :class="match.isRemake ? 'text-[#cbd5e1]' : match.me.win ? 'text-[#93c5fd]' : 'text-[#fda4af]'"
+              >{{ match.isRemake ? "重开" : match.me.win ? "胜利" : "失败" }}</span>
+              <span class="truncate text-[16px] font-bold text-[#f5efe6]" :title="champion?.name">
+                {{ champion?.name ?? ("#" + match.me.championId) }}
               </span>
             </div>
-            <div class="min-w-0 flex-1">
-              <div class="flex items-center gap-1.5">
-                <span
-                  class="inline-block whitespace-nowrap border px-1.5 py-[1px] text-[10.5px] font-bold leading-tight"
-                  :class="
-                    match.isRemake
-                      ? 'border-[#94a3b8]/45 bg-[#94a3b8]/15 text-[#94a3b8]'
-                      : match.me.win
-                        ? 'border-[#7aa2f7]/50 bg-[#7aa2f7]/15 text-[#93c5fd]'
-                        : 'border-[#d9778a]/50 bg-[#d9778a]/15 text-[#fda4af]'
-                  "
-                >
-                  {{ match.isRemake ? "重开" : match.me.win ? "胜利" : "失败" }}
-                </span>
-              </div>
-              <div
-                class="mt-1 truncate text-[13px] font-bold leading-tight text-[#f5efe6]"
-                :title="matchesStore.championMeta(match.me.championId)?.name ?? ('#' + match.me.championId)"
-              >
-                {{ matchesStore.championMeta(match.me.championId)?.name ?? ("#" + match.me.championId) }}
-              </div>
+            <div class="mt-1.5 truncate text-[#c2b7a7]" :title="queueText + ' · ' + new Date(match.gameCreationMs).toLocaleString()">
+              <span v-if="match.queueId === 420 || match.queueId === 440">{{ match.queueId === 420 ? "单双" : "灵活" }} · </span>
+              {{ durationText }} · {{ relTimeText }}
             </div>
-          </div>
-          <div
-            class="num truncate whitespace-nowrap text-[10.5px] text-[#a99e8e]"
-            :title="queueText + ' · ' + durationText + ' · ' + relTimeText"
-          >
-            {{ queueText }} · {{ durationText }} · {{ relTimeText }}
           </div>
         </div>
 
-        <!-- Middle-Left: Top (Spells + Fixed 4-Slot Augments + KDA + Dual Damage/Taken Bars) / Bottom (Items + Highlight Pills) -->
-        <div class="flex min-w-0 flex-1 flex-col gap-1.5">
-          <div class="flex items-center gap-1">
-            <!-- 2 Stacked Summoner Spells -->
-            <div class="flex w-[20px] shrink-0 flex-col gap-0.5">
-              <img
-                v-if="matchesStore.summonerSpellIconUrl(match.me.spell1Id)"
-                :src="matchesStore.summonerSpellIconUrl(match.me.spell1Id)!"
-                loading="lazy"
-                decoding="async"
-                class="h-[19px] w-[19px] border border-[#9a7b42]/45 bg-[#191613] object-cover"
-              />
-              <div v-else class="h-[19px] w-[19px] border border-[#9a7b42]/25 bg-[#191613]" />
-              <img
-                v-if="matchesStore.summonerSpellIconUrl(match.me.spell2Id)"
-                :src="matchesStore.summonerSpellIconUrl(match.me.spell2Id)!"
-                loading="lazy"
-                decoding="async"
-                class="h-[19px] w-[19px] border border-[#9a7b42]/45 bg-[#191613] object-cover"
-              />
-              <div v-else class="h-[19px] w-[19px] border border-[#9a7b42]/25 bg-[#191613]" />
-            </div>
+        <div class="num whitespace-nowrap">
+          <div class="font-tech flex items-center gap-1 text-[18px] font-bold text-[#f5efe6]">
+            {{ match.me.kills }}
+            <span class="text-[#a99e8e]">/</span>
+            <span class="text-[#fda4af]">{{ match.me.deaths }}</span>
+            <span class="text-[#a99e8e]">/</span>
+            {{ match.me.assists }}
+          </div>
+          <div class="mt-1 text-[#c2b7a7]">{{ myKdaRatio }} · 参团 {{ myKpPct }}%</div>
+        </div>
 
-            <!-- KIWI Augments (Fixed 4-Slot Grid with Sharp 1px Rarity Border & Official Simplified Chinese Name) -->
+        <div class="loadout flex flex-col gap-1.5">
+          <div class="flex items-center gap-[3px]">
             <div
-              v-if="isKiwi"
-              class="grid w-[132px] shrink-0 grid-cols-4 gap-0.5 @[840px]:w-[176px] @[840px]:gap-1"
+              v-for="(itemId, idx) in match.me.items.slice(0, 7)"
+              :key="idx"
+              class="gear-slot relative grid shrink-0 place-items-center overflow-hidden border bg-[#1c1915]"
+              :class="idx === 6 ? 'ml-0.5 border-[#d8b46a]/55' : itemId ? 'border-[#9a7b42]/45' : 'border-[#9a7b42]/20'"
+              :title="matchesStore.itemMeta(itemId)?.name ?? (itemId ? '装备 #' + itemId : '空栏位')"
             >
-              <template v-for="slot in 4" :key="slot">
-                <div
-                  v-if="match.me.augments[slot - 1]"
-                  class="flex min-w-0 flex-col items-center gap-0.5"
-                  :title="augTitle(match.me.augments[slot - 1])"
-                >
-                  <div
-                    class="grid h-[26px] w-[26px] place-items-center overflow-hidden border p-0.5 @[840px]:h-[30px] @[840px]:w-[30px]"
-                    :class="augBorder(match.me.augments[slot - 1])"
-                  >
-                    <img
-                      v-if="matchesStore.augmentMeta(match.me.augments[slot - 1])?.iconUrl"
-                      :src="matchesStore.augmentMeta(match.me.augments[slot - 1])!.iconUrl"
-                      loading="lazy"
-                      decoding="async"
-                      class="h-full w-full object-contain"
-                    />
-                    <Sparkles v-else class="h-3 w-3 text-[#e9d5ff]" />
-                  </div>
-                  <span
-                    class="w-full max-w-[42px] truncate whitespace-nowrap text-center text-[9px] font-medium leading-tight"
-                    :class="augRarityTextCls(match.me.augments[slot - 1])"
-                  >
-                    {{ augShortName(match.me.augments[slot - 1]) }}
-                  </span>
-                </div>
-                <div v-else class="flex min-w-0 flex-col items-center gap-0.5">
-                  <div
-                    class="h-[26px] w-[26px] border border-[#9a7b42]/20 bg-[#191613] @[840px]:h-[30px] @[840px]:w-[30px]"
-                  />
-                  <span class="w-full max-w-[42px] truncate whitespace-nowrap text-center text-[9px] leading-tight text-[#a99e8e]">—</span>
-                </div>
-              </template>
-            </div>
-
-            <!-- KDA + KP -->
-            <div class="font-tech w-[68px] shrink-0 text-center leading-tight @[840px]:w-[78px]">
-              <div class="whitespace-nowrap text-[13px] font-bold text-[#f5efe6] @[840px]:text-[14px]">
-                {{ match.me.kills }}/<span class="text-[#d9778a]">{{ match.me.deaths }}</span>/{{ match.me.assists }}
-              </div>
-              <div class="mt-0.5 whitespace-nowrap text-[11px] text-[#a99e8e]">
-                <span :class="match.me.win ? 'text-[#93c5fd]' : 'text-[#f5efe6]/80'">{{ myKdaRatio }}</span>
-                · {{ myKpPct }}%
-              </div>
-            </div>
-
-            <!-- Dual Damage & Damage-Taken Visual Bars (Preserved & Upgraded) -->
-            <div class="flex min-w-[82px] max-w-[184px] flex-1 flex-col gap-1">
-              <div
-                class="flex flex-col gap-0.5"
-                :title="'对英雄总伤害：' + Math.round(safeNonNeg(match.me.damageToChampions)).toLocaleString() + '（队内占比 ' + myDamageSharePct + '%）'"
-              >
-                <div class="num flex items-center justify-between gap-1 text-[10px] leading-none">
-                  <span class="whitespace-nowrap text-[#a99e8e]">伤害 {{ myDamageSharePct }}%</span>
-                  <span class="font-tech whitespace-nowrap font-semibold text-[#f0d9a0]">
-                    {{ fmtCompact(match.me.damageToChampions) }}
-                  </span>
-                </div>
-                <div class="h-[4px] w-full overflow-hidden bg-[#221e19]">
-                  <div
-                    class="h-full bg-gradient-to-r from-[#d9778a] via-[#d8b46a] to-[#f0d9a0]"
-                    :style="{ width: (myDamageSharePct > 0 ? Math.max(4, myDamageSharePct) : 0) + '%' }"
-                  />
-                </div>
-              </div>
-              <div
-                class="flex flex-col gap-0.5"
-                :title="'承受总伤害：' + Math.round(safeNonNeg(match.me.damageTaken)).toLocaleString() + '（队内占比 ' + myTakenSharePct + '%）'"
-              >
-                <div class="num flex items-center justify-between gap-1 text-[10px] leading-none">
-                  <span class="whitespace-nowrap text-[#a99e8e]">承伤 {{ myTakenSharePct }}%</span>
-                  <span class="font-tech whitespace-nowrap font-medium text-[#93c5fd]">
-                    {{ fmtCompact(match.me.damageTaken) }}
-                  </span>
-                </div>
-                <div class="h-[4px] w-full overflow-hidden bg-[#221e19]">
-                  <div
-                    class="h-full bg-gradient-to-r from-[#7aa2f7] to-[#93c5fd]"
-                    :style="{ width: (myTakenSharePct > 0 ? Math.max(4, myTakenSharePct) : 0) + '%' }"
-                  />
-                </div>
-              </div>
+              <span v-if="itemId" class="text-[#c2b7a7]">{{ matchesStore.itemMeta(itemId)?.name?.slice(0, 1) || '·' }}</span>
+              <img
+                v-if="itemId && matchesStore.itemMeta(itemId)?.iconUrl"
+                :key="matchesStore.itemMeta(itemId)!.iconUrl"
+                :src="matchesStore.itemMeta(itemId)!.iconUrl"
+                alt=""
+                loading="lazy"
+                decoding="async"
+                class="absolute inset-0 size-full bg-[#1c1915] object-cover"
+                @error="hideBrokenImage"
+              />
             </div>
           </div>
-
-          <!-- Bottom Half: 6 Items + Gilded Square Trinket + All Highlight Pills -->
-          <div class="flex flex-wrap items-center gap-1.5">
-            <div class="flex shrink-0 items-center gap-0.5">
+          <div class="flex items-center gap-[3px]">
+            <div
+              v-for="(url, idx) in spellIcons"
+              :key="idx"
+              class="gear-slot shrink-0 border border-[#9a7b42]/40 bg-[#1c1915]"
+            >
+              <img
+                v-if="url"
+                :key="url"
+                :src="url"
+                alt=""
+                loading="lazy"
+                decoding="async"
+                class="size-full object-cover"
+                @error="hideBrokenImage"
+              />
+            </div>
+            <template v-if="isKiwi">
               <div
-                v-for="(itemId, idx) in match.me.items.slice(0, 7)"
-                :key="idx"
-                class="h-6 w-6 shrink-0 overflow-hidden border bg-[#191613]"
-                :class="
-                  idx === 6
-                    ? 'ml-0.5 border-[#d8b46a]/60 bg-[#191613]'
-                    : itemId
-                      ? 'border-[#9a7b42]/50'
-                      : 'border-[#9a7b42]/25'
-                "
-                :title="matchesStore.itemMeta(itemId)?.name ?? (itemId ? '装备 #' + itemId : '空栏位')"
+                v-for="id in match.me.augments.slice(0, 4).filter(Boolean)"
+                :key="id"
+                class="gear-slot relative grid shrink-0 place-items-center overflow-hidden rounded-full border bg-[#1e1926]"
+                :class="[augBorder(id), augRarityTextCls(id)]"
+                :title="augTitle(id)"
               >
+                {{ augShortName(id).slice(0, 1) }}
                 <img
-                  v-if="itemId && matchesStore.itemMeta(itemId)?.iconUrl"
-                  :src="matchesStore.itemMeta(itemId)!.iconUrl"
+                  v-if="matchesStore.augmentMeta(id)?.iconUrl"
+                  :key="matchesStore.augmentMeta(id)!.iconUrl"
+                  :src="matchesStore.augmentMeta(id)!.iconUrl"
+                  :alt="augShortName(id)"
                   loading="lazy"
                   decoding="async"
-                  class="h-full w-full object-cover"
+                  class="absolute inset-0 size-full bg-[#1e1926] object-cover"
+                  @error="hideBrokenImage"
                 />
               </div>
-            </div>
-            <div class="flex flex-wrap items-center gap-1">
-              <span
-                v-for="pill in pills"
-                :key="pill.key"
-                class="cursor-help whitespace-nowrap px-1.5 py-[2px] text-[10.5px] font-semibold leading-none"
-                :class="pill.cls"
-                :title="pill.title"
-              >
-                {{ pill.label }}
+            </template>
+          </div>
+        </div>
+
+        <div class="flex min-w-0 max-w-[210px] flex-col gap-2">
+          <div
+            class="flex flex-col gap-0.5"
+            :title="'对英雄总伤害：' + Math.round(safeNonNeg(match.me.damageToChampions)).toLocaleString() + '（队内占比 ' + myDamageSharePct + '%）'"
+          >
+            <div class="num flex items-center justify-between gap-1 text-[12px] leading-none">
+              <span class="whitespace-nowrap text-[#a99e8e]">伤害 {{ myDamageSharePct }}%</span>
+              <span class="font-tech whitespace-nowrap font-semibold text-[#f0d9a0]">
+                {{ fmtCompact(match.me.damageToChampions) }}
               </span>
             </div>
-          </div>
-        </div>
-
-        <!-- 2-Column Compact 5v5 Roster (Click Name to Open Player Profile Without Toggling Card) -->
-        <div
-          class="hidden w-[154px] shrink-0 grid-cols-2 gap-x-1 border-x border-[#9a7b42]/25 px-1.5 @[720px]:grid @[840px]:w-[182px] @[840px]:gap-x-1.5 @[840px]:px-2"
-          @click.stop
-          @keydown.stop
-        >
-          <div
-            v-for="(team, tIdx) in [blueTeam, redTeam]"
-            :key="tIdx"
-            class="flex min-w-0 flex-col gap-[2px]"
-          >
-            <button
-              v-for="p in team.slice(0, 5)"
-              :key="p.puuid || `${tIdx}-${p.championId}-${p.gameName}`"
-              type="button"
-              :disabled="!p.puuid"
-              class="group flex min-w-0 items-center gap-1 text-left text-[11px] leading-[1.3] transition-colors duration-100 disabled:cursor-default"
-              :class="[
-                p.puuid ? 'cursor-pointer hover:text-[#f0d9a0]' : '',
-                p.puuid === activePuuid ? 'font-bold text-[#f0d9a0]' : 'text-[#a99e8e]',
-              ]"
-              :title="
-                (p.gameName || '未知') +
-                (p.tagLine ? '#' + p.tagLine : '') +
-                (matchesStore.championMeta(p.championId)?.name ? ' · ' + matchesStore.championMeta(p.championId)!.name : '') +
-                (p.puuid ? '（点击查战绩）' : '')
-              "
-              @click="openPlayer(p)"
-            >
-              <img
-                v-if="matchesStore.championMeta(p.championId)?.iconUrl"
-                :src="matchesStore.championMeta(p.championId)!.iconUrl"
-                loading="lazy"
-                decoding="async"
-                class="h-4 w-4 shrink-0 object-cover"
-                :class="
-                  p.puuid === activePuuid
-                    ? 'ring-1 ring-[#d8b46a]'
-                    : tIdx === 0
-                      ? 'ring-1 ring-[#7aa2f7]/45'
-                      : 'ring-1 ring-[#d9778a]/45'
-                "
+            <div class="h-[4px] w-full overflow-hidden bg-[#221e19]">
+              <div
+                class="h-full bg-gradient-to-r from-[#d9778a] via-[#d8b46a] to-[#f0d9a0]"
+                :style="{ width: (myDamageSharePct > 0 ? Math.max(4, myDamageSharePct) : 0) + '%' }"
               />
-              <span class="truncate group-hover:underline">{{ p.gameName || "未知" }}</span>
-            </button>
+            </div>
+          </div>
+          <div
+            class="flex flex-col gap-0.5"
+            :title="'承受总伤害：' + Math.round(safeNonNeg(match.me.damageTaken)).toLocaleString() + '（队内占比 ' + myTakenSharePct + '%）'"
+          >
+            <div class="num flex items-center justify-between gap-1 text-[12px] leading-none">
+              <span class="whitespace-nowrap text-[#a99e8e]">承伤 {{ myTakenSharePct }}%</span>
+              <span class="font-tech whitespace-nowrap font-medium text-[#93c5fd]">
+                {{ fmtCompact(match.me.damageTaken) }}
+              </span>
+            </div>
+            <div class="h-[4px] w-full overflow-hidden bg-[#221e19]">
+              <div
+                class="h-full bg-gradient-to-r from-[#7aa2f7] to-[#93c5fd]"
+                :style="{ width: (myTakenSharePct > 0 ? Math.max(4, myTakenSharePct) : 0) + '%' }"
+              />
+            </div>
           </div>
         </div>
+        <div class="highlight flex min-w-0 justify-center">
+          <span
+            v-if="pills[0]"
+            class="truncate px-1.5 py-0.5 font-bold"
+            :class="pills[0].cls"
+            :title="pills[0].title"
+          >{{ pills[0].label }}</span>
+        </div>
 
-        <!-- Right: Cinzel Single-Match Score + Grade/Role -->
         <div
-          class="num w-[68px] shrink-0 text-right leading-tight @[840px]:w-[74px]"
+          class="num text-right leading-tight"
           :title="
             match.me.score
               ? '单局评分 ' +
@@ -455,12 +346,12 @@ function openPlayer(p: ScoredParticipant) {
           "
         >
           <div
-            class="font-display text-[20px] font-bold leading-none"
+            class="font-display text-[23px] font-bold leading-none"
             :class="singleMatchScoreColor(match.me.score?.finalScore)"
           >
             {{ formatSingleScore(match.me.score?.finalScore) }}
           </div>
-          <div class="mt-1 whitespace-nowrap text-[11px] font-medium text-[#a99e8e]">
+          <div class="mt-1 whitespace-nowrap text-[12px] font-medium text-[#a99e8e]">
             {{ match.me.score ? match.me.score.matchGrade + " · " + match.me.score.dominantRole : "不计分" }}
           </div>
         </div>
@@ -470,33 +361,71 @@ function openPlayer(p: ScoredParticipant) {
           :class="expanded ? 'rotate-180 text-[#f0d9a0]' : ''"
         />
       </div>
-
-      <!-- Compact Deterministic 10-Second Post-Game Insight Strip -->
-      <div
-        v-if="match.insights && match.insights.length > 0"
-        class="flex flex-wrap items-center gap-1.5 border-t border-[#9a7b42]/25 bg-[#0e0c0a]/85 py-1.5 pl-3.5 pr-3 text-[11px]"
-      >
-        <span
-          class="shrink-0 whitespace-nowrap border border-[#9a7b42]/45 bg-[#191613] px-1.5 py-[1px] text-[10.5px] font-bold text-[#d8b46a]"
+      <div v-if="expanded" class="border-t border-[#9a7b42]/25 bg-[#0e0c0a]/85 text-[13px]">
+        <div
+          v-if="(isKiwi && match.me.augments.some(Boolean)) || pills.length > 1"
+          class="flex flex-wrap items-center gap-2 px-4 pt-2 text-[13px]"
         >
-          10秒复盘
-        </span>
-        <span
-          v-for="(ins, idx) in match.insights.slice(0, expanded ? 3 : 2)"
-          :key="idx"
-          class="num border px-1.5 py-[1.5px] font-semibold leading-tight"
-          :class="insightChipCls(ins.tone)"
-        >
-          {{ ins.text }}
-        </span>
+          <template v-if="isKiwi">
+            <span
+              v-for="id in match.me.augments.filter(Boolean)"
+              :key="id"
+              class="border px-1.5 py-0.5"
+              :class="[augBorder(id), augRarityTextCls(id)]"
+              :title="augTitle(id)"
+            >{{ augShortName(id) }}</span>
+          </template>
+          <span
+            v-for="pill in pills.slice(1)"
+            :key="pill.key"
+            class="px-1.5 py-0.5 font-semibold"
+            :class="pill.cls"
+            :title="pill.title"
+          >{{ pill.label }}</span>
+        </div>
+        <div v-if="match.insights?.length" class="flex flex-wrap items-center gap-2 px-4 pt-2">
+          <span class="text-[#d8b46a]">10 秒复盘</span>
+          <span
+            v-for="(ins, idx) in match.insights"
+            :key="idx"
+            class="border px-1.5 py-0.5"
+            :class="insightChipCls(ins.tone)"
+          >{{ ins.text }}</span>
+        </div>
+        <MatchDetailPanel class="mt-2" :match="match" :active-puuid="activePuuid" />
       </div>
-
-      <!-- Expanded 5-Tab Detail Panel -->
-      <MatchDetailPanel
-        v-if="expanded"
-        :match="match"
-        :active-puuid="activePuuid"
-      />
     </div>
   </article>
 </template>
+
+<style scoped>
+.match-summary {
+  --slot: clamp(23px, 2.65cqw, 28px);
+  display: grid;
+  grid-template-columns: minmax(198px, 1.3fr) minmax(122px, 0.85fr) minmax(189px, 1.28fr)
+    minmax(120px, 1fr) minmax(65px, 0.55fr) 68px 15px;
+  gap: clamp(9px, 1.25cqw, 22px);
+  align-items: center;
+  min-height: 90px;
+  padding: 12px 14px 12px 18px;
+  font-size: 12px;
+}
+.gear-slot {
+  width: var(--slot);
+  height: var(--slot);
+}
+@container (width < 888px) {
+  .match-summary {
+    gap: 8px;
+    padding-inline: 14px 10px;
+  }
+}
+@container (width < 852px) {
+  .match-summary {
+    grid-template-columns: 1.3fr 1fr 1fr 68px 16px;
+  }
+  .loadout, .highlight {
+    display: none;
+  }
+}
+</style>

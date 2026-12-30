@@ -65,6 +65,17 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify window controls before packaging
+        timeout-minutes: 10
+        run: |
+          python -m pip install playwright==1.59.0
+          pnpm build
+          pnpm test:window
+
       - name: Run Rust Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 

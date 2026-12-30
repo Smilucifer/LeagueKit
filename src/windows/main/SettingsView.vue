@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref } from "vue";
+import { computed, onUnmounted, reactive, ref } from "vue";
 import { useAppStore } from "@/stores/app";
 import { LOL_HIGH_FREQ_KEYS, mapKeyboardCodeToToken } from "@/lib/hotkeyCodes";
 import {
@@ -29,15 +29,19 @@ const surfaceMeta: {
   desc: string;
 }[] = [
   { key: "draft", label: "选人辅助", desc: "大厅我方与备战席胜率" },
-  { key: "augments", label: "强化三选一", desc: "紧贴原生三卡正上方" },
-  { key: "build", label: "实时流派", desc: "动态出装与联动目标" },
-  { key: "death", label: "阵亡提示", desc: "顶栏复活与买装差额" },
+  { key: "augments", label: "强化推荐", desc: "自动显示，独立于侧栏" },
+  { key: "build", label: "实时出装", desc: "动态出装与联动目标" },
+  { key: "death", label: "阵亡提示", desc: "复活倒计时，独立于侧栏" },
   { key: "players", label: "本局十人", desc: "十人速览（默认关闭）" },
 ];
 
 const recordingTarget = ref<RecorderTarget | null>(null);
-const sideHint = ref<{ text: string; tone: "ok" | "warn" | "error" | "muted" } | null>(null);
-const ocrHint = ref<{ text: string; tone: "ok" | "warn" | "error" | "muted" } | null>(null);
+const recorderRevision = { side: 0, ocr: 0 };
+type Hint = { text: string; tone: "ok" | "warn" | "error" | "muted" };
+type RecordingResult = { combo: string; failedAt?: number };
+const hints = reactive<Record<RecorderTarget, Hint | RecordingResult | null>>({ side: null, ocr: null });
+const sideHint = computed(() => recorderHint("side"));
+const ocrHint = computed(() => recorderHint("ocr"));
 const checkingHealth = ref(false);
 
 const hasElevationWarning = computed(
@@ -48,36 +52,53 @@ const hasWindowModeWarning = computed(
 );
 
 function toggleRecorder(target: RecorderTarget) {
+  recorderRevision[target]++;
   if (recordingTarget.value === target) {
-    recordingTarget.value = null;
+    cancelRecorder(target);
     return;
   }
   recordingTarget.value = target;
-  const hint = {
+  hints[target] = {
     text:
       target === "ocr"
         ? "请按下单键或 Ctrl/Alt/Shift 组合键（Esc 取消，Backspace 清除绑定）"
         : "请按下单键或 Ctrl/Alt/Shift 组合键（Esc 取消）",
-    tone: "muted" as const,
+    tone: "muted",
   };
-  if (target === "side") sideHint.value = hint;
-  else ocrHint.value = hint;
 }
 
 function cancelRecorder(target: RecorderTarget) {
   if (recordingTarget.value === target) {
     recordingTarget.value = null;
+    hints[target] = null;
   }
 }
 
-async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
+async function saveHotkey(target: RecorderTarget, combo: string) {
+  recordingTarget.value = null;
+  const revision = recorderRevision[target];
+  const savedBefore = store.savedLayoutRevision;
+  const hotkey = target === "side" ? "toggleSideHotkey" : "ocrHotkey";
+  hints[target] = { text: "正在保存快捷键…", tone: "muted" };
+  const ok = await store.saveLayout(
+    { [hotkey]: combo },
+    combo ? `已保存快捷键 ${combo}` : "已保存手动 OCR 热键设置"
+  );
+  if (revision !== recorderRevision[target]) return;
+  hints[target] = ok ? { combo } : { combo, failedAt: savedBefore };
+}
+
+function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
   if (recordingTarget.value !== target) return;
+  if (e.altKey && !e.ctrlKey && !e.shiftKey && e.code === "F4") {
+    cancelRecorder(target);
+    return;
+  }
   e.preventDefault();
   e.stopPropagation();
 
-  const setHint = (text: string, tone: "ok" | "warn" | "error" | "muted") => {
-    if (target === "side") sideHint.value = { text, tone };
-    else ocrHint.value = { text, tone };
+  const setHint = (text: string, tone: Hint["tone"]) => {
+    hints[target] = { text, tone };
   };
 
   if (e.key === "Escape") {
@@ -87,12 +108,7 @@ async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
   }
 
   if (e.key === "Backspace" && target === "ocr") {
-    recordingTarget.value = null;
-    const ok = await store.saveLayout({ ocrHotkey: "" }, "已解除手动 OCR 热键（零热键占用）");
-    if (ok) {
-      setHint("已解除绑定（默认仅自动检测，不占系统热键）", "muted");
-    }
-    return;
+    return saveHotkey("ocr", "");
   }
 
   if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) {
@@ -120,31 +136,50 @@ async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
     return;
   }
 
-  recordingTarget.value = null;
-  const hotkey = target === "side" ? "toggleSideHotkey" : "ocrHotkey";
-  const ok = await store.saveLayout({ [hotkey]: combo }, `已绑定 ${combo}`);
-  if (!ok) return;
+  return saveHotkey(target, combo);
+}
 
-  const st = store.inTauri ? await store.refreshHotkeyStatus() : null;
-  if (st) {
-    const bound = target === "side" ? st.sideBound : st.ocrBound;
-    const err = target === "side" ? st.sideError : st.ocrError;
-    if (!bound) {
-      setHint(
-        err === 1409
-          ? `${combo} 已被系统或其他软件占用（Error 1409），请换一个键或加 Alt/Ctrl`
-          : `绑定未生效（Win32 Error ${err}），请更换按键`,
-        "error"
-      );
-      return;
-    }
+// Every layout save carries the hotkeys. A later save can confirm a key that
+// failed earlier, and the native registration may finish after either reply.
+function recorderHint(target: RecorderTarget): Hint | null {
+  const result = hints[target];
+  if (!result || "text" in result) return result;
+  if (result.failedAt != null && store.savedLayoutRevision <= result.failedAt) {
+    return { text: result.combo ? `未能保存快捷键 ${result.combo}` : "未能解除快捷键", tone: "error" };
+  }
+  const { combo } = result;
+  if ((target === "side" ? store.layout.toggleSideHotkey : store.layout.ocrHotkey) !== combo) return null;
+
+  const st = store.hotkeyStatus;
+  if (!store.inTauri) {
+    return { text: "浏览器预览模式无法检测系统快捷键", tone: "muted" };
+  }
+  if (st?.pending) {
+    return { text: "快捷键已保存，系统注册待确认", tone: "muted" };
+  }
+  if (!combo) {
+    return !st || st.ocrCombo || st.ocrBound
+      ? { text: "尚未确认解除绑定，请重新检测", tone: "warn" }
+      : { text: "已解除绑定（默认仅自动检测，不占系统热键）", tone: "muted" };
+  }
+  if (!st || (target === "side" ? st.sideCombo : st.ocrCombo) !== combo) {
+    return { text: `尚未确认 ${combo} 生效，请重新检测`, tone: "warn" };
+  }
+  const bound = target === "side" ? st.sideBound : st.ocrBound;
+  const err = target === "side" ? st.sideError : st.ocrError;
+  if (!bound) {
+    return {
+      text: err === 1409
+        ? `${combo} 已被系统或其他软件占用（Error 1409），请换一个键或加 Alt/Ctrl`
+        : `绑定未生效（Win32 Error ${err}），请更换按键`,
+      tone: "error",
+    };
   }
 
-  if (mods.length === 0 && LOL_HIGH_FREQ_KEYS.has(keyToken)) {
-    setHint(`已绑定 ${combo}，但该键为英雄联盟高频键，建议改用 F 键或加 Alt/Ctrl`, "warn");
-  } else {
-    setHint(`Win32 冲突检测通过：${combo}`, "ok");
+  if (LOL_HIGH_FREQ_KEYS.has(combo)) {
+    return { text: `已绑定 ${combo}，但该键为英雄联盟高频键，建议改用 F 键或加 Alt/Ctrl`, tone: "warn" };
   }
+  return { text: `${combo} 已绑定`, tone: "ok" };
 }
 
 async function runHealthCheck() {
@@ -175,7 +210,7 @@ async function setBuildDock(dock: "right" | "left") {
   if ((store.layout.buildDock ?? "right") === dock) return;
   await store.saveLayout(
     { buildDock: dock },
-    dock === "left" ? "实时流派已切至左侧停靠" : "实时流派已切至右侧停靠"
+    dock === "left" ? "实时出装已切至左侧停靠" : "实时出装已切至右侧停靠"
   );
 }
 
@@ -263,8 +298,10 @@ async function handleReset() {
     clearTimeout(resetArmTimer);
     resetArmTimer = null;
   }
-  sideHint.value = null;
-  ocrHint.value = null;
+  hints.side = null;
+  hints.ocr = null;
+  recorderRevision.side++;
+  recorderRevision.ocr++;
   await store.resetLayout();
 }
 
@@ -280,24 +317,6 @@ onUnmounted(() => {
 
 <template>
   <div class="mx-auto flex max-w-[1440px] flex-col gap-3 pb-2">
-    <!-- Top Compact Header -->
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <div class="flex items-center gap-2">
-          <span class="diamond-rivet" />
-          <h2 class="whitespace-nowrap text-[15px] font-bold tracking-wide text-[#f0d9a0]">覆盖层与设置</h2>
-          <span
-            class="chamfer-sm whitespace-nowrap border border-[#d8b46a]/45 bg-[#241d13] px-2 py-0.5 text-[11px] font-semibold text-[#f0d9a0]"
-          >
-            自动适配全比例屏幕
-          </span>
-        </div>
-        <p class="mt-0.5 text-[12px] text-[#a99e8e]">
-          改动即时生效并同步到全部悬浮窗 · 锚定大厅与游戏客户端窗口自动对齐
-        </p>
-      </div>
-    </div>
-
     <!-- Single-Line Health Status Strip (Expands to Warning Banner ONLY on Anomaly) -->
     <div class="gilded-frame chamfer-md">
       <div class="chamfer-md flex flex-wrap items-center justify-between gap-2 bg-[#13110f] px-3.5 py-2.5 text-[12px]">
@@ -365,7 +384,7 @@ onUnmounted(() => {
 
         <button
           type="button"
-          class="chamfer-sm inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#9a7b42]/45 bg-[#191613] px-2.5 py-1 text-[11.5px] font-semibold text-[#f5efe6] transition-colors hover:border-[#d8b46a] hover:bg-[#241d13] hover:text-[#f0d9a0]"
+          class="chamfer-sm inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#9a7b42]/45 bg-[#191613] px-2.5 py-1 text-[12px] font-semibold text-[#f5efe6] transition-colors hover:border-[#d8b46a] hover:bg-[#241d13] hover:text-[#f0d9a0]"
           :disabled="checkingHealth"
           @click="runHealthCheck"
         >
@@ -383,7 +402,7 @@ onUnmounted(() => {
       <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-[#d9778a]" />
       <div class="min-w-0 flex-1">
         <div class="font-bold">PaddleOCR 引擎初始化失败</div>
-        <div class="mt-0.5 break-words text-[11.5px] opacity-90">
+        <div class="mt-0.5 break-words text-[12px] opacity-90">
           {{ store.ocrEngineStatus.lastError }}
         </div>
       </div>
@@ -396,7 +415,7 @@ onUnmounted(() => {
     >
       <div class="min-w-0 flex-1">
         <div class="font-bold">检测到 WeGame / 英雄联盟以管理员权限运行</div>
-        <div class="mt-0.5 text-[11.5px] text-[#f5efe6]/85">
+        <div class="mt-0.5 text-[12px] text-[#f5efe6]/85">
           Windows UIPI 会拦截普通权限软件在游戏焦点下接收全局快捷键，建议以管理员身份重启 LeagueKit。
         </div>
       </div>
@@ -434,19 +453,19 @@ onUnmounted(() => {
             <Keyboard class="h-4 w-4 text-[#d8b46a]" />
             <span class="whitespace-nowrap font-bold tracking-wide text-[#f0d9a0]">快捷键</span>
           </div>
-          <span class="text-[11.5px] text-[#a99e8e]">点击键帽直接按下录制单键或组合键</span>
+          <span class="text-[12px] text-[#a99e8e]">点击键位后按下新快捷键</span>
         </div>
 
         <!-- Primary Hotkey: Toggle Side Overlays -->
         <div class="chamfer-sm flex flex-wrap items-center justify-between gap-3 border border-[#9a7b42]/25 bg-[#191613] px-3.5 py-2.5">
           <div class="min-w-0 flex-1">
-            <div class="text-[13px] font-semibold text-[#f5efe6]">局内侧栏显隐（实时流派 / 本局十人）</div>
+            <div class="text-[13px] font-semibold text-[#f5efe6]">选人提示与局内侧栏</div>
             <div class="mt-0.5 text-[12px] text-[#a99e8e]">
-              状态：
+              控制选人、实时出装和本局十人，再按一次恢复。<br />
               <span
                 class="num font-tech font-semibold"
                 :class="
-                  !store.hotkeyStatus
+                  !store.hotkeyStatus || store.hotkeyStatus.pending
                     ? 'text-[#a99e8e]'
                     : store.hotkeyStatus.sideBound
                       ? 'text-[#52e0a8]'
@@ -454,17 +473,19 @@ onUnmounted(() => {
                 "
               >
                 {{
-                  !store.hotkeyStatus
-                    ? store.layout.toggleSideHotkey || "F6"
-                    : store.hotkeyStatus.sideBound
-                      ? `已生效 · ${store.hotkeyStatus.sideCombo}`
-                      : `未生效 (Error ${store.hotkeyStatus.sideError})`
+                  store.hotkeyStatus?.pending
+                    ? "注册待确认"
+                    : !store.hotkeyStatus
+                      ? store.layout.toggleSideHotkey || "未设置"
+                      : store.hotkeyStatus.sideBound
+                        ? `已生效 · ${store.hotkeyStatus.sideCombo}`
+                        : store.hotkeyStatus.sideError ? `未生效（${store.hotkeyStatus.sideError}）` : "未设置"
                 }}
               </span>
             </div>
             <div
               v-if="sideHint"
-              class="mt-1 text-[11.5px]"
+              class="mt-1 text-[12px]"
               :class="{
                 'text-[#52e0a8]': sideHint.tone === 'ok',
                 'text-[#f0d9a0]': sideHint.tone === 'warn',
@@ -491,7 +512,7 @@ onUnmounted(() => {
             {{
               recordingTarget === "side"
                 ? "请按键 (Esc 取消)…"
-                : store.layout.toggleSideHotkey || "F6"
+                : store.layout.toggleSideHotkey || "未设置"
             }}
           </button>
         </div>
@@ -503,10 +524,10 @@ onUnmounted(() => {
           >
             <span class="inline-flex items-center gap-1.5 font-semibold">
               <ChevronDown class="h-3.5 w-3.5 text-[#d8b46a] transition-transform group-open:rotate-180" />
-              高级选项 · 强化三选一手动兜底（默认不绑定）
+              强化识别与手动快捷键
             </span>
             <span
-              class="chamfer-sm whitespace-nowrap border px-2 py-0.5 text-[11px] font-semibold"
+              class="chamfer-sm whitespace-nowrap border px-2 py-0.5 text-[12px] font-semibold"
               :class="
                 store.layout.autoDetectAugments
                   ? 'border-[#d8b46a]/50 bg-[#241d13] text-[#f0d9a0]'
@@ -526,13 +547,13 @@ onUnmounted(() => {
           <div class="mt-3 flex flex-col gap-2.5 border-t border-[#9a7b42]/20 pt-3">
             <div class="flex flex-wrap items-center justify-between gap-3">
               <div class="min-w-0 flex-1">
-                <div class="text-[12.5px] font-semibold text-[#f5efe6]">手动重扫强化三选一（可选兜底）</div>
-                <div class="mt-0.5 text-[11.5px] text-[#a99e8e]">
+                <div class="text-[13px] font-semibold text-[#f5efe6]">手动识别强化</div>
+                <div class="mt-0.5 text-[12px] text-[#a99e8e]">
                   默认不绑定、零热键占用；仅在存活延迟开卡或按 Esc 后想重唤时按需录制，按 Backspace 清除
                 </div>
                 <div
                   v-if="ocrHint"
-                  class="mt-1 text-[11.5px]"
+                  class="mt-1 text-[12px]"
                   :class="{
                     'text-[#52e0a8]': ocrHint.tone === 'ok',
                     'text-[#f0d9a0]': ocrHint.tone === 'warn',
@@ -546,7 +567,7 @@ onUnmounted(() => {
 
               <button
                 type="button"
-                class="num font-tech chamfer-sm min-w-[148px] shrink-0 cursor-pointer whitespace-nowrap px-3 py-1.5 text-center text-[12.5px] font-bold tracking-wide transition-all outline-none focus-visible:border-[#f0d9a0] focus-visible:bg-[#241d13]"
+                class="num font-tech chamfer-sm min-w-[148px] shrink-0 cursor-pointer whitespace-nowrap px-3 py-1.5 text-center text-[13px] font-bold tracking-wide transition-all outline-none focus-visible:border-[#f0d9a0] focus-visible:bg-[#241d13]"
                 :class="
                   recordingTarget === 'ocr'
                     ? 'border-2 border-[#c084fc] bg-[#1e132b] text-[#e9d5ff]'
@@ -568,15 +589,15 @@ onUnmounted(() => {
 
             <div class="flex items-center justify-between gap-3 border-t border-[#9a7b42]/20 pt-2.5">
               <div>
-                <div class="text-[12.5px] font-semibold text-[#f5efe6]">自动检测强化三选一弹窗</div>
-                <div class="mt-0.5 text-[11.5px] text-[#a99e8e]">
+                <div class="text-[13px] font-semibold text-[#f5efe6]">自动检测强化选项</div>
+                <div class="mt-0.5 text-[12px] text-[#a99e8e]">
                   仅开局泉水与每次阵亡/复活 20s 窗口静默检测（无 4 轮上限），正常团战 0 截屏
                 </div>
               </div>
               <button
                 type="button"
                 role="switch"
-                aria-label="自动检测强化三选一弹窗"
+                aria-label="自动检测强化选项"
                 :aria-checked="store.layout.autoDetectAugments"
                 class="relative h-[20px] w-[38px] shrink-0 cursor-pointer border transition-colors"
                 :class="
@@ -653,8 +674,8 @@ onUnmounted(() => {
             @click="toggleSurface(s.key)"
           >
             <div class="min-w-0">
-              <div class="whitespace-nowrap text-[12.5px] font-semibold text-[#f5efe6]">{{ s.label }}</div>
-              <div class="mt-0.5 truncate text-[11px] text-[#a99e8e]">{{ s.desc }}</div>
+              <div class="whitespace-nowrap text-[13px] font-semibold text-[#f5efe6]">{{ s.label }}</div>
+              <div class="mt-0.5 truncate text-[12px] text-[#a99e8e]">{{ s.desc }}</div>
             </div>
             <span
               class="relative h-[18px] w-[34px] shrink-0 border transition-colors"
@@ -679,8 +700,8 @@ onUnmounted(() => {
         <!-- Build Overlay Dock Side -->
         <div class="chamfer-sm mb-2 flex flex-wrap items-center justify-between gap-2 border border-[#9a7b42]/25 bg-[#191613] px-3.5 py-2.5">
           <div>
-            <div class="text-[13px] font-semibold text-[#f5efe6]">实时流派停靠边</div>
-            <div class="mt-0.5 text-[11.5px] text-[#a99e8e]">
+            <div class="text-[13px] font-semibold text-[#f5efe6]">实时出装停靠边</div>
+            <div class="mt-0.5 text-[12px] text-[#a99e8e]">
               默认停靠右侧避开小地图；左置小地图玩家可切到左侧（开启十人速览时自动镜像错开）
             </div>
           </div>
@@ -708,7 +729,7 @@ onUnmounted(() => {
         <div class="chamfer-sm flex flex-wrap items-center justify-between gap-3 border border-[#9a7b42]/25 bg-[#191613] px-3.5 py-2.5">
           <div>
             <div class="text-[13px] font-semibold text-[#f5efe6]">全局浮层不透明度</div>
-            <div class="mt-0.5 text-[11.5px] text-[#a99e8e]">同步控制全部 5 面覆盖层清晰度</div>
+            <div class="mt-0.5 text-[12px] text-[#a99e8e]">同时调整所有浮窗</div>
           </div>
           <div class="flex items-center gap-3">
             <input
@@ -738,15 +759,15 @@ onUnmounted(() => {
               <span class="diamond-rivet" />
               <span class="whitespace-nowrap font-bold tracking-wide text-[#f0d9a0]">海斗数据与联动规则</span>
             </div>
-            <span class="whitespace-nowrap text-[11.5px] text-[#a99e8e]">内置引擎统一维护 · 随版本校验</span>
+            <span class="whitespace-nowrap text-[12px] text-[#a99e8e]">内置引擎统一维护 · 随版本校验</span>
           </div>
 
           <!-- Draft Rating Source -->
           <div class="chamfer-sm mb-3 flex flex-wrap items-center justify-between gap-2 border border-[#9a7b42]/25 bg-[#191613] px-3.5 py-2.5">
             <div>
               <div class="text-[13px] font-semibold text-[#f5efe6]">海斗选人英雄评级口径</div>
-              <div class="mt-0.5 text-[11.5px] text-[#a99e8e]">
-                默认全球高分胜率（与局内高分出装/加点同源）；也可切回国服 101 全分段
+              <div class="mt-0.5 text-[12px] text-[#a99e8e]">
+                选人胜率与英雄排名使用以下数据源
               </div>
             </div>
             <div class="mac-segmented chamfer-sm">
@@ -769,27 +790,26 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Expanded Built-in Tactical Rules Catalog Panel -->
-          <div class="chamfer-sm flex flex-1 flex-col border border-[#9a7b42]/25 bg-[#191613] p-3.5">
-            <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-[#9a7b42]/20 pb-2.5 text-[12.5px] text-[#f5efe6]">
+          <details class="chamfer-sm group border border-[#9a7b42]/25 bg-[#191613] p-3.5">
+            <summary class="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-[13px] text-[#f5efe6]">
               <span class="inline-flex items-center gap-1.5 font-semibold">
                 <Sparkles class="h-3.5 w-3.5 text-[#d8b46a]" />
-                内置海斗特殊出装联动图鉴（可单项屏蔽）
+                海斗出装联动规则 ▾
               </span>
               <span
-                class="num font-tech chamfer-sm whitespace-nowrap border border-[#d8b46a]/45 bg-[#241d13] px-2 py-0.5 text-[11px] font-semibold text-[#f0d9a0]"
+                class="num font-tech chamfer-sm whitespace-nowrap border border-[#d8b46a]/45 bg-[#241d13] px-2 py-0.5 text-[12px] font-semibold text-[#f0d9a0]"
               >
                 已启用 {{ enabledGroupCount }} / {{ store.tacticalRuleCatalog.length }} 组（共 {{ totalBuiltinRuleCount }} 条）
               </span>
-            </div>
+            </summary>
 
             <!-- Category Filter Pills -->
-            <div class="mb-2 flex flex-wrap items-center gap-1.5">
+            <div class="my-2 flex flex-wrap items-center gap-1.5">
               <button
                 v-for="cat in ruleCategories"
                 :key="cat"
                 type="button"
-                class="chamfer-sm cursor-pointer whitespace-nowrap border px-2 py-0.5 text-[11px] font-semibold transition-colors"
+                class="chamfer-sm cursor-pointer whitespace-nowrap border px-2 py-0.5 text-[12px] font-semibold transition-colors"
                 :class="
                   activeCategory === cat
                     ? 'border-[#d8b46a] bg-[#241d13] text-[#f0d9a0]'
@@ -827,7 +847,7 @@ onUnmounted(() => {
                 "
               >
                 <div class="min-w-0 flex-1">
-                  <div class="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold">
+                  <div class="flex flex-wrap items-center gap-1.5 text-[13px] font-semibold">
                     <span
                       :class="
                         disabledRuleSet.has(rule.id)
@@ -839,20 +859,20 @@ onUnmounted(() => {
                     </span>
                     <span
                       v-if="disabledRuleSet.has(rule.id)"
-                      class="whitespace-nowrap border border-[#d9778a]/45 bg-[#141111] px-1.5 py-[1px] text-[10px] font-semibold text-[#fda4af]"
+                      class="whitespace-nowrap border border-[#d9778a]/45 bg-[#141111] px-1.5 py-[1px] text-[12px] font-semibold text-[#fda4af]"
                     >
                       已屏蔽
                     </span>
                     <span
-                      class="chamfer-sm whitespace-nowrap border border-[#d8b46a]/45 bg-[#241b0b] px-1.5 py-[1px] text-[10.5px] font-semibold text-[#f0d9a0]"
+                      class="chamfer-sm whitespace-nowrap border border-[#d8b46a]/45 bg-[#241b0b] px-1.5 py-[1px] text-[12px] font-semibold text-[#f0d9a0]"
                     >
                       {{ rule.gateBadge }}
                     </span>
-                    <span class="num font-tech whitespace-nowrap text-[11px] font-normal text-[#a99e8e]">
+                    <span class="num font-tech whitespace-nowrap text-[12px] font-normal text-[#a99e8e]">
                       {{ rule.ruleCount }} 条
                     </span>
                   </div>
-                  <div class="mt-0.5 text-[11.5px] leading-relaxed text-[#a99e8e]">
+                  <div class="mt-0.5 text-[12px] leading-relaxed text-[#a99e8e]">
                     {{ rule.detail }}
                   </div>
                 </div>
@@ -888,7 +908,7 @@ onUnmounted(() => {
                 未找到匹配的内置联动规则
               </div>
             </div>
-          </div>
+          </details>
         </div>
       </section>
     </div>
@@ -900,10 +920,6 @@ onUnmounted(() => {
           <span class="num font-tech whitespace-nowrap">
             {{ store.overlayState.gameWindowFound ? "游戏窗口已锚定" : "未检测到游戏窗" }}
             · 已显 {{ store.overlayState.visibleSurfaces.length }} 面
-          </span>
-          <span class="hidden h-3 w-px bg-[#9a7b42]/45 sm:inline-block" aria-hidden="true" />
-          <span class="text-[11.5px] text-[#a99e8e]">
-            年度报告维持羊皮鎏金独立美学 · 5 面覆盖层将于第二阶段统一
           </span>
         </div>
 

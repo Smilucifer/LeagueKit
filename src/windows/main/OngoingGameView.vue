@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { RefreshCw, Users, Zap, StickyNote, Sparkles } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useLiveStore } from "@/stores/live";
@@ -7,7 +7,6 @@ import { useMatchesStore } from "@/stores/matches";
 import {
   aggregateScoreColor,
   formatAggregateScore,
-  formatGameflowPhase,
   formatSingleScore,
   funTagChipClass,
   singleMatchScoreColor,
@@ -24,8 +23,6 @@ onMounted(() => {
   void matchesStore.ensureDDragon();
   void matchesStore.ensureHexData(false);
 });
-
-const phaseLabel = computed(() => formatGameflowPhase(appStore.connection.phase));
 
 const isActiveMatch = computed(() => {
   const cPhase = appStore.connection.phase;
@@ -47,7 +44,7 @@ const topTeam = computed(() => {
   const isMyRed = liveStore.isMyRed;
   return {
     side: isMyRed ? "red" : "blue",
-    sideLabel: isMyRed ? "红方 · 我方" : "蓝方 · 我方",
+    sideLabel: isMyRed ? "红方" : "蓝方",
     players: liveStore.myTeam,
   };
 });
@@ -56,7 +53,7 @@ const bottomTeam = computed(() => {
   const isMyRed = liveStore.isMyRed;
   return {
     side: isMyRed ? "blue" : "red",
-    sideLabel: isMyRed ? "蓝方 · 敌方" : "红方 · 敌方",
+    sideLabel: isMyRed ? "蓝方" : "红方",
     players: liveStore.enemyTeam,
   };
 });
@@ -170,6 +167,7 @@ function buildPaddedSlots(list: LivePlayerCard[]): (BoundPlayerSlot | null)[] {
   return out;
 }
 
+const showAllMatches = ref(false);
 const teamRows = computed(() => [
   { ...topTeam.value, slots: buildPaddedSlots(topTeam.value.players) },
   { ...bottomTeam.value, slots: buildPaddedSlots(bottomTeam.value.players) },
@@ -183,20 +181,7 @@ const teamRows = computed(() => [
       <div class="chamfer-md flex flex-wrap items-center justify-between gap-2.5 bg-[#13110f] px-4 py-2.5">
         <div class="flex flex-wrap items-center gap-2.5 text-[13px]">
           <span class="diamond-rivet" />
-          <span
-            class="chamfer-sm inline-flex items-center gap-1.5 whitespace-nowrap border px-2.5 py-0.5 text-[12px] font-semibold"
-            :class="
-              isActiveMatch
-                ? 'border-[#52e0a8]/50 bg-[#52e0a8]/12 text-[#52e0a8]'
-                : 'border-[#9a7b42]/35 bg-[#191613] text-[#a99e8e]'
-            "
-          >
-            <span
-              class="h-2 w-2 rounded-full"
-              :class="isActiveMatch ? 'bg-[#52e0a8]' : 'bg-[#a99e8e]/70'"
-            />
-            {{ phaseLabel }}
-          </span>
+          <span v-if="!isActiveMatch" class="text-[#c2b7a7]">等待对局</span>
           <span v-if="isActiveMatch" class="whitespace-nowrap font-bold tracking-wide text-[#f5efe6]">
             {{ liveStore.game.modeLabel }}
           </span>
@@ -204,11 +189,20 @@ const teamRows = computed(() => [
             v-if="liveStore.game.loadingPlayers"
             class="text-[12px] text-[#f0d9a0]"
           >
-            正在并发同步近 30 场战绩与五档评分…
+            正在同步玩家战绩…
           </span>
         </div>
 
         <div class="flex items-center gap-2">
+          <button
+            v-if="teamRows.some((team) => team.players.some((card) => card.recentMatches.length > 3 || card.funTags.length))"
+            type="button"
+            class="chamfer-sm cursor-pointer border border-[#9a7b42]/45 bg-[#191613] px-3 py-1 text-[13px] text-[#f0d9a0] hover:border-[#d8b46a]"
+            :aria-expanded="showAllMatches"
+            @click="showAllMatches = !showAllMatches"
+          >
+            {{ showAllMatches ? "收起近期战绩" : "展开近期战绩" }}
+          </button>
           <button
             v-if="isInProgress"
             type="button"
@@ -225,7 +219,7 @@ const teamRows = computed(() => [
             @click="liveStore.refreshNow(true)"
           >
             <RefreshCw class="h-3.5 w-3.5" :class="liveStore.refreshing ? 'animate-spin' : ''" />
-            刷新本局 10 人
+            刷新本局
           </button>
         </div>
       </div>
@@ -286,15 +280,22 @@ const teamRows = computed(() => [
       </div>
     </section>
 
-    <!-- Two 5-Card Team Rows (Top = My Team, Bottom = Enemy Team) -->
+    <section
+      v-if="!isActiveMatch && !teamRows.some((team) => team.players.length)"
+      class="chamfer-md flex min-h-[230px] flex-col items-center justify-center gap-3 border border-[#9a7b42]/30 bg-[#13110f] text-[14px] text-[#c2b7a7]"
+    >
+      <Users class="size-8 text-[#d8b46a]" />
+      进入选人或对局后，这里会显示双方玩家和近期战绩。
+    </section>
     <section
       v-for="(team, tIdx) in teamRows"
+      v-else
       :key="tIdx"
       class="chamfer-md"
       :class="team.side === 'blue' ? 'gilded-frame-victory' : 'gilded-frame-defeat'"
     >
-      <div class="chamfer-md bg-[#13110f] p-3.5">
-        <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div class="chamfer-md bg-[#13110f] p-2.5">
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 text-[13.5px]">
             <span class="diamond-rivet" />
             <span
@@ -305,7 +306,7 @@ const teamRows = computed(() => [
               {{ tIdx === 0 ? "我方阵营" : "敌方阵营" }}
             </span>
             <span
-              class="num font-tech chamfer-sm whitespace-nowrap border px-2 py-0.5 text-[11.5px] font-semibold"
+              class="num font-tech chamfer-sm whitespace-nowrap border px-2 py-0.5 text-[12px] font-semibold"
               :class="
                 team.side === 'blue'
                   ? 'border-[#7aa2f7]/45 bg-[#7aa2f7]/12 text-[#93c5fd]'
@@ -317,20 +318,20 @@ const teamRows = computed(() => [
           </div>
           <div class="text-[12px] text-[#a99e8e]">
             <template v-if="tIdx === 1 && liveStore.game.phase === 'ChampSelect' && team.players.length === 0">
-              大乱斗/海斗选人阶段敌方隐藏 · 进局（InProgress）后自动加载 5 名对手
+              进入对局后显示对手
             </template>
-            <template v-else>
-              点击玩家名跳转完整战绩 · 样本 &lt;5 留空不贴标 · 5–9 场虚线标低置信
+            <template v-else-if="tIdx === 0">
+              点击玩家名查看完整战绩
             </template>
           </div>
         </div>
 
-        <div class="grid grid-cols-2 gap-2.5 md:grid-cols-3 xl:grid-cols-5">
+        <div class="grid grid-cols-5 gap-2">
           <template v-for="(slot, idx) in team.slots" :key="`${tIdx}-${idx}`">
             <!-- Empty Slot -->
             <div
               v-if="!slot"
-              class="chamfer-sm flex min-h-[248px] flex-col items-center justify-center gap-1.5 border border-dashed border-[#9a7b42]/30 bg-[#191613]/75 p-3 text-center"
+              class="chamfer-sm flex min-h-[180px] flex-col items-center justify-center gap-1.5 border border-dashed border-[#9a7b42]/30 bg-[#191613]/75 p-3 text-center"
             >
               <div class="chamfer-sm grid h-9 w-9 place-items-center border border-[#9a7b42]/30 bg-[#13110f] text-[#a99e8e]">
                 <Users class="h-4 w-4" />
@@ -338,7 +339,7 @@ const teamRows = computed(() => [
               <div class="num font-tech mt-1 whitespace-nowrap text-[12px] font-semibold text-[#f5efe6]">
                 {{ team.side === "blue" ? "蓝方" : "红方" }} {{ idx + 1 }} 号位
               </div>
-              <div class="text-[11.5px] text-[#a99e8e]">
+              <div class="text-[12px] text-[#a99e8e]">
                 {{ isActiveMatch ? "等待锁定或进局揭晓" : "等待进入对局" }}
               </div>
             </div>
@@ -346,7 +347,7 @@ const teamRows = computed(() => [
             <!-- Active Player Vertical Card -->
             <div
               v-else
-              class="chamfer-md"
+              class="chamfer-md min-w-0"
               :class="
                 slot.card.isSelf
                   ? 'gilded-frame-gold'
@@ -356,7 +357,7 @@ const teamRows = computed(() => [
               "
             >
               <div
-                class="chamfer-md flex h-full min-h-[248px] flex-col gap-2 border-t-4 p-2.5 transition-colors"
+                class="chamfer-md flex h-full flex-col gap-1.5 border-t-4 p-2 transition-colors"
                 :class="[
                   team.side === 'blue' ? 'border-t-[#7aa2f7]' : 'border-t-[#d9778a]',
                   slot.card.isSelf ? 'bg-[#241d13]' : 'bg-[#191613]',
@@ -378,24 +379,30 @@ const teamRows = computed(() => [
                       v-else
                       class="grid h-10 w-10 place-items-center border border-[#9a7b42]/35 bg-[#13110f] text-[12px] text-[#a99e8e]"
                     >
-                      ?
+                      {{ champName(slot.card.championId).slice(0, 1) }}
                     </div>
                   </div>
 
                   <div class="min-w-0 flex-1">
                     <button
                       type="button"
-                      class="block w-full cursor-pointer truncate text-left text-[13px] font-bold transition-colors"
+                      class="block w-full cursor-pointer truncate text-left text-[14px] font-bold transition-colors"
                       :class="slot.card.isSelf ? 'text-[#f0d9a0]' : 'text-[#f5efe6] hover:text-[#f0d9a0]'"
                       :title="slot.card.gameName ? `${slot.card.gameName}#${slot.card.tagLine}` : slot.card.puuid"
                       @click="openPlayerInHistory(slot.card)"
                     >
                       {{ slot.card.gameName || "加载中…" }}
-                      <span v-if="slot.card.isSelf" class="ml-1 whitespace-nowrap text-[11px] text-[#d8b46a]">(我)</span>
+                      <span v-if="slot.card.isSelf" class="ml-1 whitespace-nowrap text-[12px] text-[#d8b46a]">(我)</span>
                     </button>
-                    <div class="flex items-center justify-between gap-1 text-[12px] text-[#a99e8e]">
-                      <span class="truncate whitespace-nowrap">{{ champName(slot.card.championId) }}</span>
-                      <span v-if="slot.card.cachedRankedTier" class="font-tech shrink-0 whitespace-nowrap text-[11px] font-semibold text-[#f0d9a0]">
+                    <div class="flex flex-wrap items-center justify-between gap-x-1 text-[12px] text-[#a99e8e]">
+                      <span class="max-w-full truncate" :title="champName(slot.card.championId)">
+                        {{ champName(slot.card.championId) }}
+                      </span>
+                      <span
+                        v-if="slot.card.cachedRankedTier"
+                        class="font-tech max-w-full truncate font-semibold text-[#f0d9a0]"
+                        :title="slot.card.cachedRankedTier"
+                      >
                         {{ slot.card.cachedRankedTier }}
                       </span>
                     </div>
@@ -403,32 +410,32 @@ const teamRows = computed(() => [
                 </div>
 
                 <!-- V3 10-Point Score + 5-Tier Badge -->
-                <div class="chamfer-sm flex flex-wrap items-center justify-between gap-1.5 border border-[#9a7b42]/25 bg-[#13110f] px-2 py-1.5">
+                <div class="chamfer-sm flex flex-wrap items-center justify-between gap-1 border border-[#9a7b42]/25 bg-[#13110f] px-1 py-1">
                   <template v-if="slot.card.evaluation && slot.card.evaluation.sampleCount >= 5">
                     <span
-                      class="chamfer-sm whitespace-nowrap border px-1.5 py-0.5 text-[11.5px] font-bold"
+                      class="chamfer-sm whitespace-nowrap border px-1.5 py-0.5 text-[12px] font-bold"
                       :class="tierBadge(slot.card.evaluation.mainTier, slot.card.evaluation.confidence).cls"
                     >
                       {{ tierBadge(slot.card.evaluation.mainTier, slot.card.evaluation.confidence).label }}
                     </span>
                     <div class="text-right leading-tight">
                       <div
-                        class="num font-display whitespace-nowrap text-[15px] font-bold leading-none"
+                        class="num font-display whitespace-nowrap text-[18px] font-bold leading-none"
                         :class="aggregateScoreColor(slot.card.evaluation.shrunkScore)"
                       >
                         {{ formatAggregateScore(slot.card.evaluation.shrunkScore) }}
                       </div>
-                      <div class="num font-tech mt-0.5 whitespace-nowrap text-[11px] text-[#a99e8e]">
-                        {{ winRatePct(slot.card.recentWins, slot.card.recentLosses) }} · n={{ slot.card.evaluation.sampleCount }}
+                      <div class="num mt-0.5 whitespace-nowrap text-[12px] text-[#a99e8e]">
+                        {{ winRatePct(slot.card.recentWins, slot.card.recentLosses) }} · {{ slot.card.evaluation.sampleCount }}场
                       </div>
                     </div>
                   </template>
                   <template v-else>
-                    <span class="chamfer-sm whitespace-nowrap border border-[#9a7b42]/30 bg-[#191613] px-1.5 py-0.5 text-[11.5px] text-[#a99e8e]">
+                    <span class="chamfer-sm whitespace-nowrap border border-[#9a7b42]/30 bg-[#191613] px-1.5 py-0.5 text-[12px] text-[#a99e8e]">
                       {{ slot.card.isLoading ? "同步中…" : "样本不足" }}
                     </span>
-                    <span class="num font-tech whitespace-nowrap text-[11.5px] text-[#a99e8e]">
-                      n={{ slot.card.evaluation?.sampleCount ?? 0 }}
+                    <span class="num font-tech whitespace-nowrap text-[12px] text-[#a99e8e]">
+                      {{ slot.card.evaluation?.sampleCount ?? 0 }} 场
                     </span>
                   </template>
                 </div>
@@ -440,20 +447,20 @@ const teamRows = computed(() => [
                     slot.card.evaluation?.flashAudit.suspicious ||
                     (slot.card.familiar && slot.card.familiar.allyGames + slot.card.familiar.enemyGames >= 2) ||
                     slot.card.playerNote ||
-                    slot.card.funTags.length > 0
+                    (showAllMatches && slot.card.funTags.length > 0)
                   "
                   class="flex flex-wrap gap-1"
                 >
                   <span
                     v-if="slot.card.premadeGroup"
-                    class="num font-tech whitespace-nowrap border px-1.5 py-0.5 text-[11px] font-semibold"
+                    class="num font-tech whitespace-nowrap border px-1.5 py-0.5 text-[12px] font-semibold"
                     :class="premadeBadgeStyle(slot.card.premadeGroup)"
                   >
                     开黑 #{{ slot.card.premadeGroup }}
                   </span>
                   <span
                     v-if="slot.card.evaluation?.flashAudit.suspicious"
-                    class="inline-flex items-center gap-0.5 whitespace-nowrap border border-[#d8b46a]/65 bg-[#241b0b] px-1.5 py-0.5 text-[11px] font-semibold text-[#f0d9a0]"
+                    class="inline-flex items-center gap-0.5 whitespace-nowrap border border-[#d8b46a]/65 bg-[#241b0b] px-1.5 py-0.5 text-[12px] font-semibold text-[#f0d9a0]"
                     :title="`D 闪 ${slot.card.evaluation.flashAudit.flashOnD} 场 / F 闪 ${slot.card.evaluation.flashAudit.flashOnF} 场`"
                   >
                     <Zap class="h-3 w-3" />
@@ -461,7 +468,7 @@ const teamRows = computed(() => [
                   </span>
                   <span
                     v-if="slot.card.familiar && slot.card.familiar.allyGames + slot.card.familiar.enemyGames >= 2"
-                    class="num font-tech whitespace-nowrap border px-1.5 py-0.5 text-[11px] font-semibold"
+                    class="num font-tech whitespace-nowrap border px-1.5 py-0.5 text-[12px] font-semibold"
                     :class="
                       slot.card.familiar.allyGames >= slot.card.familiar.enemyGames
                         ? 'border-[#52e0a8]/55 bg-[#52e0a8]/12 text-[#52e0a8]'
@@ -478,16 +485,16 @@ const teamRows = computed(() => [
                   </span>
                   <span
                     v-if="slot.card.playerNote"
-                    class="inline-flex max-w-full items-center gap-0.5 truncate border border-[#d8b46a]/45 bg-[#241d13] px-1.5 py-0.5 text-[11px] text-[#f0d9a0]"
+                    class="inline-flex max-w-full items-center gap-0.5 truncate border border-[#d8b46a]/45 bg-[#241d13] px-1.5 py-0.5 text-[12px] text-[#f0d9a0]"
                     :title="slot.card.playerNote"
                   >
                     <StickyNote class="h-3 w-3 shrink-0" />
                     {{ slot.card.playerNote }}
                   </span>
                   <span
-                    v-for="tag in slot.card.funTags.slice(0, 2)"
+                    v-for="tag in showAllMatches ? slot.card.funTags.slice(0, 2) : []"
                     :key="tag.id"
-                    class="whitespace-nowrap border px-1.5 py-0.5 text-[11px] font-medium"
+                    class="whitespace-nowrap border px-1.5 py-0.5 text-[12px] font-medium"
                     :class="funTagChipClass(tag.tone)"
                     :title="tag.detail"
                   >
@@ -496,21 +503,27 @@ const teamRows = computed(() => [
                 </div>
 
                 <!-- Recent Matches (Up to 10 same-mode games, compact top-aligned) -->
-                <div class="flex flex-col gap-1 border-t border-[#9a7b42]/20 pt-1.5">
-                  <div class="flex items-center justify-between whitespace-nowrap text-[11px] text-[#a99e8e]">
-                    <span class="num">近 {{ slot.card.recentMatches.length }} 场同模式</span>
-                    <span>K/D/A · 评分</span>
+                <div class="mt-auto flex flex-col gap-1 border-t border-[#9a7b42]/20 pt-1.5">
+                  <div v-if="slot.card.recentMatches.length" class="mb-1 flex items-center gap-[3px]">
+                    <span class="mr-1 shrink-0 text-[12px] text-[#c2b7a7]">近 {{ slot.card.recentMatches.length }} 场</span>
+                    <span
+                      v-for="m in slot.card.recentMatches"
+                      :key="m.gameId"
+                      class="h-[8px] min-w-0 max-w-[12px] flex-1"
+                      :class="m.isRemake ? 'bg-[#94a3b8]' : m.win ? 'bg-[#7aa2f7]' : 'bg-[#d9778a]'"
+                      :title="champName(m.championId) + ' · ' + (m.isRemake ? '重开' : m.win ? '胜利' : '失败')"
+                    />
                   </div>
                   <div
                     v-if="slot.card.recentMatches.length === 0"
-                    class="py-2 text-center text-[11.5px] text-[#a99e8e]"
+                    class="py-2 text-center text-[12px] text-[#a99e8e]"
                   >
                     {{ slot.card.isLoading ? "正在拉取近期战绩…" : "暂无同模式历史记录" }}
                   </div>
                   <div
-                    v-for="m in slot.card.recentMatches"
+                    v-for="m in showAllMatches ? slot.card.recentMatches : slot.card.recentMatches.slice(0, 3)"
                     :key="m.gameId"
-                    class="flex items-center justify-between gap-1 border-l-2 px-1.5 py-0.5 text-[11.5px]"
+                    class="flex items-center justify-between gap-1 border-l-2 px-1 py-0.5 text-[12px]"
                     :class="
                       m.isRemake
                         ? 'border-l-[#94a3b8] bg-[#13110f] text-[#a99e8e]'
@@ -526,7 +539,7 @@ const teamRows = computed(() => [
                         :alt="champName(m.championId)"
                         loading="lazy"
                         decoding="async"
-                        class="h-4 w-4 shrink-0 border border-[#9a7b42]/30 object-cover"
+                        class="hidden size-4 shrink-0 border border-[#9a7b42]/30 object-cover min-[1280px]:block"
                       />
                       <span
                         class="w-3 shrink-0 font-bold"
@@ -567,9 +580,8 @@ const teamRows = computed(() => [
       </div>
     </section>
 
-    <div class="chamfer-sm border border-[#9a7b42]/30 bg-[#13110f] px-4 py-2.5 text-[12px] leading-relaxed text-[#a99e8e]">
-      <b class="font-semibold text-[#f0d9a0]">本局十人实时链路口径：</b>
-      进入选人或对局后，优先 0ms 秒读本地 SQLite 缓存，随后以并发 3 限流同步每人近 1 页（~20–30 场）SGP/LCU 战绩并计算 OP.GG 10 分制五档梯队（仅使用已缓存的段位数据）；「开黑」仅在同队近 30 场共现 ≥3 场时标注，绝不猜测。
-    </div>
+    <p v-if="isActiveMatch" class="text-[12px] text-[#a99e8e]">
+      同模式战绩从新到旧排列。少于 5 场暂不评分，5–9 场用虚线标记。近 30 场同队至少 3 次标记为开黑。
+    </p>
   </div>
 </template>

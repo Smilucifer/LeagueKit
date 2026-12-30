@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import SideHotkeyHint from "@/components/SideHotkeyHint.vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useOverlayHover } from "@/composables/useOverlayHover";
 import { useLiveStore } from "@/stores/live";
@@ -9,7 +10,7 @@ import { gradeBadgeCls, gradeWinColor, heroGradeFromRow } from "@/lib/draftHelpe
 import PatchDeltaBadge from "@/components/PatchDeltaBadge.vue";
 import type { HexHeroRankRow, LivePlayerCard } from "@/types/ipc";
 
-const { layout } = useOverlayLayout();
+const { layout, sideHotkey } = useOverlayLayout("draft");
 const { hoveredTipId } = useOverlayHover(8);
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
@@ -423,10 +424,17 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
     <template v-if="isAramOrKiwi">
       <!-- PHASE 1 (BEFORE PICKING 1st HERO): Floating HexBox Rating Pills DIRECTLY BENEATH each card! -->
       <template v-if="prePickMode">
+        <SideHotkeyHint
+          v-if="validOfferedCards.length"
+          :combo="sideHotkey"
+          label="显隐选人提示"
+          class="absolute left-1/2 -translate-x-1/2 rounded-md border border-[#9a7b42]/60 bg-[#11100e]/95 px-3 py-1"
+          style="top: calc(67.8% + 78px)"
+        />
         <template v-for="card in offeredCardsInOrder" :key="card.slotIndex">
           <div
             v-if="card.championId > 0"
-            class="absolute flex items-center justify-between gap-2 rounded-xl border px-3 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.78)]"
+            class="absolute flex items-center justify-between gap-1 rounded-lg border px-2 py-2 shadow-[0_8px_24px_rgba(0,0,0,0.78)]"
             :style="cardBadgeStyle(card.slotIndex, offeredCardsInOrder.length)"
             :class="[
               card.championId === bestOfferedChampId
@@ -445,7 +453,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               <div class="leading-tight">
                 <div class="flex items-center gap-1.5">
                   <span
-                    class="num text-[17px] font-black leading-none"
+                    class="num text-[18px] font-black leading-none"
                     :class="gradeWinColor(card.grade, card.winRate)"
                   >
                     {{ card.winRate !== null ? (card.winRate * 100).toFixed(1) + "%" : "—" }}
@@ -465,9 +473,8 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
                     "
                   />
                 </div>
-                <div class="num mt-0.5 text-[10.5px] text-[#94a3b8]">
-                  {{ isKiwi ? "海斗胜率" : "乱斗胜率" }}
-                  <template v-if="card.rank">· #{{ card.rank }}</template>
+                <div v-if="card.rank" class="num mt-0.5 text-[13px] text-[#cbd5e1]">
+                  #{{ card.rank }}
                 </div>
                 <div
                   v-if="personalChampMem(card.championId)"
@@ -498,7 +505,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               v-if="card.championId === bestOfferedChampId"
               class="shrink-0 rounded-md bg-[#f5c97a] px-2 py-1 text-[11px] font-black leading-none text-[#14110b]"
             >
-              ★ 优先选
+              优先
             </span>
           </div>
         </template>
@@ -620,6 +627,8 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
             />
           </div>
         </div>
+
+        <SideHotkeyHint :combo="sideHotkey" label="显隐选人提示" class="mt-2" />
 
         <div v-if="localBuild" class="mt-2 flex flex-col gap-1.5 text-[12px]">
           <div v-if="localBuild.skills.length || topSummonerSpells.length" class="flex items-center justify-between gap-1.5">
@@ -748,7 +757,7 @@ function shortSkillTier(p: LivePlayerCard): { label: string; cls: string } {
               {{ al.text }}
             </span>
           </div>
-          <span class="num shrink-0 text-[10.5px] text-[#94a3b8]">{{ layout.toggleSideHotkey }} 显隐</span>
+          <SideHotkeyHint :combo="sideHotkey" label="显隐选人提示" />
         </div>
 
         <div class="grid grid-cols-5 gap-1.5">

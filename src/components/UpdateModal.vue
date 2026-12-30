@@ -52,7 +52,7 @@ onUnmounted(() => {
   <Teleport to="body">
     <div
       v-if="store.updateModalOpen"
-      class="fixed inset-0 z-[120] flex items-center justify-center bg-[#0b0a09]/85 p-5"
+      class="fixed inset-x-0 bottom-0 top-[46px] z-[120] flex items-center justify-center bg-[#0b0a09]/85 p-5"
       @click.self="close"
     >
       <div

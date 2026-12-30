@@ -1,6 +1,9 @@
 pub mod commands;
 pub mod fsm;
 pub mod lcu;
+mod main_window;
+#[cfg(all(test, windows))]
+mod window_integration_tests;
 pub mod ocr;
 pub mod overlay;
 pub mod scoring;
@@ -102,7 +105,14 @@ pub fn run() {
             });
         })
         .manage(ManagedState(runtime))
+        .manage(main_window::VisibilityState::default())
+        .manage(main_window::DragState::default())
         .setup(move |app| {
+            main_window::diagnostics::start(app.handle());
+            #[cfg(windows)]
+            if let Err(err) = single_instance::listen_for_activation(app.handle()) {
+                tracing::warn!(%err, "Second-launch activation unavailable");
+            }
             overlay::configure_all_overlays(app.handle());
             if let Err(e) = tray::setup_tray(app) {
                 tracing::error!("Failed to initialize system tray: {e}");
@@ -255,13 +265,7 @@ pub fn run() {
                     .await
                     {
                         if check.found && !check.overlay_compatible {
-                            if let Some(tray) = ah.tray_by_id("leaguekit-tray") {
-                                let _ = tray.set_tooltip(Some(concat!(
-                                    "LeagueKit v",
-                                    env!("CARGO_PKG_VERSION"),
-                                    " · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
-                                )));
-                            }
+                            tray::update_warning(&ah, true);
                         }
                     }
                 });
@@ -271,11 +275,7 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(1800)).await;
-                if let Some(win) = handle.get_webview_window("main") {
-                    if !win.is_visible().unwrap_or(true) {
-                        let _ = win.show();
-                    }
-                }
+                main_window::reveal_on_startup(&handle);
             });
             Ok(())
         })
@@ -284,7 +284,7 @@ pub fn run() {
                 if window.label() == "main" {
                     // Close button on main window retreats to system tray instead of exiting
                     api.prevent_close();
-                    let _ = window.hide();
+                    main_window::hide_to_tray(window);
                 } else if overlay::OVERLAY_LABELS.contains(&window.label()) {
                     // Never destroy overlay HWNDs; move off-screen to (-32000, -32000) and hide
                     api.prevent_close();
@@ -296,6 +296,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            main_window::main_window_action,
             commands::system::get_connection_snapshot,
             commands::system::get_hotkey_status,
             commands::system::relaunch_as_admin,
@@ -352,7 +353,12 @@ pub fn run() {
                 }
             }
         });
-    app.run(|_, _| {});
+    app.run(|_app, _event| {
+        #[cfg(windows)]
+        if matches!(_event, tauri::RunEvent::Exit) {
+            tray::shutdown(_app);
+        }
+    });
 }
 
 #[cfg(test)]

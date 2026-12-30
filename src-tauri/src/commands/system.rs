@@ -8,7 +8,22 @@ use crate::updater;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
+
+// Queue in arrival order before scheduling work. The blocking task keeps its turn
+// even if its caller goes away while the file or SQLite write is in progress.
+pub(super) async fn ordered_write<T: Send + 'static>(
+    queue: &'static tokio::sync::Mutex<()>,
+    write: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let turn = queue.lock().await;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        write()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
 #[tauri::command]
 pub async fn get_connection_snapshot(
@@ -40,11 +55,20 @@ pub async fn get_connection_snapshot(
 }
 
 #[tauri::command]
-pub async fn get_hotkey_status(state: State<'_, ManagedState>) -> Result<HotkeyBindStatus, String> {
+pub async fn get_hotkey_status(
+    state: State<'_, ManagedState>,
+    refresh_permissions: Option<bool>,
+) -> Result<HotkeyBindStatus, String> {
     let hk = Arc::clone(&state.0.hotkeys);
-    tokio::task::spawn_blocking(move || hk.status())
-        .await
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        if refresh_permissions.unwrap_or(true) {
+            hk.refresh_permissions()
+        } else {
+            hk.status()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -69,8 +93,8 @@ pub async fn check_game_window_mode() -> Result<WindowModeCheck, String> {
 #[tauri::command]
 pub async fn get_overlay_layout(
     state: State<'_, ManagedState>,
-) -> Result<OverlayLayoutConfig, String> {
-    Ok(state.0.layout.read().await.clone())
+) -> Result<fsm::OverlayLayoutSnapshot, String> {
+    Ok(state.0.saved_layout_snapshot().await)
 }
 
 #[tauri::command]
@@ -78,27 +102,55 @@ pub fn get_tactical_rule_catalog() -> Vec<tactics::TacticalRuleGroupMeta> {
     tactics::builtin_tactical_rule_catalog()
 }
 
+fn persist_layout(
+    config: &OverlayLayoutConfig,
+    previous: &OverlayLayoutConfig,
+    mut write: impl FnMut(&OverlayLayoutConfig) -> Result<(), String>,
+    rebind: impl FnOnce(&str, &str) -> HotkeyBindStatus,
+) -> Result<HotkeyBindStatus, String> {
+    write(config)?;
+    let status = rebind(&config.ocr_hotkey, &config.toggle_side_hotkey);
+    // A started request may still be pending at the deadline. Keep that
+    // configuration, but roll back requests that expired before they started.
+    if status.ocr_combo != config.ocr_hotkey || status.side_combo != config.toggle_side_hotkey {
+        write(previous).map_err(|e| format!("热键未更新，恢复原配置也失败了：{e}"))?;
+        return Err("热键线程未响应，已恢复原设置，请重试".into());
+    }
+    Ok(status)
+}
+
 #[tauri::command]
 pub async fn save_overlay_layout(
     app: AppHandle,
     state: State<'_, ManagedState>,
     mut config: OverlayLayoutConfig,
-) -> Result<OverlayLayoutConfig, String> {
-    overlay::sanitize_layout_config(&mut config);
-    overlay::save_layout_config(&config)?;
-    {
-        let mut guard = state.0.layout.write().await;
-        *guard = config.clone();
-    }
-    state.0.bump_layout_version();
-    let bind_status = state
-        .0
-        .hotkeys
-        .rebind(&config.ocr_hotkey, &config.toggle_side_hotkey);
-    let _ = app.emit("overlay:layout", &config);
-    let _ = app.emit_to("main", "hotkeys:status", &bind_status);
+) -> Result<fsm::OverlayLayoutSnapshot, String> {
+    static LAYOUT_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let runtime = Arc::clone(&state.0);
+    let events = app.clone();
+    let saved = ordered_write(&LAYOUT_WRITES, move || {
+        overlay::sanitize_layout_config(&mut config);
+        let previous = runtime.layout.blocking_read().clone();
+        let hotkey_status = persist_layout(
+            &config,
+            &previous,
+            overlay::save_layout_config,
+            |ocr, side| runtime.hotkeys.rebind(ocr, side),
+        )?;
+        let saved = {
+            let mut layout = runtime.layout.blocking_write();
+            *layout = config.clone();
+            runtime.bump_layout_version();
+            fsm::OverlayLayoutSnapshot::new(config, Some(hotkey_status.clone()))
+        };
+        let _ = events.emit("overlay:layout", &saved);
+        #[cfg(not(windows))]
+        let _ = events.emit("hotkeys:status", &hotkey_status);
+        Ok(saved)
+    })
+    .await?;
     state.0.refresh_live_client_advisories(&app).await;
-    Ok(config)
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -115,7 +167,7 @@ pub async fn preview_overlays(
     let cfg = match config {
         Some(mut live_cfg) => {
             overlay::sanitize_layout_config(&mut live_cfg);
-            let _ = app.emit("overlay:layout", &live_cfg);
+            let _ = app.emit("overlay:layout", state.0.layout_snapshot(live_cfg.clone()));
             live_cfg
         }
         None => state.0.layout.read().await.clone(),
@@ -217,8 +269,125 @@ pub async fn install_app_update(
 #[tauri::command]
 pub fn frontend_ready(app: AppHandle, state: State<'_, ManagedState>) {
     state.0.frontend_booted.store(true, Ordering::Release);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.set_focus();
+    crate::main_window::reveal_on_startup(&app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Mutex;
+
+    #[test]
+    fn layout_wire_metadata_is_ordered_and_never_written_to_config() {
+        let config = OverlayLayoutConfig::default();
+        let preview = fsm::OverlayLayoutSnapshot::new(config.clone(), None);
+        let saved = fsm::OverlayLayoutSnapshot::new(config, Some(HotkeyBindStatus::default()));
+        let wire = serde_json::to_value(&saved).unwrap();
+        assert!(wire["layoutRevision"].as_u64().unwrap() > preview.layout_revision);
+        assert_eq!(wire["toggleSideHotkey"], "F6");
+        assert_eq!(wire["hotkeyStatus"]["sideCombo"], "F6");
+        let roundtrip: OverlayLayoutConfig = serde_json::from_value(wire).unwrap();
+        let disk = serde_json::to_value(roundtrip).unwrap();
+        assert!(disk.get("layoutRevision").is_none());
+        assert!(disk.get("hotkeyStatus").is_none());
+    }
+
+    #[test]
+    fn a_rebind_timeout_restores_the_previous_layout_and_reports_an_error() {
+        let previous = OverlayLayoutConfig::default();
+        let next = OverlayLayoutConfig {
+            toggle_side_hotkey: "F9".into(),
+            opacity: 0.7,
+            ..previous.clone()
+        };
+        let mut disk = previous.clone();
+        let result = persist_layout(
+            &next,
+            &previous,
+            |cfg| {
+                disk = cfg.clone();
+                Ok(())
+            },
+            |_, _| HotkeyBindStatus {
+                side_bound: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(disk.toggle_side_hotkey, previous.toggle_side_hotkey);
+        assert_eq!(disk.opacity, previous.opacity);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_started_registration_keeps_the_desired_config_while_confirmation_is_pending() {
+        let previous = OverlayLayoutConfig::default();
+        let next = OverlayLayoutConfig {
+            toggle_side_hotkey: "F9".into(),
+            ..previous.clone()
+        };
+        let mut disk = previous.clone();
+        let result = persist_layout(
+            &next,
+            &previous,
+            |cfg| {
+                disk = cfg.clone();
+                Ok(())
+            },
+            |_, side| HotkeyBindStatus {
+                pending: true,
+                side_combo: side.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(disk.toggle_side_hotkey, "F9");
+        assert!(result.pending && !result.side_bound);
+    }
+
+    #[test]
+    fn a_failed_layout_write_leaves_native_bindings_untouched() {
+        let config = OverlayLayoutConfig::default();
+        let result = persist_layout(
+            &config,
+            &config,
+            |_| Err("disk full".into()),
+            |_, _| panic!("unexpected rebind"),
+        );
+        assert_eq!(result.unwrap_err(), "disk full");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ordered_writes_leave_the_only_runtime_thread_free() {
+        static WRITES: Mutex<()> = Mutex::const_new(());
+        let runtime = std::thread::current().id();
+        let worker = ordered_write(&WRITES, || Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert_ne!(worker, runtime);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_caller_cannot_release_the_write_queue_before_sqlite_finishes() {
+        static NOTES: Mutex<()> = Mutex::const_new(());
+        let db = Arc::new(crate::storage::MatchStorage::open_in_memory().unwrap());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let first_db = Arc::clone(&db);
+        let first = tokio::spawn(ordered_write(&NOTES, move || {
+            started_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            first_db.set_player_note("owner", "first", 1)
+        }));
+        started_rx.await.unwrap();
+        first.abort();
+        let _ = first.await;
+        assert!(NOTES.try_lock().is_err());
+        let second_db = Arc::clone(&db);
+        let second = tokio::spawn(ordered_write(&NOTES, move || {
+            second_db.set_player_note("owner", "second", 2)
+        }));
+        resume_tx.send(()).unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(db.get_player_note("owner").as_deref(), Some("second"));
     }
 }

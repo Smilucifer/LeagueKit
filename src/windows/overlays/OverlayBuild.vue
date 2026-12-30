@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import SideHotkeyHint from "@/components/SideHotkeyHint.vue";
 import { useOverlayLayout } from "@/composables/useOverlayLayout";
 import { useLiveStore } from "@/stores/live";
 import { useMatchesStore } from "@/stores/matches";
@@ -16,9 +17,10 @@ import {
 } from "@/lib/buildStyleMap";
 import BuildAdvisorySection from "./build/BuildAdvisorySection.vue";
 import BuildNextGoalFooter from "./build/BuildNextGoalFooter.vue";
+import { fitBuildRows } from "./build/fitBuildRows";
 import type { BuildAdvisory } from "@/types/ipc";
 
-const { layout, previewActive } = useOverlayLayout();
+const { layout, previewActive, sideHotkey } = useOverlayLayout("build");
 const liveStore = useLiveStore();
 const matchesStore = useMatchesStore();
 const { itemMeta: resolveItemMeta, itemIcon, itemName } = useDDragonHelpers();
@@ -72,7 +74,7 @@ const champMeta = computed(() =>
 );
 
 const champTitle = computed(() => {
-  if (!champId.value) return "实时流派参考";
+  if (!champId.value) return "实时出装";
   return champMeta.value?.name ?? `英雄 #${champId.value}`;
 });
 
@@ -87,7 +89,7 @@ const tactics = computed(() => liveStore.client.tactics);
 
 const archetypeNote = computed(() => {
   const raw = tactics.value?.selfArchetypeLabel?.trim() ?? "";
-  if (!raw) return "101 实时流派";
+  if (!raw) return champId.value ? "实时出装" : "";
   return raw.includes("·") ? raw.split("·")[1]?.trim() || raw : raw;
 });
 
@@ -423,25 +425,47 @@ const situationalPoolIds = computed<number[]>(() => {
   return pool.slice(0, 6);
 });
 
-const hasBuildContent = computed(() => {
-  const b = build.value;
-  if (!b) return false;
-  return (
-    b.skills.length > 0 ||
-    b.starter.length > 0 ||
-    bootIds.value.length > 0 ||
-    b.core.length > 0 ||
-    situationalPoolIds.value.length > 0
-  );
-});
+const hasStarterRow = computed(() => Boolean(topSkill.value || starterItems.value.length || bootIds.value.length));
+const hasBuildContent = computed(() =>
+  Boolean(hasStarterRow.value || coreRoutes.value.length || situationalPoolIds.value.length)
+);
+
+const frame = ref<HTMLElement>();
+let hiddenRows: HTMLElement[] = [];
+function fitRows() {
+  // An optional row can become pinned, e.g. when a death audit starts.
+  // Restore the original elements even if Vue has changed their priority.
+  for (const row of hiddenRows) row.hidden = false;
+  hiddenRows = frame.value ? fitBuildRows(frame.value) : [];
+}
+
+// Only size-affecting updates should measure the click-through HUD. Gold ticks
+// update the footer in place and do not change the available vertical space.
+watch([
+  frame, sideHotkey, build, isDead, augmentAdvisories, counterAdvisories,
+  activeArchetypeKey, archetypeSwitchNotice, archetypeNote, pickedAugmentBadges,
+  () => matchesStore.ddragon,
+  () => tactics.value?.enemyDamageHint,
+  () => threatTags.value.join("|"),
+  () => liveStore.client.statWarnings?.length,
+  () => liveStore.client.connected,
+  () => liveStore.client.nextItemGoal?.itemId,
+  () => Boolean(liveStore.client.nextItemGoal?.iconUrl),
+  () => Boolean(situationalPoolIds.value.length),
+], fitRows, { flush: "post" });
+onMounted(() => window.addEventListener("resize", fitRows));
+onUnmounted(() => window.removeEventListener("resize", fitRows));
 </script>
 
 <template>
   <!-- Near-opaque Obsidian Hextech Right-Side Build HUD -->
   <div
     v-if="shouldRender"
-    class="hex-hud-shell flex h-full w-full flex-col overflow-hidden rounded-2xl border bg-[#0c111b]/[0.96] shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]"
-    :class="isDead ? 'border-[#f59e0b]/65' : 'border-[#d4a853]/45'"
+    class="hex-hud-shell flex max-h-full w-full flex-col overflow-hidden rounded-lg border bg-[#11100e]/[0.96] shadow-[inset_0_1px_0_rgba(255,255,255,0.09)]"
+    :class="[
+      isDead ? 'border-[#f59e0b]/65' : 'border-[#d4a853]/45',
+      previewActive ? 'h-full' : 'h-auto',
+    ]"
     :style="safeOpacity < 0.975 ? { opacity: safeOpacity } : undefined"
   >
     <!-- Top 2px Hextech Status Light Bar -->
@@ -456,11 +480,15 @@ const hasBuildContent = computed(() => {
 
     <!-- Inner Frame -->
     <div
-      class="flex min-h-0 flex-1 flex-col px-2.5 pt-1.5 pb-1.5"
+      ref="frame"
+      class="flex grow shrink-0 flex-col px-2.5 pt-1.5 pb-1.5"
       :class="isDense ? 'gap-1' : 'gap-1.5'"
     >
       <!-- 1. Header: Champion Badge + Live Archetype + Picked Augments + Hotkey -->
-      <div class="flex shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.09] pb-1">
+      <div
+        class="flex shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.09] pb-1"
+        :class="{ 'flex-wrap': sideHotkey.length > 9 }"
+      >
         <div class="flex min-w-0 items-center gap-1.5">
           <div
             v-if="champMeta?.iconUrl"
@@ -476,12 +504,12 @@ const hasBuildContent = computed(() => {
             />
           </div>
           <span
-            class="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#f5c97a]/60 bg-gradient-to-r from-[#3a2a10] to-[#231a0b] px-1.5 py-[2.5px] text-[11.5px] font-extrabold leading-none text-[#fef08a]"
+            class="truncate rounded-md border border-[#f5c97a]/60 bg-gradient-to-r from-[#3a2a10] to-[#231a0b] px-1.5 py-[2.5px] text-[13px] font-extrabold leading-tight text-[#fef08a]"
           >
             {{ champTitle }}
           </span>
           <span
-            class="truncate text-[11px] font-semibold leading-none text-[#cbd5e1]"
+            class="hidden truncate text-[12px] font-semibold leading-tight text-[#cbd5e1] min-[330px]:block"
             :title="tactics?.selfArchetypeLabel || archetypeNote"
           >
             {{ archetypeNote }}
@@ -490,7 +518,7 @@ const hasBuildContent = computed(() => {
 
         <div class="flex shrink-0 items-center gap-1">
           <!-- Up to 4 Picked Augment Mini-Icons -->
-          <div v-if="pickedAugmentBadges.length" class="flex items-center gap-0.5">
+          <div v-if="pickedAugmentBadges.length" class="hidden items-center gap-0.5 min-[360px]:flex">
             <div
               v-for="aug in pickedAugmentBadges"
               :key="aug.id"
@@ -519,17 +547,16 @@ const hasBuildContent = computed(() => {
             </div>
           </div>
 
-          <span
-            class="num shrink-0 rounded border border-white/[0.11] bg-white/[0.05] px-1.5 py-[2px] text-[10px] font-semibold leading-none text-[#94a3b8]"
-          >
-            {{ layout.toggleSideHotkey || "F6" }} 显隐
-          </span>
+          <SideHotkeyHint :combo="sideHotkey" label="显隐侧栏" />
         </div>
       </div>
+
+      <BuildNextGoalFooter />
 
       <!-- 2. Death-Audited Enemy Telemetry Strip -->
       <div
         v-if="tactics || isDead"
+        :data-build-row="isDead ? undefined : 'enemy'"
         class="shrink-0 rounded-lg border px-2 py-1"
         :class="
           isDead
@@ -561,7 +588,7 @@ const hasBuildContent = computed(() => {
         </div>
 
         <!-- Up to 4 Compact Threat Tags -->
-        <div v-if="threatTags.length" class="mt-1 flex flex-wrap items-center gap-1">
+        <div v-if="threatTags.length" data-build-row="threats" class="mt-1 flex flex-wrap items-center gap-1">
           <span
             v-for="tag in threatTags"
             :key="tag"
@@ -593,15 +620,15 @@ const hasBuildContent = computed(() => {
           <div class="truncate text-[10.5px] font-extrabold">
             {{ w.severity === "danger" ? "!" : w.severity === "warn" ? "⚠" : "•" }} {{ w.title }}
           </div>
-          <div v-if="!isDense" class="mt-0.5 truncate text-[10px] opacity-85" :title="w.detail">
+          <div v-if="!isDense" data-build-row="detail" class="mt-0.5 truncate text-[10px] opacity-85" :title="w.detail">
             {{ w.detail }}
           </div>
         </div>
       </div>
 
-      <!-- 3. Scroll-Safe Zero-Void Content Stack -->
+      <!-- Build advice and item progression -->
       <div
-        class="hex-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden"
+        class="hex-scroll flex grow shrink-0 flex-col"
         :class="isDense ? 'gap-1' : 'gap-1.5'"
       >
         <BuildAdvisorySection
@@ -614,20 +641,17 @@ const hasBuildContent = computed(() => {
         <!-- Section C: 完整出装路线 (HexBox+ Full Progression) -->
         <div
           v-if="!hasBuildContent"
-          class="flex min-h-[120px] flex-1 flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-white/15 bg-[#101624]/[0.92] px-3 text-center"
+          class="flex flex-1 items-center justify-center gap-2 py-2 text-[13px] text-[#c2b7a7]"
         >
-          <span class="text-[12px] font-bold text-[#e2e8f0]">等待 101 实时出装数据</span>
-          <span class="text-[10.5px] text-[#94a3b8]">
-            进局后自动拉取加点、核心三件套与 6 神装补强池
-          </span>
+          <span class="size-1.5 rotate-45 bg-[#d8b46a]" />等待出装推荐
         </div>
 
         <div
           v-else
-          class="flex min-h-0 flex-1 flex-col"
+          class="build-progression flex grow shrink-0 flex-col"
           :class="
             totalAdvisoryCount === 0
-              ? 'justify-between gap-2'
+              ? 'gap-2'
               : isDense
                 ? 'gap-1'
                 : 'gap-1.5'
@@ -635,15 +659,16 @@ const hasBuildContent = computed(() => {
         >
           <!-- C1. Compact Row: Skill Priority + Starter + Boots -->
           <div
-            v-if="topSkill || starterItems.length || bootIds.length"
+            v-if="hasStarterRow"
+            :data-build-row="coreRoutes.length ? 'starter' : undefined"
             class="grid shrink-0 grid-cols-3 gap-1.5 rounded-lg border border-white/[0.08] bg-[#121826]/[0.95] px-2"
             :class="isDense ? 'py-1' : 'py-1.5'"
           >
             <!-- Skill Priority -->
             <div class="flex min-w-0 flex-col justify-between border-r border-white/[0.08] pr-1.5">
-              <div class="flex items-center justify-between gap-1 text-[10px] leading-none">
+              <div class="flex items-center justify-between gap-1 text-[12px] leading-tight">
                 <span class="font-semibold text-[#94a3b8]">加点</span>
-                <span v-if="topSkill" class="num font-bold text-[#6ee7b7]">
+                <span v-if="topSkill" class="num hidden font-bold text-[#6ee7b7] min-[300px]:inline">
                   {{ pct(topSkill.winRate) }}
                 </span>
               </div>
@@ -653,11 +678,11 @@ const hasBuildContent = computed(() => {
               >
                 <span
                   v-if="skillMainLabel"
-                  class="shrink-0 rounded border border-[#38d9e8]/55 bg-[#38d9e8]/18 px-1 py-[1px] text-[10.5px] font-black text-[#fff]"
+                  class="truncate text-[13px] font-bold text-[#7dd3fc]"
                 >
                   {{ skillMainLabel }}
                 </span>
-                <span class="num truncate text-[10.5px] font-bold text-[#7dd3fc]">
+                <span v-else class="num truncate text-[12px] font-bold text-[#7dd3fc]">
                   {{ topSkill.qwe.slice(0, 3).join(">") }}
                 </span>
               </div>
@@ -666,9 +691,9 @@ const hasBuildContent = computed(() => {
 
             <!-- Starter Icons -->
             <div class="flex min-w-0 flex-col justify-between border-r border-white/[0.08] pr-1.5">
-              <div class="flex items-center justify-between gap-1 text-[10px] leading-none">
+              <div class="flex items-center justify-between gap-1 text-[12px] leading-tight">
                 <span class="font-semibold text-[#94a3b8]">出门</span>
-                <span v-if="build?.starter?.[0]" class="num font-bold text-[#6ee7b7]">
+                <span v-if="build?.starter?.[0]" class="num hidden font-bold text-[#6ee7b7] min-[300px]:inline">
                   {{ pct(build.starter[0].winRate) }}
                 </span>
               </div>
@@ -706,9 +731,9 @@ const hasBuildContent = computed(() => {
 
             <!-- Boots Icons -->
             <div class="flex min-w-0 flex-col justify-between">
-              <div class="flex items-center justify-between gap-1 text-[10px] leading-none">
+              <div class="flex items-center justify-between gap-1 text-[12px] leading-tight">
                 <span class="font-semibold text-[#94a3b8]">鞋子</span>
-                <span v-if="build?.boots?.[0]" class="num font-bold text-[#6ee7b7]">
+                <span v-if="build?.boots?.[0]" class="num hidden font-bold text-[#6ee7b7] min-[300px]:inline">
                   {{ pct(build.boots[0].winRate) }}
                 </span>
               </div>
@@ -742,10 +767,11 @@ const hasBuildContent = computed(() => {
           <!-- C1.5. Curated / High-Elo KIWI Guide & Anti-Trap Insight Strip -->
           <div
             v-if="hasGuideInsights && heroGuide && !isPivotedArchetype"
-            class="flex shrink-0 flex-col gap-1 rounded-lg border border-[#38d9e8]/35 bg-gradient-to-br from-[#0d2032]/[0.92] to-[#0c1220]/[0.95] px-2"
+            data-build-row="guide"
+            class="build-guide flex shrink-0 flex-col gap-1 rounded-lg border border-[#38d9e8]/35 bg-gradient-to-br from-[#0d2032]/[0.92] to-[#0c1220]/[0.95] px-2"
             :class="collapseGuideInsights ? 'py-1' : 'py-1.5'"
           >
-            <div class="flex items-center justify-between gap-1.5 text-[10px] leading-none">
+            <div class="flex items-center justify-between gap-1.5 text-[12px] leading-tight">
               <span class="font-extrabold text-[#7dd3fc]">海斗高分要点</span>
               <div class="flex items-center gap-1">
                 <span
@@ -810,6 +836,7 @@ const hasBuildContent = computed(() => {
           <!-- C1.8. Multi-Archetype Auto Indicator (for dual-build champs like Kai'Sa / Malphite / Kog'Maw) -->
           <div
             v-if="buildArchetypes.length >= 2"
+            :data-build-row="archetypeSwitchNotice ? 'switch' : 'archetypes'"
             class="flex shrink-0 flex-col gap-1 rounded-lg border bg-[#101828]/[0.92] px-2 py-1 text-[10px]"
             :class="archetypeSwitchNotice ? 'border-[#38d9e8]/40' : 'border-white/[0.08]'"
           >
@@ -851,16 +878,17 @@ const hasBuildContent = computed(() => {
             class="shrink-0 rounded-lg border border-white/[0.08] bg-[#121826]/[0.95] px-2"
             :class="isDense ? 'py-1' : 'py-1.5'"
           >
-            <div class="mb-1 flex items-center justify-between text-[10px] leading-none">
+            <div class="mb-1 flex items-center justify-between text-[12px] leading-tight">
               <span class="font-bold text-[#e2e8f0]">核心三件套</span>
-              <span class="font-semibold text-[#6ee7b7]">绿框 = 已购</span>
+              <span class="font-semibold text-[#6ee7b7]">绿框已购</span>
             </div>
 
             <div class="flex flex-col" :class="isDense ? 'gap-1' : 'gap-1.5'">
               <div
                 v-for="(row, rIdx) in coreRoutes"
                 :key="rIdx"
-                class="flex items-center justify-between gap-1.5 rounded-md border px-1.5 py-1"
+                :data-build-row="rIdx === 0 ? undefined : 'alternate'"
+                class="core-route flex items-center justify-between gap-1.5 rounded-md border px-1.5 py-1"
                 :class="
                   rIdx === 0
                     ? 'border-[#f5c97a]/30 bg-gradient-to-r from-[#1c1810] to-[#101624]'
@@ -929,7 +957,7 @@ const hasBuildContent = computed(() => {
                   >
                     {{ pct(row.winRate) }}
                   </div>
-                  <div class="mt-0.5 text-[9.5px] font-semibold text-[#94a3b8]">
+                  <div class="mt-0.5 hidden text-[11px] font-semibold text-[#cbd5e1] min-[300px]:block">
                     选 {{ pct(row.pickRate) }}
                   </div>
                 </div>
@@ -940,14 +968,15 @@ const hasBuildContent = computed(() => {
           <!-- C3. 满装补强 / 备选神装池 (Rich 6-Item Grid) -->
           <div
             v-if="situationalPoolIds.length"
-            class="flex shrink-0 flex-col rounded-lg border border-white/[0.08] bg-[#121826]/[0.95] px-2"
+            :data-build-row="coreRoutes.length || hasStarterRow ? 'pool' : undefined"
+            class="build-pool flex shrink-0 flex-col rounded-lg border border-white/[0.08] bg-[#121826]/[0.95] px-2"
             :class="isDense ? 'py-1' : 'py-1.5'"
           >
-            <div class="mb-1 flex items-center justify-between gap-1 text-[10px] leading-none">
-              <span class="font-bold text-[#e2e8f0]">满装补强 · 备选神装</span>
+            <div class="mb-1 flex items-center justify-between gap-1 text-[12px] leading-tight">
+              <span class="font-bold text-[#e2e8f0]">备选装备</span>
               <span
                 v-if="topFullBuildWinRate !== null && !isPivotedArchetype"
-                class="num rounded border border-[#34d399]/40 bg-[#072e24]/90 px-1.5 py-[1.5px] text-[9.5px] font-bold leading-none text-[#6ee7b7]"
+                class="num rounded border border-[#34d399]/40 bg-[#072e24]/90 px-1.5 py-[1.5px] text-[11px] font-bold leading-none text-[#6ee7b7]"
               >
                 满装胜 {{ pct(topFullBuildWinRate) }}
               </span>
@@ -994,9 +1023,9 @@ const hasBuildContent = computed(() => {
                   </span>
                 </div>
                 <span
-                  class="mt-0.5 w-full truncate text-center leading-tight"
+                  class="pool-name mt-0.5 w-full truncate text-center leading-tight"
                   :class="[
-                    isDense ? 'text-[9px]' : 'text-[9.5px]',
+                    isDense ? 'text-[10px]' : 'text-[11px]',
                     isItemOwned(iid) ? 'font-bold text-[#6ee7b7]' : 'font-medium text-[#cbd5e1]',
                   ]"
                 >
@@ -1005,28 +1034,22 @@ const hasBuildContent = computed(() => {
               </div>
             </div>
           </div>
-
-          <!-- Compact Baseline Status Bar when zero advisories so space feels intentional -->
-          <div
-            v-if="totalAdvisoryCount === 0 && tactics"
-            class="flex shrink-0 items-center justify-between rounded-lg border border-[#34d399]/25 bg-[#0b1f1c]/80 px-2 py-1 text-[10.5px]"
-          >
-            <span class="font-semibold text-[#6ee7b7]">敌方装备监测中 · 暂无紧急针对项</span>
-            <span class="text-[#94a3b8]">按核心三件套推进</span>
-          </div>
         </div>
       </div>
-
-      <BuildNextGoalFooter />
     </div>
   </div>
 </template>
 
 <style scoped>
-.hex-scroll {
-  scrollbar-width: none;
-}
-.hex-scroll::-webkit-scrollbar {
-  display: none;
+@media (max-height: 345px) {
+  .build-progression {
+    gap: 4px;
+  }
+  .pool-name {
+    display: none;
+  }
+  .build-pool {
+    padding-block: 2px;
+  }
 }
 </style>

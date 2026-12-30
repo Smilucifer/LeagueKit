@@ -64,6 +64,7 @@ function fixture(t, commands = {}, onListen = () => {}) {
   }
   return {
     load,
+    run: (fn) => scope.run(fn),
     setup: (id, props = {}) => scope.run(() => load(id).default.setup(props, { expose() {} })),
     mount: () => Promise.all(mounted.map(fn => fn())),
     unmount: () => beforeUnmount.forEach(fn => fn()),
@@ -355,6 +356,301 @@ test("a failed final write rolls back to the last confirmed layout", async (t) =
   assert.equal(app.layout.buildDock, "left");
   assert.equal(app.layout.autoDetectAugments, true);
   assert.equal(app.saveNoticeKind, "error");
+});
+
+const binding = (revision, sideCombo, sideError = 0) => ({
+  revision, sideCombo, sideBound: !sideError, sideError,
+  ocrCombo: "", ocrBound: false, ocrError: 0, rawInputActive: true,
+  selfElevated: false, riotElevated: true,
+});
+
+test("late startup queries and older status events cannot undo a main window rebind", async (t) => {
+  const startup = Promise.withResolvers();
+  const { load, emit } = fixture(t, {
+    get_hotkey_status: () => startup.promise,
+    save_overlay_layout: ({ config }) => config,
+  });
+  const app = load("@/stores/app").useAppStore();
+  const ready = app.bootstrap();
+  await tick();
+  await app.saveLayout({ toggleSideHotkey: "F9" });
+  emit("hotkeys:status", binding(3, "F9"));
+  startup.resolve(binding(1, "F6"));
+  await ready;
+  assert.equal(app.hotkeyStatus.sideCombo, "F9");
+  emit("hotkeys:status", binding(2, "F7"));
+  assert.equal(app.hotkeyStatus.sideCombo, "F9");
+  assert.equal(app.layout.toggleSideHotkey, "F9");
+});
+
+test("a stale unversioned health check returns the newest known binding", async (t) => {
+  const health = Promise.withResolvers();
+  let status = null;
+  const { load, emit } = fixture(t, { get_hotkey_status: () => status });
+  const app = load("@/stores/app").useAppStore();
+  await app.bootstrap();
+  status = health.promise;
+  const query = app.refreshHotkeyStatus();
+  emit("hotkeys:status", { sideCombo: "F9", sideBound: true });
+  health.resolve({ sideCombo: "F6", sideBound: true });
+  assert.equal((await query).sideCombo, "F9");
+  assert.equal(app.hotkeyStatus.sideCombo, "F9");
+});
+
+test("settings and all side windows reuse a failed rebind without repeat permission scans", async (t) => {
+  const requests = [];
+  const before = binding(1, "F6");
+  const conflict = binding(2, "F9", 1409);
+  const { load, setup, run, mount, emit } = fixture(t, {
+    get_overlay_layout: () => ({
+      ...DEFAULT_LAYOUT, players: { ...DEFAULT_LAYOUT.players, enabled: true },
+      layoutRevision: 1, hotkeyStatus: before,
+    }),
+    get_hotkey_status(args) { requests.push(args); return before; },
+    save_overlay_layout({ config }) {
+      assert.equal("hotkeyStatus" in config, false);
+      assert.equal("layoutRevision" in config, false);
+      const saved = { ...config, layoutRevision: 2, hotkeyStatus: conflict };
+      emit("overlay:layout", saved);
+      return saved;
+    },
+  });
+  const { DEFAULT_LAYOUT, useAppStore } = load("@/stores/app");
+  const app = useAppStore();
+  const settings = setup("@/windows/main/SettingsView.vue");
+  const sides = ["players", "draft", "build"].map(surface =>
+    run(() => load("@/composables/useOverlayLayout").useOverlayLayout(surface))
+  );
+  await Promise.all([app.bootstrap(), mount()]);
+  assert.deepEqual(sides.map(s => s.sideHotkey.value), ["F6", "F6", "F6"]);
+  settings.toggleRecorder("side");
+  await settings.onRecorderKeydown("side", {
+    key: "F9", code: "F9", preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(app.hotkeyStatus.sideError, 1409);
+  assert.equal(settings.sideHint.value.tone, "error");
+  assert.match(settings.sideHint.value.text, /1409/);
+  assert.doesNotMatch(app.saveNotice, /已绑定/);
+  assert.deepEqual(sides.map(s => s.sideHotkey.value), ["", "", ""]);
+  emit("hotkeys:status", binding(3, "F9"));
+  emit("hotkeys:status", conflict);
+  emit("overlay:layout", { ...DEFAULT_LAYOUT, layoutRevision: 1, hotkeyStatus: before });
+  assert.deepEqual(sides.map(s => s.sideHotkey.value), ["F9", "F9", "F9"]);
+  assert.deepEqual(requests, [{ refreshPermissions: true }]);
+  await settings.runHealthCheck();
+  assert.deepEqual(requests, [{ refreshPermissions: true }, { refreshPermissions: true }]);
+  assert.equal(app.hotkeyStatus.sideCombo, "F9");
+});
+
+test("a saved combo that the worker has not confirmed cannot claim success", async (t) => {
+  const active = binding(1, "F6");
+  const { load, setup } = fixture(t, {
+    get_hotkey_status: () => active,
+    save_overlay_layout: ({ config }) => ({ ...config, hotkeyStatus: active }),
+  });
+  const app = load("@/stores/app").useAppStore();
+  const settings = setup("@/windows/main/SettingsView.vue");
+  await app.bootstrap();
+  settings.toggleRecorder("side");
+  await settings.onRecorderKeydown("side", {
+    key: "F9", code: "F9", preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(app.hotkeyStatus.sideCombo, "F6");
+  assert.equal(settings.sideHint.value.tone, "warn");
+  assert.doesNotMatch(app.saveNotice, /已绑定/);
+});
+
+test("a timed-out OCR removal keeps the original key and reports the failed save", async (t) => {
+  const active = { ...binding(1, "F6"), ocrCombo: "F8", ocrBound: true };
+  const { load, setup } = fixture(t, {
+    get_overlay_layout: () => ({ ocrHotkey: "F8", hotkeyStatus: active }),
+    get_hotkey_status: () => active,
+    save_overlay_layout: () => { throw new Error("timeout"); },
+  });
+  const app = load("@/stores/app").useAppStore();
+  const settings = setup("@/windows/main/SettingsView.vue");
+  await app.bootstrap();
+  settings.toggleRecorder("ocr");
+  await settings.onRecorderKeydown("ocr", {
+    key: "Backspace", code: "Backspace", preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(app.layout.ocrHotkey, "F8");
+  assert.equal(app.hotkeyStatus.ocrCombo, "F8");
+  assert.equal(settings.ocrHint.value.tone, "error");
+  assert.equal(app.saveNoticeKind, "error");
+});
+
+test("a later layout save confirming the same hotkey clears the first write error", async (t) => {
+  const first = Promise.withResolvers();
+  let calls = 0;
+  const { load, setup } = fixture(t, {
+    get_hotkey_status: () => binding(1, "F6"),
+    save_overlay_layout({ config }) {
+      if (++calls === 1) return first.promise;
+      assert.equal(config.toggleSideHotkey, "F9");
+      return { ...config, hotkeyStatus: binding(2, "F9") };
+    },
+  });
+  const app = load("@/stores/app").useAppStore();
+  const settings = setup("@/windows/main/SettingsView.vue");
+  await app.bootstrap();
+  settings.toggleRecorder("side");
+  const changing = settings.onRecorderKeydown("side", {
+    key: "F9", code: "F9", preventDefault() {}, stopPropagation() {},
+  });
+  const opacity = app.saveLayout({ opacity: 0.75 });
+  first.reject(new Error("timeout"));
+  await changing;
+  assert.equal(await opacity, true);
+  assert.equal(app.hotkeyStatus.sideCombo, "F9");
+  assert.notEqual(settings.sideHint.value?.tone, "error");
+  assert.equal(app.saveNoticeKind, "success");
+});
+
+test("a slow hotkey stays pending until its final binding arrives", async (t) => {
+  const { load, setup, emit } = fixture(t, {
+    get_hotkey_status: () => binding(1, "F6"),
+    save_overlay_layout: ({ config }) => ({
+      ...config, hotkeyStatus: { ...binding(2, "F9"), pending: true, sideBound: false },
+    }),
+  });
+  const app = load("@/stores/app").useAppStore();
+  const settings = setup("@/windows/main/SettingsView.vue");
+  await app.bootstrap();
+  settings.toggleRecorder("side");
+  await settings.onRecorderKeydown("side", {
+    key: "F9", code: "F9", preventDefault() {}, stopPropagation() {},
+  });
+  assert.match(settings.sideHint.value.text, /待确认|确认中/);
+  assert.doesNotMatch(app.saveNotice ?? "", /已保存快捷键|已绑定/);
+  emit("hotkeys:status", binding(3, "F9", 1409));
+  await tick();
+  assert.match(settings.sideHint.value.text, /1409/);
+  emit("hotkeys:status", binding(4, "F9"));
+  await tick();
+  assert.notEqual(settings.sideHint.value?.tone, "error");
+});
+
+test("pending hotkeys allow independent saves and recover from a newer expired edit", async (t) => {
+  const pending = { ...binding(2, "F9"), pending: true, sideBound: false };
+  const { load, setup, emit } = fixture(t, {
+    get_hotkey_status: () => binding(1, "F6"),
+    save_overlay_layout({ config }) {
+      if (config.toggleSideHotkey === "F10") throw Error("queued command expired");
+      const hotkeyStatus = config.toggleSideHotkey === "F9" ? pending : binding(5, "F11");
+      return { ...config, hotkeyStatus };
+    },
+  });
+  const app = load("@/stores/app").useAppStore();
+  const settings = setup("@/windows/main/SettingsView.vue");
+  await app.bootstrap();
+  const key = async (combo) => {
+    settings.toggleRecorder("side");
+    await settings.onRecorderKeydown("side", {
+      key: combo, code: combo, preventDefault() {}, stopPropagation() {},
+    });
+  };
+  await key("F9");
+  assert.equal(await app.saveLayout({ opacity: 0.65 }), true);
+  assert.equal(app.hotkeyStatus.pending, true);
+  await key("F10");
+  assert.equal(app.layout.toggleSideHotkey, "F9");
+  assert.equal(app.layout.opacity, 0.65);
+  assert.equal(settings.sideHint.value.tone, "error");
+  emit("hotkeys:status", binding(3, "F9"));
+  assert.equal(app.hotkeyStatus.sideCombo, "F9");
+  assert.equal(app.hotkeyStatus.sideBound, true);
+  await key("F11");
+  emit("hotkeys:status", binding(3, "F9"));
+  assert.equal(app.layout.toggleSideHotkey, "F11");
+  assert.equal(app.hotkeyStatus.sideCombo, "F11");
+  assert.equal(settings.sideHint.value.tone, "ok");
+});
+
+test("permission scans follow client and game transitions, coalescing event bursts", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let scans = 0;
+  const { load, emit } = fixture(t, {
+    get_hotkey_status: ({ refreshPermissions }) => {
+      assert.equal(refreshPermissions, true);
+      return { ...binding(++scans, "F6"), riotElevated: scans >= 2 };
+    },
+    get_connection_snapshot: () => ({ connected: false, phase: "Disconnected", updatedAtMs: 1 }),
+  });
+  const app = load("@/stores/app").useAppStore();
+  await app.bootstrap();
+  t.mock.timers.tick(1000);
+  assert.equal(scans, 1);
+  emit("lcu:state", { connected: true, port: 1234, phase: "Lobby", updatedAtMs: 2 });
+  emit("lcu:state", { connected: true, port: 1234, phase: "ChampSelect", updatedAtMs: 3 });
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(scans, 2);
+  assert.equal(app.hotkeyStatus.riotElevated, true);
+  emit("lcu:state", { connected: true, port: 1234, phase: "InProgress", updatedAtMs: 4 });
+  emit("overlay:state", { gameWindowFound: true });
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(scans, 3);
+  emit("lcu:state", { connected: true, port: 1234, phase: "InProgress", updatedAtMs: 5 });
+  emit("overlay:state", { gameWindowFound: true });
+  t.mock.timers.tick(1000);
+  assert.equal(scans, 3);
+  emit("lcu:state", { connected: false, phase: "Disconnected", updatedAtMs: 6 });
+  emit("overlay:state", { gameWindowFound: false });
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(scans, 4);
+});
+
+test("an initially connected client needs only one startup permission scan", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let scans = 0;
+  const { load } = fixture(t, {
+    get_hotkey_status: () => binding(++scans, "F6"),
+    get_connection_snapshot: () => ({
+      connected: true, port: 1234, phase: "Lobby", updatedAtMs: 1,
+    }),
+  });
+  await load("@/stores/app").useAppStore().bootstrap();
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(scans, 1);
+});
+
+test("an in-flight health check coalesces process changes into one fresh scan", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const check = Promise.withResolvers();
+  let scans = 0;
+  const { load, emit } = fixture(t, {
+    get_hotkey_status: () => ++scans === 2 ? check.promise : binding(scans, "F6"),
+  });
+  const app = load("@/stores/app").useAppStore();
+  await app.bootstrap();
+  const health = app.refreshHotkeyStatus();
+  emit("lcu:state", { connected: true, phase: "InProgress", updatedAtMs: 100 });
+  emit("overlay:state", { gameWindowFound: true });
+  t.mock.timers.tick(1000);
+  assert.equal(scans, 2);
+  check.resolve(binding(2, "F6"));
+  await health;
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(scans, 3);
+});
+
+test("recording releases Alt+F4 to the system without saving it", async (t) => {
+  const { setup } = fixture(t);
+  const settings = setup("@/windows/main/SettingsView.vue");
+  for (const target of ["side", "ocr"]) {
+    settings.toggleRecorder(target);
+    settings.onRecorderKeydown(target, {
+      key: "F4", code: "F4", altKey: true,
+      preventDefault() { assert.fail("intercepted Alt+F4"); },
+      stopPropagation() { assert.fail("stopped Alt+F4"); },
+    });
+    assert.equal(settings.recordingTarget.value, null);
+  }
 });
 
 test("personal audit follows the signed-in account, ignoring selected match tabs and stale replies", async (t) => {
@@ -1200,4 +1496,75 @@ test("overlapping player batches invalidate stale lobby replies only for players
   store.selectPlayerTab("A");
   assert.equal(store.currentOverview.haidouMmr.estimatedScore, 2650);
   assert.deepEqual(reads, ["A", "B", "C", "A"]);
+});
+
+test("side hint follows the registered key and ignores previews, failed or stale bindings", async (t) => {
+  let status = { sideCombo: "F6", sideBound: true };
+  const { load, run, mount, emit } = fixture(t, {
+    get_overlay_layout: () => ({ toggleSideHotkey: "F6" }),
+    get_hotkey_status: (args) => {
+      assert.equal(args.refreshPermissions, false);
+      return status;
+    },
+  });
+  const layout = run(() => load("@/composables/useOverlayLayout").useOverlayLayout("draft"));
+  await mount();
+  assert.equal(layout.sideHotkey.value, "F6");
+  emit("overlay:preview", true);
+  assert.equal(layout.sideHotkey.value, "");
+  emit("overlay:preview", false);
+  status = { sideCombo: "F8", sideBound: false };
+  emit("overlay:layout", { toggleSideHotkey: "F8" });
+  await tick();
+  assert.equal(layout.sideHotkey.value, "");
+  status = { sideCombo: "F8", sideBound: true };
+  emit("overlay:layout", { toggleSideHotkey: "F8" });
+  await tick();
+  assert.equal(layout.sideHotkey.value, "F8");
+  emit("overlay:layout", { toggleSideHotkey: "F9" });
+  await tick();
+  assert.equal(layout.sideHotkey.value, "");
+  emit("overlay:layout", { toggleSideHotkey: "" });
+  await tick();
+  assert.equal(layout.sideHotkey.value, "");
+});
+
+test("a late startup snapshot or status cannot replace a newer hotkey", async (t) => {
+  const initial = Promise.withResolvers();
+  const previous = Promise.withResolvers();
+  let calls = 0;
+  const { load, run, mount, emit } = fixture(t, {
+    get_overlay_layout: () => initial.promise,
+    get_overlay_preview_active: () => false,
+    get_hotkey_status: () => ++calls === 1 ? previous.promise : { sideCombo: "Ctrl+F9", sideBound: true },
+  });
+  const state = run(() => load("@/composables/useOverlayLayout").useOverlayLayout("players"));
+  const ready = mount();
+  await tick();
+  emit("overlay:layout", { players: { enabled: false }, toggleSideHotkey: "F6" });
+  assert.equal(calls, 0);
+  emit("overlay:layout", { players: { enabled: true }, toggleSideHotkey: "F7" });
+  emit("overlay:layout", { players: { enabled: true }, toggleSideHotkey: "Ctrl+F9" });
+  emit("overlay:preview", true);
+  initial.resolve({ players: { enabled: false }, toggleSideHotkey: "F6" });
+  await ready;
+  previous.resolve({ sideCombo: "F7", sideBound: true });
+  await tick();
+  assert.equal(calls, 2);
+  assert.equal(state.sideHotkey.value, "");
+  emit("overlay:preview", false);
+  assert.equal(state.sideHotkey.value, "Ctrl+F9");
+  assert.equal(state.layout.value.players.enabled, true);
+});
+
+test("side hints do not request hotkey status in independent overlays", async (t) => {
+  let calls = 0;
+  const { load, run, mount, emit } = fixture(t, {
+    get_hotkey_status: () => { calls++; },
+  });
+  const state = run(() => load("@/composables/useOverlayLayout").useOverlayLayout());
+  await mount();
+  emit("overlay:layout", { toggleSideHotkey: "F7" });
+  assert.equal(calls, 0);
+  assert.equal(state.sideHotkey.value, "");
 });

@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "test": "node --test tests/frontend.test.cjs",
+    "test:window": "python -B -X utf8 tests/window_boot.py && python -B -X utf8 tests/window_chrome.py && cargo test --locked --manifest-path src-tauri/Cargo.toml --lib window_integration_tests:: -- --ignored --test-threads=1",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

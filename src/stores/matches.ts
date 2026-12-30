@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, markRaw, nextTick, onScopeDispose, ref, shallowRef, triggerRef } from "vue";
+import { computed, markRaw, nextTick, onScopeDispose, ref, shallowReactive, shallowRef, triggerRef } from "vue";
 import { safeInvoke, safeListen } from "@/lib/tauri";
 import { cachedIconUrl } from "@/lib/iconCache";
 import type {
@@ -19,6 +19,7 @@ import type {
 } from "@/types/ipc";
 
 export type DetailSubTab = "overview" | "table" | "events" | "builds" | "timeline";
+export const MAX_DISPLAY_MATCHES = 1000;
 
 // The Rust estimator includes both ends of its seven-day interval.
 export function scheduleLobbyExpiry(oldest: number, refresh: () => void) {
@@ -94,6 +95,20 @@ export const useMatchesStore = defineStore("matches", () => {
   const loadingKeys = ref<Record<string, boolean>>({});
   const loadingMoreKeys = ref<Record<string, boolean>>({});
   const errorKeys = ref<Record<string, string | null>>({});
+
+  // Notes belong to a player across modes and survive a history view remount.
+  type NoteDraft = { text: string; status: "editing" | "saving" | "error" };
+  const noteDrafts = shallowReactive(new Map<string, NoteDraft>());
+  const savedNotes = shallowReactive(new Map<string, string>());
+  const noteWrites = new Map<string, Promise<void>>();
+  const currentNote = computed(() => {
+    const puuid = activePuuid.value;
+    const draft = puuid ? noteDrafts.get(puuid) : undefined;
+    return {
+      text: draft?.text ?? (puuid && savedNotes.get(puuid)) ?? "",
+      error: draft?.status === "error",
+    };
+  });
 
   const timelines = shallowRef<Record<string, MatchTimelinePayload>>({});
   const timelineLoading = ref<Record<string, boolean>>({});
@@ -495,6 +510,7 @@ export const useMatchesStore = defineStore("matches", () => {
     const summary = summaries.get(puuid);
     if (summary) clearExpiry(summary);
     summaries.delete(puuid);
+    if (!noteDrafts.has(puuid)) savedNotes.delete(puuid);
     delete detailSubTabs.value[puuid];
     for (const queue of ALL_QUEUE_FILTERS) {
       const key = puuid + ":" + queue;
@@ -566,7 +582,7 @@ export const useMatchesStore = defineStore("matches", () => {
 
   // The KIWI window and personal LP each belong to a player, across all queues.
   type Lobby = PlayerMatchOverview["haidouMmr"];
-  type SummaryStamp = { lobbyRevision: number; rankRevision: number; historyRevision: number };
+  type SummaryStamp = { lobbyRevision: number; rankRevision: number; historyRevision: number; noteRevision: number };
   type PlayerSummary = SummaryStamp & {
     lobby?: Lobby;
     rank?: PlayerMatchOverview["rankedSummary"];
@@ -583,13 +599,13 @@ export const useMatchesStore = defineStore("matches", () => {
   function summaryStamp(puuid: string, cacheOnly = false): SummaryStamp {
     let state = summaries.get(puuid);
     if (!state) {
-      state = { lobbyRevision: 0, rankRevision: 0, historyRevision: 0, rankInvalidated: false, queued: false, reading: false };
+      state = { lobbyRevision: 0, rankRevision: 0, historyRevision: 0, noteRevision: 0, rankInvalidated: false, queued: false, reading: false };
       summaries.set(puuid, state);
     }
-    const { lobbyRevision, rankRevision, historyRevision } = state;
+    const { lobbyRevision, rankRevision, historyRevision, noteRevision } = state;
     // A cache read belongs to the latest *completed* history load. It must
     // never supersede a writer that was still in flight when the read began.
-    return { lobbyRevision, rankRevision, historyRevision: cacheOnly ? historyRevision : ++nextHistory };
+    return { lobbyRevision, rankRevision, noteRevision, historyRevision: cacheOnly ? historyRevision : ++nextHistory };
   }
 
   function clearExpiry(state: PlayerSummary) {
@@ -653,6 +669,9 @@ export const useMatchesStore = defineStore("matches", () => {
         state.rankRevision++;
       }
     }
+    // A sync started before a successful note write may still return the old note.
+    if (stamp.noteRevision === state.noteRevision) savedNotes.set(puuid, res.playerNote ?? "");
+    else res.playerNote = savedNotes.get(puuid) || null;
     overviews.value[key] = markRaw(res);
     publishSummary(puuid, state);
   }
@@ -753,7 +772,7 @@ export const useMatchesStore = defineStore("matches", () => {
     const cur = overviews.value[key];
     const batchSize = pages * 40;
     const currentStored = cur ? cur.totalStoredInQueue : 0;
-    const nextLimit = Math.min(1000, Math.max((displayLimits.value[key] ?? 200) + batchSize, currentStored + batchSize));
+    const nextLimit = Math.min(MAX_DISPLAY_MATCHES, Math.max((displayLimits.value[key] ?? 200) + batchSize, currentStored + batchSize));
     loadingMoreKeys.value[key] = true;
     errorKeys.value[key] = null;
     try {
@@ -906,19 +925,51 @@ export const useMatchesStore = defineStore("matches", () => {
     }
   }
 
-  async function savePlayerNote(puuid: string, note: string) {
-    await safeInvoke("save_player_note", { puuid, note });
-    let touched = false;
-    for (const key of Object.keys(overviews.value)) {
-      if (key.startsWith(puuid + ":")) {
-        overviews.value[key] = markRaw({
-          ...overviews.value[key],
-          playerNote: note.trim() ? note.trim() : null,
-        });
-        touched = true;
-      }
+  function editPlayerNote(puuid: string, text: string) {
+    noteDrafts.set(puuid, { text, status: "editing" });
+  }
+
+  async function savePlayerNote(puuid: string, text = noteDrafts.get(puuid)?.text) {
+    if (text === undefined) return false;
+    const draft = noteDrafts.get(puuid);
+    if (draft?.status === "saving" && draft.text === text) return false;
+    const note = text.trim();
+    const previous = noteWrites.get(puuid);
+    // Reverting to the saved value still needs a write behind a pending change.
+    if (!previous && note === (savedNotes.get(puuid) ?? "")) {
+      noteDrafts.delete(puuid);
+      return false;
     }
-    if (touched) triggerRef(overviews);
+
+    // Each edit replaces this object. Only this exact submission may clear it.
+    const submitted: NoteDraft = { text, status: "saving" };
+    noteDrafts.set(puuid, submitted);
+    const write = async () => {
+      await safeInvoke("save_player_note", { puuid, note });
+      const summary = summaries.get(puuid);
+      if (summary) summary.noteRevision++;
+      savedNotes.set(puuid, note);
+      for (const queue of ALL_QUEUE_FILTERS) {
+        const key = puuid + ":" + queue;
+        const current = overviews.value[key];
+        if (current) overviews.value[key] = markRaw({ ...current, playerNote: note || null });
+      }
+      triggerRef(overviews);
+    };
+    const pending = previous ? previous.then(write, write) : write();
+    noteWrites.set(puuid, pending);
+    try {
+      await pending;
+      if (noteDrafts.get(puuid) !== submitted) return false;
+      noteDrafts.delete(puuid);
+      if (!summaries.has(puuid)) savedNotes.delete(puuid);
+      return true;
+    } catch {
+      if (noteDrafts.get(puuid) === submitted) noteDrafts.set(puuid, { text, status: "error" });
+      return false;
+    } finally {
+      if (noteWrites.get(puuid) === pending) noteWrites.delete(puuid);
+    }
   }
 
   return {
@@ -962,6 +1013,8 @@ export const useMatchesStore = defineStore("matches", () => {
     collectMoreMatches,
     refreshCurrent,
     searchAndOpen,
+    currentNote,
+    editPlayerNote,
     savePlayerNote,
   };
 });

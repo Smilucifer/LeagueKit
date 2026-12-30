@@ -20,6 +20,10 @@ pub enum HotkeyAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HotkeyBindStatus {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub pending: bool,
     pub ocr_combo: String,
     pub ocr_bound: bool,
     pub ocr_error: u32,
@@ -34,6 +38,8 @@ pub struct HotkeyBindStatus {
 impl Default for HotkeyBindStatus {
     fn default() -> Self {
         Self {
+            revision: 0,
+            pending: false,
             ocr_combo: String::new(),
             ocr_bound: false,
             ocr_error: 0,
@@ -44,6 +50,15 @@ impl Default for HotkeyBindStatus {
             self_elevated: false,
             riot_elevated: false,
         }
+    }
+}
+
+impl HotkeyBindStatus {
+    fn replace_bindings(&mut self, mut next: Self) {
+        next.revision = self.revision + 1;
+        next.self_elevated = self.self_elevated;
+        next.riot_elevated = self.riot_elevated;
+        *self = next;
     }
 }
 
@@ -140,10 +155,10 @@ pub fn parse_hotkey_combo(raw: &str) -> Option<(u32, u32)> {
     Some((mods, vk))
 }
 
-/// Parse a hotkey combo for active global binding; rejects bare Esc so the game's Esc menu is never hooked.
+/// Keep the game's Esc menu and Windows' Alt+F4 available, even for old settings.
 pub fn parse_bindable_hotkey_combo(raw: &str) -> Option<(u32, u32)> {
     let (mods, vk) = parse_hotkey_combo(raw)?;
-    if vk == 0x1B && (mods & 0x0007) == 0 {
+    if matches!((mods & 0x0007, vk), (0, 0x1B) | (1, 0x73)) {
         return None;
     }
     Some((mods, vk))
@@ -321,7 +336,10 @@ mod platform {
     use super::*;
     use std::sync::mpsc as std_mpsc;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+    use tokio::sync::watch;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_GEN_FAILURE, HWND, LPARAM, LRESULT, WPARAM,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -343,11 +361,13 @@ mod platform {
     const ID_POLL_TIMER: usize = 0x51A0;
     const WM_APP_CMD: u32 = WM_APP + 0x42;
     const DEDUP_WINDOW: Duration = Duration::from_millis(250);
+    const WORKER_TIMEOUT: Duration = Duration::from_millis(800);
 
     enum WorkerCmd {
         Rebind {
             ocr: String,
             side: String,
+            deadline: Instant,
             reply: std_mpsc::SyncSender<HotkeyBindStatus>,
         },
         Shutdown,
@@ -500,7 +520,34 @@ mod platform {
     pub struct HotkeyManager {
         thread_id: u32,
         cmd_queue: Arc<Mutex<Vec<WorkerCmd>>>,
-        last_status: Arc<Mutex<HotkeyBindStatus>>,
+        last_status: watch::Sender<HotkeyBindStatus>,
+    }
+
+    fn pending_status(ocr: &str, side: &str) -> HotkeyBindStatus {
+        HotkeyBindStatus {
+            pending: true,
+            ocr_combo: ocr.to_owned(),
+            side_combo: side.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    // Claim the request atomically with the deadline check. A timeout sees
+    // either the previous keys (not started) or this exact pending request.
+    // Never retain the watch lock while calling Win32 or emitting events.
+    fn begin_rebind(
+        status: &watch::Sender<HotkeyBindStatus>,
+        deadline: Instant,
+        ocr: &str,
+        side: &str,
+    ) -> bool {
+        status.send_if_modified(|snapshot| {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            snapshot.replace_bindings(pending_status(ocr, side));
+            true
+        })
     }
 
     impl HotkeyManager {
@@ -510,13 +557,13 @@ mod platform {
             action_tx: mpsc::UnboundedSender<HotkeyAction>,
         ) -> Self {
             let cmd_queue: Arc<Mutex<Vec<WorkerCmd>>> = Arc::new(Mutex::new(Vec::new()));
-            let last_status = Arc::new(Mutex::new(HotkeyBindStatus::default()));
-            let (tid_tx, tid_rx) = std_mpsc::sync_channel::<u32>(1);
+            let last_status = watch::Sender::new(pending_status(&initial_ocr, &initial_side));
+            let (tid_tx, tid_rx) = std_mpsc::sync_channel::<u32>(0);
 
             let q_clone = Arc::clone(&cmd_queue);
-            let st_clone = Arc::clone(&last_status);
-            let ocr_init = initial_ocr.clone();
-            let side_init = initial_side.clone();
+            let st_clone = last_status.clone();
+            let ocr_init = initial_ocr;
+            let side_init = initial_side;
 
             let _ = std::thread::Builder::new()
                 .name("leaguekit-hotkeys".to_string())
@@ -528,7 +575,11 @@ mod platform {
                     );
                     let mut dummy: MSG = std::mem::zeroed();
                     PeekMessageW(&mut dummy, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                    let tid = GetCurrentThreadId();
+                    // The queue can accept commands now. The main window must
+                    // not wait for the initial native registration either.
+                    if tid_tx.send(GetCurrentThreadId()).is_err() {
+                        return;
+                    }
 
                     let (sink_hwnd, sink_cls, raw_input_active) = create_raw_input_sink_window();
                     let mut bound_ocr: Option<(u32, u32)> = None;
@@ -549,14 +600,10 @@ mod platform {
                         &mut bound_side,
                         raw_input_active,
                     );
-                    if let Ok(mut guard) = st_clone.lock() {
-                        *guard = init_status;
-                    }
+                    st_clone.send_modify(|status| status.replace_bindings(init_status));
 
                     // Engine 3: 70ms WM_TIMER + GetAsyncKeyState rising-edge detector (immune to DirectInput / ACE filtering)
                     let poll_timer_id = SetTimer(sink_hwnd, ID_POLL_TIMER, 70, None);
-
-                    let _ = tid_tx.send(tid);
 
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -667,7 +714,10 @@ mod platform {
                             let mut should_exit = false;
                             for cmd in pending {
                                 match cmd {
-                                    WorkerCmd::Rebind { ocr, side, reply } => {
+                                    WorkerCmd::Rebind { ocr, side, deadline, reply } => {
+                                        if !begin_rebind(&st_clone, deadline, &ocr, &side) {
+                                            continue;
+                                        }
                                         target_side = parse_bindable_hotkey_combo(&side);
                                         target_ocr = parse_bindable_hotkey_combo(&ocr);
                                         if target_ocr.is_some() && target_ocr == target_side {
@@ -682,10 +732,9 @@ mod platform {
                                             &mut bound_side,
                                             raw_input_active,
                                         );
-                                        if let Ok(mut guard) = st_clone.lock() {
-                                            *guard = st.clone();
-                                        }
-                                        let _ = reply.send(st);
+                                        st_clone.send_modify(|status| status.replace_bindings(st));
+                                        let confirmed = st_clone.borrow().clone();
+                                        let _ = reply.send(confirmed);
                                     }
                                     WorkerCmd::Shutdown => {
                                         should_exit = true;
@@ -715,7 +764,18 @@ mod platform {
                     }
                 });
 
-            let thread_id = tid_rx.recv().unwrap_or(0);
+            let thread_id = tid_rx.recv_timeout(WORKER_TIMEOUT).unwrap_or(0);
+            if thread_id == 0 {
+                last_status.send_modify(|status| {
+                    status.pending = false;
+                    if !status.side_combo.is_empty() {
+                        status.side_error = ERROR_GEN_FAILURE;
+                    }
+                    if !status.ocr_combo.is_empty() {
+                        status.ocr_error = ERROR_GEN_FAILURE;
+                    }
+                });
+            }
             Self {
                 thread_id,
                 cmd_queue,
@@ -736,28 +796,56 @@ mod platform {
         }
 
         pub fn rebind(&self, ocr_combo: &str, side_combo: &str) -> HotkeyBindStatus {
-            if self.thread_id == 0 {
-                return self.status();
+            let current = self.status();
+            if self.thread_id == 0
+                || (current.ocr_combo == ocr_combo
+                    && current.side_combo == side_combo
+                    && (current.pending
+                        || ((ocr_combo.is_empty() || current.ocr_bound)
+                            && (side_combo.is_empty() || current.side_bound))))
+            {
+                return current;
             }
             let (tx, rx) = std_mpsc::sync_channel(1);
             self.push_cmd(WorkerCmd::Rebind {
                 ocr: ocr_combo.to_string(),
                 side: side_combo.to_string(),
+                deadline: Instant::now() + WORKER_TIMEOUT,
                 reply: tx,
             });
-            rx.recv_timeout(Duration::from_millis(800))
-                .unwrap_or_else(|_| self.status())
+            self.wait_for_rebind(rx, WORKER_TIMEOUT)
+        }
+
+        fn wait_for_rebind(
+            &self,
+            rx: std_mpsc::Receiver<HotkeyBindStatus>,
+            timeout: Duration,
+        ) -> HotkeyBindStatus {
+            rx.recv_timeout(timeout).unwrap_or_else(|_| self.status())
         }
 
         pub fn status(&self) -> HotkeyBindStatus {
-            let mut st = self
-                .last_status
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            st.self_elevated = is_current_process_elevated();
-            st.riot_elevated = is_riot_process_elevated();
-            st
+            self.last_status.borrow().clone()
+        }
+
+        pub fn subscribe(&self) -> watch::Receiver<HotkeyBindStatus> {
+            self.last_status.subscribe()
+        }
+
+        pub fn refresh_permissions(&self) -> HotkeyBindStatus {
+            // Merge into the latest binding after the scan, outside the slow path.
+            let self_elevated = is_current_process_elevated();
+            let riot_elevated = is_riot_process_elevated();
+            self.last_status.send_if_modified(|status| {
+                if (status.self_elevated, status.riot_elevated) == (self_elevated, riot_elevated) {
+                    return false;
+                }
+                status.self_elevated = self_elevated;
+                status.riot_elevated = riot_elevated;
+                status.revision += 1;
+                true
+            });
+            self.status()
         }
 
         pub fn shutdown(&self) {
@@ -821,8 +909,50 @@ mod platform {
             side_bound,
             side_error,
             raw_input_active,
-            self_elevated: is_current_process_elevated(),
-            riot_elevated: is_riot_process_elevated(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn timeout_reads_pending_without_waiting_for_win32_and_late_result_is_published() {
+            let manager = HotkeyManager {
+                thread_id: unsafe { GetCurrentThreadId() },
+                cmd_queue: Default::default(),
+                last_status: watch::Sender::new(HotkeyBindStatus::default()),
+            };
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut updates = manager.subscribe();
+            assert!(begin_rebind(&manager.last_status, deadline, "", "F9"));
+            let (_tx, rx) = std_mpsc::sync_channel(1);
+            let waiting = manager.wait_for_rebind(rx, Duration::ZERO);
+            assert_eq!(waiting.side_combo, "F9");
+            assert!(waiting.pending && !waiting.side_bound);
+            assert_eq!(*updates.borrow_and_update(), waiting);
+            assert_eq!(manager.rebind("", "F9"), waiting);
+            assert!(manager.cmd_queue.lock().unwrap().is_empty());
+            manager.last_status.send_modify(|current| {
+                current.replace_bindings(HotkeyBindStatus {
+                    side_combo: "F9".into(),
+                    side_bound: true,
+                    ..Default::default()
+                });
+            });
+            assert!(updates.has_changed().unwrap());
+            let finished = updates.borrow_and_update().clone();
+            assert!(finished.revision > waiting.revision);
+            assert!(finished.side_bound && !finished.pending);
+            assert_eq!(finished.side_combo, "F9");
+        }
+
+        #[test]
+        fn an_expired_request_does_not_override_an_earlier_pending_registration() {
+            let state = watch::Sender::new(pending_status("", "F9"));
+            assert!(!begin_rebind(&state, Instant::now(), "", "F10"));
+            assert_eq!(*state.borrow(), pending_status("", "F9"));
         }
     }
 }
@@ -843,6 +973,8 @@ mod platform {
         ) -> Self {
             Self {
                 status: Mutex::new(HotkeyBindStatus {
+                    revision: 1,
+                    pending: false,
                     ocr_combo: initial_ocr,
                     ocr_bound: false,
                     ocr_error: 0,
@@ -857,25 +989,22 @@ mod platform {
         }
 
         pub fn rebind(&self, ocr_combo: &str, side_combo: &str) -> HotkeyBindStatus {
-            let st = HotkeyBindStatus {
-                ocr_combo: ocr_combo.to_string(),
-                ocr_bound: false,
-                ocr_error: 0,
-                side_combo: side_combo.to_string(),
-                side_bound: false,
-                side_error: 0,
-                raw_input_active: false,
-                self_elevated: false,
-                riot_elevated: false,
+            let Ok(mut status) = self.status.lock() else {
+                return HotkeyBindStatus::default();
             };
-            if let Ok(mut g) = self.status.lock() {
-                *g = st.clone();
-            }
-            st
+            status.replace_bindings(HotkeyBindStatus {
+                ocr_combo: ocr_combo.to_string(),
+                side_combo: side_combo.to_string(),
+                ..Default::default()
+            });
+            status.clone()
         }
 
         pub fn status(&self) -> HotkeyBindStatus {
             self.status.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+        pub fn refresh_permissions(&self) -> HotkeyBindStatus {
+            self.status()
         }
         pub fn shutdown(&self) {}
     }
@@ -886,6 +1015,27 @@ pub use platform::HotkeyManager;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_bindings_retains_diagnostics_and_advances_the_ipc_revision() {
+        let mut status = HotkeyBindStatus {
+            self_elevated: true,
+            riot_elevated: true,
+            ..Default::default()
+        };
+        let before = serde_json::to_value(&status).unwrap();
+        status.replace_bindings(HotkeyBindStatus {
+            side_combo: "F9".into(),
+            side_bound: true,
+            ..Default::default()
+        });
+        let after = serde_json::to_value(&status).unwrap();
+        assert_eq!(after["sideCombo"], "F9");
+        assert_eq!(after["sideBound"], true);
+        assert_eq!(after["selfElevated"], true);
+        assert_eq!(after["riotElevated"], true);
+        assert!(after["revision"].as_u64() > before["revision"].as_u64());
+    }
 
     #[test]
     fn parses_standard_and_modifier_hotkeys() {
@@ -902,6 +1052,8 @@ mod tests {
         assert_eq!(parse_hotkey_combo("InvalidKey"), None);
         // Bindable parser rejects bare Esc and empty string, but allows modifier+Esc if ever desired
         assert_eq!(parse_bindable_hotkey_combo("Esc"), None);
+        assert_eq!(parse_bindable_hotkey_combo("Alt+F4"), None);
+        assert!(parse_bindable_hotkey_combo("Ctrl+Alt+F4").is_some());
         assert_eq!(parse_bindable_hotkey_combo(""), None);
         assert_eq!(parse_bindable_hotkey_combo("F6"), Some((0x4000, 0x75)));
         assert_eq!(parse_bindable_hotkey_combo("Alt+["), Some((0x4001, 0xDB)));

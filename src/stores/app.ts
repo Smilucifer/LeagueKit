@@ -9,6 +9,7 @@ import type {
   HotkeyBindStatus,
   OcrEngineStatus,
   OverlayLayoutConfig,
+  OverlayLayoutSnapshot,
   OverlayStateEvent,
   TacticalRuleGroupMeta,
   UpdateCheckResult,
@@ -101,6 +102,26 @@ export const DEFAULT_LAYOUT: OverlayLayoutConfig = {
   draft: { x: 0.0, y: 0.0, w: 1.0, h: 1.0, enabled: true },
 };
 
+// A binding may arrive in a layout reply, a broadcast or a diagnostics query.
+// Older runtimes omit the revision, so also invalidate in-flight reads locally.
+export function useHotkeyStatus() {
+  const hotkeyStatus = ref<HotkeyBindStatus | null>(null);
+  let readVersion = 0;
+  function accept(status: HotkeyBindStatus) {
+    const current = hotkeyStatus.value?.revision;
+    if (current != null && (status.revision == null || status.revision < current)) return;
+    readVersion++;
+    hotkeyStatus.value = status;
+  }
+  async function refresh(refreshPermissions = true) {
+    const version = ++readVersion;
+    const status = await safeInvoke<HotkeyBindStatus>("get_hotkey_status", { refreshPermissions });
+    if (status && (status.revision != null || version === readVersion)) accept(status);
+    return hotkeyStatus.value;
+  }
+  return { hotkeyStatus, accept, refresh };
+}
+
 export const useAppStore = defineStore("app", () => {
   const inTauri = ref(isTauriRuntime());
   const appVersion = pkg.version;
@@ -122,7 +143,7 @@ export const useAppStore = defineStore("app", () => {
   });
   const refreshingConnection = ref(false);
 
-  const hotkeyStatus = ref<HotkeyBindStatus | null>(null);
+  const { hotkeyStatus, accept: applyHotkeyStatus, refresh: queryHotkeyStatus } = useHotkeyStatus();
   const ocrEngineStatus = ref<OcrEngineStatus | null>(null);
   const tacticalRuleCatalog = ref<TacticalRuleGroupMeta[]>(FALLBACK_TACTICAL_RULE_CATALOG);
   const updateInfo = ref<UpdateCheckResult | null>(null);
@@ -139,6 +160,7 @@ export const useAppStore = defineStore("app", () => {
   const layout = ref<OverlayLayoutConfig>(cloneLayout(DEFAULT_LAYOUT));
   let confirmedLayout = cloneLayout(DEFAULT_LAYOUT);
   let layoutRevision = 0;
+  const savedLayoutRevision = ref(0);
   let pendingWrite: Promise<boolean> | null = null;
   // Include direct edits from the opacity slider, even before its debounce expires.
   watch(layout, () => { layoutRevision++; }, { deep: true, flush: "sync" });
@@ -159,9 +181,51 @@ export const useAppStore = defineStore("app", () => {
   let mainMounted = false;
   let frontendReadySent = false;
 
-  function applyConnectionSnapshot(snap: ConnectionSnapshot | null | undefined): boolean {
+  // Only the main window watches the process lifecycle. LCU and overlay events
+  // often arrive together, so coalesce them into one permission check.
+  let permissionTimer: ReturnType<typeof setTimeout> | null = null;
+  let permissionQuery: ReturnType<typeof queryHotkeyStatus> | null = null;
+  let recheckPermissions = false;
+  function refreshHotkeyStatus() {
+    if (permissionQuery) return permissionQuery;
+    if (permissionTimer !== null) clearTimeout(permissionTimer);
+    permissionTimer = null;
+    permissionQuery = queryHotkeyStatus().finally(() => {
+      permissionQuery = null;
+      if (recheckPermissions) {
+        recheckPermissions = false;
+        schedulePermissionCheck();
+      }
+    });
+    return permissionQuery;
+  }
+  function schedulePermissionCheck() {
+    if (!inTauri.value || permissionTimer !== null) return;
+    if (permissionQuery) {
+      recheckPermissions = true;
+      return;
+    }
+    permissionTimer = setTimeout(() => {
+      permissionTimer = null;
+      void refreshHotkeyStatus().catch((e) => {
+        console.warn("[app] Permission refresh failed", e);
+      });
+    }, 350);
+  }
+  onScopeDispose(() => {
+    recheckPermissions = false;
+    if (permissionTimer !== null) clearTimeout(permissionTimer);
+  });
+
+  function applyConnectionSnapshot(snap: ConnectionSnapshot | null | undefined, checkPermission = true): boolean {
     if (!snap) return false;
     if (snap.updatedAtMs < connection.value.updatedAtMs) return false;
+    const previous = connection.value;
+    if (checkPermission && (snap.connected !== previous.connected ||
+        (snap.connected && snap.port !== previous.port) ||
+        (snap.phase === "InProgress") !== (previous.phase === "InProgress"))) {
+      schedulePermissionCheck();
+    }
     connection.value = snap;
     return true;
   }
@@ -213,16 +277,11 @@ export const useAppStore = defineStore("app", () => {
     }
     try {
       const snap = await safeInvoke<ConnectionSnapshot>("get_connection_snapshot", { force: false });
-      applyConnectionSnapshot(snap);
+      // The initial snapshot and the startup permission check run together.
+      applyConnectionSnapshot(snap, bootstrapDone);
     } catch (e) {
       console.warn("[app] refreshConnection failed:", e);
     }
-  }
-
-  async function refreshHotkeyStatus(): Promise<HotkeyBindStatus | null> {
-    const status = await safeInvoke<HotkeyBindStatus>("get_hotkey_status");
-    if (status) hotkeyStatus.value = status;
-    return status;
   }
 
   async function checkWindowMode() {
@@ -242,10 +301,15 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function confirmLayout({ hotkeyStatus, layoutRevision: _, ...cfg }: OverlayLayoutSnapshot) {
+    confirmedLayout = { ...DEFAULT_LAYOUT, ...cfg };
+    if (hotkeyStatus) applyHotkeyStatus(hotkeyStatus);
+  }
+
   async function loadLayout() {
-    const cfg = await safeInvoke<OverlayLayoutConfig>("get_overlay_layout");
+    const cfg = await safeInvoke<OverlayLayoutSnapshot>("get_overlay_layout");
     if (cfg && layoutRevision === 0) {
-      confirmedLayout = { ...DEFAULT_LAYOUT, ...cfg };
+      confirmLayout(cfg);
       layout.value = cloneLayout(confirmedLayout);
     }
   }
@@ -275,16 +339,23 @@ export const useAppStore = defineStore("app", () => {
     const revision = layoutRevision;
     const persist = async () => {
       try {
-        const saved = inTauri.value
-          ? await safeInvoke<OverlayLayoutConfig>("save_overlay_layout", { config })
+        const saved: OverlayLayoutSnapshot | null = inTauri.value
+          ? await safeInvoke<OverlayLayoutSnapshot>("save_overlay_layout", { config })
           : config;
         if (!saved) throw new Error("未能写入本地配置");
-        confirmedLayout = { ...DEFAULT_LAYOUT, ...saved };
+        confirmLayout(saved);
+        savedLayoutRevision.value = revision;
         if (revision === layoutRevision) {
           layout.value = cloneLayout(confirmedLayout);
-          flashNotice(noticeText, 2200, "success");
+          if (saved.hotkeyStatus?.pending &&
+              (changes.ocrHotkey != null || changes.toggleSideHotkey != null)) {
+            // The settings view shows an explicit pending state until the
+            // native result arrives. Do not leave a green hotkey toast here.
+            saveNotice.value = null;
+          } else {
+            flashNotice(noticeText, 2200, "success");
+          }
         }
-        if (inTauri.value) void refreshHotkeyStatus().catch(console.warn);
         return true;
       } catch (e) {
         if (revision === layoutRevision) {
@@ -403,11 +474,12 @@ export const useAppStore = defineStore("app", () => {
           applyConnectionSnapshot(payload);
         }),
         safeListen<OverlayStateEvent>("overlay:state", (payload) => {
+          if (!!payload.gameWindowFound !== !!overlayState.value.gameWindowFound) {
+            schedulePermissionCheck();
+          }
           overlayState.value = payload;
         }),
-        safeListen<HotkeyBindStatus>("hotkeys:status", (payload) => {
-          hotkeyStatus.value = payload;
-        }),
+        safeListen<HotkeyBindStatus>("hotkeys:status", applyHotkeyStatus),
         safeListen<OcrEngineStatus>("ocr:engine-status", (payload) => {
           ocrEngineStatus.value = payload;
         }),
@@ -453,6 +525,7 @@ export const useAppStore = defineStore("app", () => {
     connection,
     refreshingConnection,
     hotkeyStatus,
+    savedLayoutRevision,
     ocrEngineStatus,
     tacticalRuleCatalog,
     updateInfo,
@@ -466,6 +539,7 @@ export const useAppStore = defineStore("app", () => {
     overlayState,
     saveNotice,
     saveNoticeKind,
+    flashNotice,
     bootstrap,
     markMainMounted,
     refreshConnection,

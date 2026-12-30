@@ -206,10 +206,12 @@ pub async fn save_player_note(
     puuid: String,
     note: String,
 ) -> Result<(), String> {
-    state
-        .0
-        .storage
-        .set_player_note(&puuid, &note, lcu::now_ms() as i64)
+    static NOTES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let storage = Arc::clone(&state.0.storage);
+    super::system::ordered_write(&NOTES, move || {
+        storage.set_player_note(&puuid, &note, lcu::now_ms() as i64)
+    })
+    .await
 }
 
 #[tauri::command]

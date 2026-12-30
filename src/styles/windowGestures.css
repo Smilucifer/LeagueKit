@@ -1,0 +1,10 @@
+/* WebView2 hit-tests these rectangles before dispatching DOM events. */
+html[data-native-drag] [data-window-drag="deep"] {
+  app-region: drag;
+}
+
+html[data-native-drag] [data-window-drag="deep"] :is(
+  [data-window-drag="false"], button, a, input, select, textarea, form, [role="button"], [contenteditable]
+) {
+  app-region: no-drag;
+}

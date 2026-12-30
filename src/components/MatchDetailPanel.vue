@@ -269,7 +269,7 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
           {{ tab.label }}
         </button>
       </div>
-      <div class="font-tech whitespace-nowrap text-[11px] text-[#a99e8e]">
+      <div class="font-tech whitespace-nowrap text-[12px] text-[#a99e8e]">
         Game #{{ match.gameId }} · 点击玩家名新开标签
       </div>
     </div>
@@ -304,16 +304,16 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
             </span>
             <span class="font-tech text-[#f0d9a0]">{{ fmtK(teamStats(teamId).gold) }}</span>
           </div>
-          <div class="w-[92px] shrink-0 whitespace-nowrap text-center text-[11.5px] text-[#a99e8e]">KDA</div>
-          <div v-if="isKiwi" class="w-[96px] shrink-0 whitespace-nowrap text-center text-[11.5px] text-[#a99e8e]">
+          <div class="w-[92px] shrink-0 whitespace-nowrap text-center text-[12px] text-[#a99e8e]">KDA / 参团率</div>
+          <div v-if="isKiwi" class="w-[96px] shrink-0 whitespace-nowrap text-center text-[12px] text-[#a99e8e]">
             海克斯强化
           </div>
-          <div class="w-[124px] shrink-0 whitespace-nowrap text-center text-[11.5px] text-[#a99e8e]">
+          <div class="w-[124px] shrink-0 whitespace-nowrap text-center text-[12px] text-[#a99e8e]">
             伤害 / 承伤
           </div>
-          <div class="w-[60px] shrink-0 whitespace-nowrap text-right text-[11.5px] text-[#a99e8e]">经济</div>
-          <div class="w-[168px] shrink-0 whitespace-nowrap text-center text-[11.5px] text-[#a99e8e]">装备</div>
-          <div class="w-[46px] shrink-0 whitespace-nowrap text-right text-[11.5px] text-[#a99e8e]">评分</div>
+          <div class="w-[60px] shrink-0 whitespace-nowrap text-right text-[12px] text-[#a99e8e]">经济</div>
+          <div class="w-[168px] shrink-0 whitespace-nowrap text-center text-[12px] text-[#a99e8e]">装备</div>
+          <div class="w-[46px] shrink-0 whitespace-nowrap text-right text-[12px] text-[#a99e8e]">评分</div>
         </div>
 
         <!-- Compact 5 Player Rows (Strict Fixed Column Widths) -->
@@ -343,7 +343,7 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
                 />
                 <div v-else class="h-7 w-7 border border-[#9a7b42]/30 bg-[#191613]" />
                 <span
-                  class="font-tech absolute -bottom-0.5 -right-0.5 border border-[#9a7b42]/50 bg-[#0b0a09] px-1 text-[9px] font-bold leading-tight text-[#f5efe6]"
+                  class="font-tech absolute -bottom-0.5 -right-0.5 border border-[#9a7b42]/50 bg-[#0b0a09] px-1 text-[12px] font-bold leading-tight text-[#f5efe6]"
                 >
                   {{ p.champLevel }}
                 </span>
@@ -369,13 +369,13 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
               <button
                 type="button"
                 :disabled="!p.puuid"
-                class="min-w-0 flex-1 cursor-pointer truncate text-left text-[12px] transition-colors duration-100 hover:text-[#f0d9a0] hover:underline disabled:cursor-default disabled:hover:no-underline"
+                class="min-w-0 flex-1 cursor-pointer truncate text-left text-[13px] transition-colors duration-100 hover:text-[#f0d9a0] hover:underline disabled:cursor-default disabled:hover:no-underline"
                 :class="p.puuid === activePuuid ? 'font-bold text-[#f0d9a0]' : 'font-medium text-[#f5efe6]'"
                 :title="p.gameName + (p.tagLine ? '#' + p.tagLine : '')"
+                :aria-label="p.gameName + (p.tagLine ? '#' + p.tagLine : '') + ' 的战绩'"
                 @click="p.puuid && matchesStore.openPlayerTab(p)"
               >
                 {{ p.gameName || "未知玩家" }}
-                <span v-if="p.tagLine" class="text-[11px] font-normal text-[#a99e8e]">#{{ p.tagLine }}</span>
               </button>
             </div>
 
@@ -383,9 +383,11 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
             <div class="font-tech w-[92px] shrink-0 text-center leading-tight">
               <div class="whitespace-nowrap text-[12px] font-semibold text-[#f5efe6]">
                 {{ p.kills }}/<span class="text-[#d9778a]">{{ p.deaths }}</span>/{{ p.assists }}
-                <span class="text-[11px] font-normal text-[#a99e8e]">({{ kpPct(p) }}%)</span>
               </div>
-              <div class="text-[11px] text-[#a99e8e]">{{ kdaRatio(p) }} KDA</div>
+              <div class="flex justify-center gap-2 text-[12px] text-[#a99e8e]">
+                <span title="KDA">{{ kdaRatio(p) }}</span>
+                <span title="参团率">{{ kpPct(p) }}%</span>
+              </div>
             </div>
 
             <!-- KIWI Augments (STRICT Fixed 96px 4-Slot Sharp 1px Grid) -->
@@ -413,7 +415,7 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
             <!-- Side-by-Side Damage Dealt & Taken Bars (Preserved 124px Dual Progress Bars) -->
             <div class="grid w-[124px] shrink-0 grid-cols-2 gap-1.5">
               <div class="flex flex-col gap-0.5" :title="'对英雄伤害：' + fmtNum(p.damageToChampions)">
-                <div class="font-tech text-center text-[11px] font-medium text-[#f5efe6]">
+                <div class="font-tech text-center text-[12px] font-medium text-[#f5efe6]">
                   {{ fmtNum(p.damageToChampions) }}
                 </div>
                 <div class="h-1.5 w-full overflow-hidden bg-[#221e19]">
@@ -429,7 +431,7 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
                 </div>
               </div>
               <div class="flex flex-col gap-0.5" :title="'承受伤害：' + fmtNum(p.damageTaken)">
-                <div class="font-tech text-center text-[11px] text-[#a99e8e]">
+                <div class="font-tech text-center text-[12px] text-[#a99e8e]">
                   {{ fmtNum(p.damageTaken) }}
                 </div>
                 <div class="h-1.5 w-full overflow-hidden bg-[#221e19]">
@@ -448,8 +450,8 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
 
             <!-- Gold + Gold/min (Fixed 60px) -->
             <div class="font-tech w-[60px] shrink-0 text-right leading-tight">
-              <div class="text-[11.5px] font-medium text-[#f0d9a0]">{{ fmtK(p.goldEarned) }}</div>
-              <div class="text-[10.5px] text-[#a99e8e]">{{ (p.goldEarned / durMins).toFixed(0) }}/分</div>
+              <div class="text-[12px] font-medium text-[#f0d9a0]">{{ fmtK(p.goldEarned) }}</div>
+              <div class="text-[12px] text-[#a99e8e]">{{ (p.goldEarned / durMins).toFixed(0) }}/分</div>
             </div>
 
             <!-- 6 Items + Gilded Square Trinket Inline (Fixed 168px) -->
@@ -494,13 +496,13 @@ const goldGradId = computed(() => "lkGoldGrad-" + props.match.gameId);
               </div>
               <span
                 v-if="p.score?.isMvp"
-                class="font-tech mt-0.5 bg-[#d8b46a] px-1 text-[9.5px] font-bold leading-[14px] text-[#0b0a09]"
+                class="font-tech mt-0.5 bg-[#d8b46a] px-1 text-[12px] font-bold leading-[14px] text-[#0b0a09]"
               >
                 MVP
               </span>
               <span
                 v-else-if="p.score?.isSvp"
-                class="font-tech mt-0.5 bg-[#c084fc] px-1 text-[9.5px] font-bold leading-[14px] text-[#0b0a09]"
+                class="font-tech mt-0.5 bg-[#c084fc] px-1 text-[12px] font-bold leading-[14px] text-[#0b0a09]"
               >
                 SVP
               </span>

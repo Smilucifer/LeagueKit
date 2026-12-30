@@ -242,17 +242,6 @@ pub(super) fn spawn_tray_window_mode_advisory(app: AppHandle, install_dir: Optio
             return;
         };
         let _ = app.emit_to("main", "window-mode:update", &check);
-        if let Some(tray) = app.tray_by_id("leaguekit-tray") {
-            let tip = if check.found && !check.overlay_compatible {
-                concat!(
-                    "LeagueKit v",
-                    env!("CARGO_PKG_VERSION"),
-                    " · 警告：游戏为全屏独占，请切无边框以显示悬浮窗"
-                )
-            } else {
-                concat!("LeagueKit v", env!("CARGO_PKG_VERSION"))
-            };
-            let _ = tray.set_tooltip(Some(tip));
-        }
+        crate::tray::update_warning(&app, check.found && !check.overlay_compatible);
     });
 }

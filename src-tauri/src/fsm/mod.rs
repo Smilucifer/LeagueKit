@@ -11,7 +11,7 @@ use crate::lcu::matches::SgpTagCursor;
 use crate::lcu::ws::{self, LcuWsEvent};
 use crate::lcu::{self, ConnectionSnapshot, GameflowPhase, LcuCredentials};
 use crate::ocr::{self, OcrAugmentResultEvent};
-use crate::overlay::hotkeys::{HotkeyAction, HotkeyManager};
+use crate::overlay::hotkeys::{HotkeyAction, HotkeyBindStatus, HotkeyManager};
 use crate::overlay::{self, OverlayLayoutConfig, ScreenRect};
 use crate::sources::aramkit::BigDataStageSnapshot;
 use crate::sources::ddragon::DDragonCatalog;
@@ -27,6 +27,30 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
+
+// Keep the existing top-level layout fields for older webviews and leave
+// transient binding/ordering data out of overlay_layout.json.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayLayoutSnapshot {
+    #[serde(flatten)]
+    pub config: OverlayLayoutConfig,
+    pub layout_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hotkey_status: Option<HotkeyBindStatus>,
+}
+
+impl OverlayLayoutSnapshot {
+    pub fn new(config: OverlayLayoutConfig, hotkey_status: Option<HotkeyBindStatus>) -> Self {
+        // Preview and restore can both be published for one saved layout.
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        Self {
+            config,
+            layout_revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed),
+            hotkey_status,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,6 +274,15 @@ impl AppRuntimeState {
 
     pub fn bump_layout_version(&self) {
         self.layout_version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn layout_snapshot(&self, config: OverlayLayoutConfig) -> OverlayLayoutSnapshot {
+        OverlayLayoutSnapshot::new(config, Some(self.hotkeys.status()))
+    }
+
+    pub async fn saved_layout_snapshot(&self) -> OverlayLayoutSnapshot {
+        let config = self.layout.read().await;
+        self.layout_snapshot(config.clone())
     }
 
     pub fn bump_catalog_version(&self) {
@@ -1565,7 +1598,7 @@ pub async fn cancel_preview_and_hide_all(app: &AppHandle, state: &AppRuntimeStat
     state.bump_layout_version();
     overlay::hide_all_overlays(app);
     // Restore saved layout to all overlay webviews in case unsaved preview config was broadcasted
-    let saved_cfg = state.layout.read().await.clone();
+    let saved_cfg = state.saved_layout_snapshot().await;
     let _ = app.emit("overlay:layout", &saved_cfg);
     emit_ocr_clear_targeted(app);
     let phase = state.connection.read().await.phase.clone();
@@ -1630,6 +1663,22 @@ pub fn spawn_fsm_loop(
     mut hotkey_rx: mpsc::UnboundedReceiver<HotkeyAction>,
     mut refresh_rx: mpsc::UnboundedReceiver<oneshot::Sender<ConnectionSnapshot>>,
 ) {
+    // Registration can finish after the initial snapshot or the bounded save
+    // reply. Broadcast the latest outcome independently of LCU polling.
+    #[cfg(windows)]
+    {
+        let mut updates = state.hotkeys.subscribe();
+        updates.mark_changed();
+        let events = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let status = updates.borrow_and_update().clone();
+                if !status.pending {
+                    let _ = events.emit("hotkeys:status", status);
+                }
+            }
+        });
+    }
     tauri::async_runtime::spawn(async move {
         let http = state.lcu_http.clone();
 
@@ -1910,7 +1959,7 @@ pub fn spawn_fsm_loop(
                 emit_ocr_clear_targeted(&app);
                 overlay::hide_all_overlays(&app);
                 // Re-broadcast persisted layout so unsaved preview opacity/coords never stick
-                let saved_cfg = state.layout.read().await.clone();
+                let saved_cfg = state.saved_layout_snapshot().await;
                 let _ = app.emit("overlay:layout", &saved_cfg);
                 tracker.invalidate();
             }

@@ -26,7 +26,6 @@ import type {
   RanksReadyEvent,
   AnnualSyncProgressEvent,
 } from "@/types/ipc";
-import "@/styles/annualReport.css";
 
 const props = defineProps<{
   puuid: string;
@@ -623,10 +622,11 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="fixed inset-0 z-50 flex flex-col bg-[#0d0e12]/95 text-white backdrop-blur-sm"
+    class="fixed inset-x-0 bottom-0 top-[46px] z-50 flex flex-col bg-[#0d0e12]/95 text-white backdrop-blur-sm"
   >
-    <!-- Top Chrome Bar -->
+    <!-- Report actions remain separate from the native window controls. -->
     <header
+      data-window-drag="deep"
       class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] bg-[#141418] px-4 py-2.5"
     >
       <div class="flex items-center gap-2.5">

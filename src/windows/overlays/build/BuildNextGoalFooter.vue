@@ -14,33 +14,26 @@ const formattedCurrentGold = computed(() =>
 </script>
 
 <template>
-  <!-- 4. Footer: Live Next Item Goal + Tabular Gold (isolated reactive boundary) -->
   <div
-    class="flex shrink-0 items-center justify-between gap-2 border-t border-white/[0.09] pt-1 text-[10.5px] leading-none"
+    v-if="nextGoal || connected"
+    class="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 pb-1.5 text-[13px] leading-tight"
   >
     <div v-if="nextGoal" class="flex min-w-0 flex-1 items-center gap-1.5">
       <img
         v-if="nextGoal.iconUrl || itemIcon(nextGoal.itemId)"
         :src="nextGoal.iconUrl || itemIcon(nextGoal.itemId)"
-        :alt="nextGoal.itemName"
+        alt=""
         decoding="async"
-        width="16"
-        height="16"
-        class="h-4 w-4 shrink-0 rounded border object-cover"
-        :class="nextGoal.goldDeficit <= 0 ? 'border-[#34d399]' : 'border-white/20'"
+        class="size-[20px] shrink-0 rounded border border-white/20 object-cover"
       />
-      <span class="min-w-0 truncate text-[#cbd5e1]" :title="nextGoal.itemName">
-        下一件 <b class="font-bold text-[#f8fafc]">{{ nextGoal.itemName }}</b>
-        <span class="mx-1 text-[#64748b]">·</span>
-        <span v-if="nextGoal.goldDeficit <= 0" class="font-extrabold text-[#34d399]">
-          可购 ✓
-        </span>
-        <span v-else class="num font-bold text-[#fde68a]">
-          差 {{ Math.ceil(nextGoal.goldDeficit).toLocaleString("en-US") }}G
-        </span>
+      <span class="hidden shrink-0 text-[#c2b7a7] min-[320px]:inline">下一件</span>
+      <strong class="truncate text-[#f8fafc]">{{ nextGoal.itemName }}</strong>
+      <span v-if="nextGoal.goldDeficit <= 0" class="shrink-0 font-bold text-[#52e0a8]">可购买</span>
+      <span v-else class="num shrink-0 font-bold text-[#fde68a]">
+        差 {{ Math.ceil(nextGoal.goldDeficit).toLocaleString("en-US") }} G
       </span>
     </div>
-    <span v-else class="truncate text-[#94a3b8]">点击穿透 · 退局即隐</span>
+    <span v-else class="text-[#c2b7a7]">当前金币</span>
 
     <span
       v-if="connected"
