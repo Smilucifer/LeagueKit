@@ -1,17 +1,107 @@
 use crate::commands::ManagedState;
 use crate::lcu;
-use crate::lcu::annual_report::{AnnualReportPayload, AnnualReportStatus};
+use crate::lcu::annual_report::{AnnualReportPayload, AnnualReportStatus, AnnualSyncMeta};
 use crate::lcu::matches::PlayerMatchOverview;
 use crate::lcu::SummonerBrief;
 use crate::sources;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
+
+pub(crate) fn schedule_rank_refresh(
+    app: AppHandle,
+    state: Arc<crate::fsm::AppRuntimeState>,
+    puuid: String,
+    force_summary: bool,
+) {
+    refresh_range(app, state, puuid, (0, i64::MAX), force_summary);
+}
+
+fn refresh_range(
+    app: AppHandle,
+    state: Arc<crate::fsm::AppRuntimeState>,
+    puuid: String,
+    range: (i64, i64),
+    force_summary: bool,
+) {
+    tauri::async_runtime::spawn(async move {
+        let creds = state.resolve_lcu_creds().await;
+        if creds.is_none() && !force_summary {
+            return;
+        }
+        let notify = |shared: bool| {
+            let _ = app.emit_to(
+                "main",
+                "matches:ranks-ready",
+                serde_json::json!({ "puuid": puuid, "shared": shared }),
+            );
+        };
+        // Disconnecting between scheduling and running a forced request is
+        // also a miss. Invalidate the personal cache without querying opponents.
+        let fetch = async {
+            lcu::matches::fetch_player_ranked_summary(&state.lcu_http, creds.as_ref()?, &puuid).await
+        };
+        if state
+            .rank_hydrator
+            .refresh_summary(&puuid, force_summary, fetch)
+            .await
+        {
+            notify(false);
+        }
+        let Some(creds) = creds else { return };
+        state
+            .rank_hydrator
+            .refresh(
+                &state.lcu_http,
+                &creds,
+                &state.storage,
+                &puuid,
+                range,
+                || notify(true),
+            )
+            .await;
+    });
+}
+
+#[tauri::command]
+pub async fn read_player_lobby(
+    state: State<'_, ManagedState>,
+    puuid: String,
+) -> Result<Option<lcu::matches::HaidouMmrEstimate>, String> {
+    read_lobby(state, puuid, (0, i64::MAX)).await
+}
+
+#[tauri::command]
+pub async fn read_annual_lobby(
+    state: State<'_, ManagedState>,
+    puuid: String,
+    year: i32,
+) -> Result<lcu::matches::HaidouMmrEstimate, String> {
+    // A corrected roster may remove the last match. Match the empty report
+    // payload so consumers can clear every estimate field while retaining form.
+    read_lobby(state, puuid, lcu::annual_report::year_range_cst_ms(year))
+        .await
+        .map(Option::unwrap_or_default)
+}
+
+async fn read_lobby(
+    state: State<'_, ManagedState>,
+    puuid: String,
+    range: (i64, i64),
+) -> Result<Option<lcu::matches::HaidouMmrEstimate>, String> {
+    let storage = Arc::clone(&state.0.storage);
+    tokio::task::spawn_blocking(move || {
+        lcu::matches::lobby::from_storage(&storage, &puuid, range)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_player_matches(
+    app: AppHandle,
     state: State<'_, ManagedState>,
     puuid: String,
     queue_filter: String,
@@ -22,7 +112,12 @@ pub async fn sync_player_matches(
     pages: Option<usize>,
     display_limit: Option<usize>,
 ) -> Result<PlayerMatchOverview, String> {
-    let creds = state.0.resolve_lcu_creds().await;
+    let local_only = cache_only.unwrap_or(false);
+    let creds = if local_only {
+        state.0.lcu_creds.read().await.clone()
+    } else {
+        state.0.resolve_lcu_creds().await
+    };
     let is_self = state
         .0
         .connection
@@ -32,26 +127,13 @@ pub async fn sync_player_matches(
         .as_ref()
         .map(|s| s.puuid == puuid)
         .unwrap_or(false);
-    let catalog = {
-        let cur = Arc::clone(&*state.0.ddragon.read().await);
-        if cur.champions.is_empty() {
-            let loaded = sources::ddragon::load_or_fetch_catalog(&state.0.hex_http).await;
-            if !loaded.champions.is_empty() {
-                let arc = Arc::new(loaded);
-                let mut guard = state.0.ddragon.write().await;
-                *guard = Arc::clone(&arc);
-                drop(guard);
-                state.0.bump_catalog_version();
-                arc
-            } else {
-                cur
-            }
-        } else {
-            cur
-        }
+    let catalog = if local_only {
+        Arc::clone(&*state.0.ddragon.read().await)
+    } else {
+        state.0.ensure_ddragon_loaded(Some(&app)).await.0
     };
     let hex_data = Arc::clone(&*state.0.hex_data.read().await);
-    let res = lcu::matches::sync_and_score_player(
+    let mut overview = lcu::matches::sync_and_score_player(
         &state.0.lcu_http,
         &state.0.sgp_http,
         &state.0.sgp_cursors,
@@ -69,11 +151,17 @@ pub async fn sync_player_matches(
         pages.unwrap_or(3),
         display_limit.unwrap_or(60),
     )
-    .await;
-    if res.is_ok() && is_self && !cache_only.unwrap_or(false) {
-        state.0.bump_match_db_write_gen();
+    .await?;
+    overview.ranked_summary = state.0.rank_hydrator.summary(&puuid).await;
+    if !local_only && creds.is_some() {
+        if is_self {
+            state.0.bump_match_db_write_gen();
+        }
+        if start_index.unwrap_or(0) == 0 {
+            schedule_rank_refresh(app, Arc::clone(&state.0), puuid, force_refresh.unwrap_or(false));
+        }
     }
-    res
+    Ok(overview)
 }
 
 #[tauri::command]
@@ -94,6 +182,7 @@ pub async fn get_match_timeline(
     state: State<'_, ManagedState>,
     game_id: i64,
     platform_match_id: Option<String>,
+    game_creation_ms: Option<i64>,
 ) -> Result<lcu::timeline::MatchTimelinePayload, String> {
     let creds = state
         .0
@@ -106,6 +195,7 @@ pub async fn get_match_timeline(
         &creds,
         game_id,
         platform_match_id.as_deref(),
+        game_creation_ms,
     )
     .await
 }
@@ -149,18 +239,26 @@ pub async fn sync_and_build_annual_report(
     year: Option<i32>,
     force_deep_rescan: Option<bool>,
     cache_only: Option<bool>,
+    snapshot_meta: Option<AnnualSyncMeta>,
 ) -> Result<AnnualReportPayload, String> {
     let target_year =
         year.unwrap_or_else(|| lcu::annual_report::current_year_cst(lcu::now_ms() as i64));
-    // Monotonic epoch preempts any in-flight sync cleanly without concurrent cancel/reset races
-    let my_epoch = state.0.annual_report_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-    state.0.annual_report_cancel.store(true, Ordering::Release);
-    let _sync_guard = state.0.annual_report_sync_lock.lock().await;
-    if state.0.annual_report_epoch.load(Ordering::Acquire) != my_epoch {
-        return Err("年度报告请求已被新的查询替代".to_string());
-    }
-    state.0.annual_report_cancel.store(false, Ordering::Release);
-    let creds = state.0.resolve_lcu_creds().await;
+    let local_only = cache_only.unwrap_or(false);
+    // Reading a local snapshot must never cancel, queue behind or announce the
+    // completion of a network sync running in a different report.
+    let _sync_guard = if local_only {
+        None
+    } else {
+        let my_epoch = state.0.annual_report_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        state.0.annual_report_cancel.store(true, Ordering::Release);
+        let guard = state.0.annual_report_sync_lock.lock().await;
+        if state.0.annual_report_epoch.load(Ordering::Acquire) != my_epoch {
+            return Err("年度报告请求已被新的查询替代".to_string());
+        }
+        state.0.annual_report_cancel.store(false, Ordering::Release);
+        Some(guard)
+    };
+    let creds = if local_only { None } else { state.0.resolve_lcu_creds().await };
     let is_self = state
         .0
         .connection
@@ -171,27 +269,54 @@ pub async fn sync_and_build_annual_report(
         .map(|s| s.puuid == puuid)
         .unwrap_or(false);
 
-    let sync_meta = lcu::annual_report::sync_annual_kiwi_matches(
-        &app,
-        &state.0.lcu_http,
-        &state.0.sgp_http,
-        creds.as_ref(),
-        Arc::clone(&state.0.storage),
-        &state.0.annual_report_cancel,
-        &puuid,
-        is_self,
-        target_year,
-        force_deep_rescan.unwrap_or(false),
-        cache_only.unwrap_or(false),
-    )
-    .await;
+    let sync_meta = if let Some(meta) = snapshot_meta.filter(|_| local_only) {
+        // Preserve the original sync notice and quota for display only.
+        meta
+    } else {
+        lcu::annual_report::sync_annual_kiwi_matches(
+            &app,
+            &state.0.lcu_http,
+            &state.0.sgp_http,
+            creds.as_ref(),
+            Arc::clone(&state.0.storage),
+            &state.0.annual_report_cancel,
+            &puuid,
+            is_self,
+            target_year,
+            force_deep_rescan.unwrap_or(false),
+            local_only,
+        )
+        .await
+    };
 
-    if is_self && sync_meta.synced_count > 0 {
-        state.0.bump_match_db_write_gen();
+    if !local_only && sync_meta.synced_count > 0 {
+        if is_self {
+            state.0.bump_match_db_write_gen();
+        }
+        // A report can backfill the shared KIWI window even with a warm rank cache.
+        let _ = app.emit_to(
+            "main",
+            "matches:auto-synced",
+            crate::fsm::MatchesAutoSyncedEvent {
+                puuid: puuid.clone(),
+                queue_filter: "kiwi".into(),
+                synced_new_matches: sync_meta.synced_count,
+                channel_used: "sgp".into(),
+                timestamp_ms: lcu::now_ms(),
+            },
+        );
     }
 
-    let (catalog, _) = state.0.ensure_ddragon_loaded(Some(&app)).await;
-    let (hex_data, _) = state.0.ensure_hex_data_loaded(false, Some(&app)).await;
+    let (catalog, hex_data) = if local_only {
+        (
+            Arc::clone(&*state.0.ddragon.read().await),
+            Arc::clone(&*state.0.hex_data.read().await),
+        )
+    } else {
+        let (catalog, _) = state.0.ensure_ddragon_loaded(Some(&app)).await;
+        let (hex_data, _) = state.0.ensure_hex_data_loaded(false, Some(&app)).await;
+        (catalog, hex_data)
+    };
     let storage = Arc::clone(&state.0.storage);
     let fallback_name = game_name.unwrap_or_default();
     let fallback_tag = tag_line.unwrap_or_default();
@@ -212,6 +337,15 @@ pub async fn sync_and_build_annual_report(
     .await
     .map_err(|e| format!("聚合年度报告失败: {e}"))??;
 
+    if !local_only && creds.is_some() && !report.sync_meta.cancelled && report.overview.games > 0 {
+        refresh_range(
+            app,
+            Arc::clone(&state.0),
+            puuid,
+            lcu::annual_report::year_range_cst_ms(target_year),
+            false,
+        );
+    }
     Ok(report)
 }
 

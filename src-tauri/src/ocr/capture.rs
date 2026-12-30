@@ -194,15 +194,27 @@ impl BgThreadPriorityGuard {
     }
 }
 
-/// Capture multiple sibling card rects with a SINGLE GDI `BitBlt` over their union bounding box
-/// (reducing DWM surface syncs from N to 1 and eliminating cross-frame tear during animations),
-/// returning cropped sub-images plus a fast strip pixel signature.
+/// For independent crops, limit the amount of unused space read back for sparse layouts.
 pub(super) fn capture_bgra_rects_batched_with_sig(rects: &[ScreenRect]) -> Result<(Vec<BgraImage>, u64), String> {
+    capture_rects(rects, false, capture_bgra_rect_raw)
+}
+
+/// Titles and their corresponding bodies must come from the same desktop frame,
+/// even if a single missing body makes the union unusually sparse.
+pub(super) fn capture_bgra_rects_same_frame(rects: &[ScreenRect]) -> Result<Vec<BgraImage>, String> {
+    capture_rects(rects, true, capture_bgra_rect_raw).map(|(imgs, _)| imgs)
+}
+
+fn capture_rects(
+    rects: &[ScreenRect],
+    same_frame: bool,
+    mut capture: impl FnMut(ScreenRect) -> Result<BgraImage, String>,
+) -> Result<(Vec<BgraImage>, u64), String> {
     if rects.is_empty() {
         return Ok((Vec::new(), 1));
     }
     if rects.len() == 1 {
-        let img = capture_bgra_rect_raw(rects[0])?;
+        let img = capture(rects[0])?;
         let sig = compute_strip_sample_hash(&img);
         return Ok((vec![img], sig));
     }
@@ -219,14 +231,14 @@ pub(super) fn capture_bgra_rects_batched_with_sig(rects: &[ScreenRect]) -> Resul
     let union_area = (union_w as i64) * (union_h as i64);
 
     // Horizontal card strips have union_area <= ~2.5x sum_area -> single BitBlt wins decisively
-    if union_area <= sum_area.saturating_mul(4) {
+    if same_frame || union_area <= sum_area.saturating_mul(4) {
         let union_rect = ScreenRect {
             x: min_x,
             y: min_y,
             width: union_w,
             height: union_h,
         };
-        let strip = capture_bgra_rect_raw(union_rect)?;
+        let strip = capture(union_rect)?;
         let sig = compute_strip_sample_hash(&strip);
         let subs = rects
             .iter()
@@ -246,10 +258,37 @@ pub(super) fn capture_bgra_rects_batched_with_sig(rects: &[ScreenRect]) -> Resul
     let mut imgs = Vec::with_capacity(rects.len());
     let mut combined_sig: u64 = 0xcbf29ce484222325;
     for &r in rects {
-        let img = capture_bgra_rect_raw(r)?;
+        let img = capture(r)?;
         combined_sig ^= compute_strip_sample_hash(&img);
         combined_sig = combined_sig.wrapping_mul(0x100000001b3);
         imgs.push(img);
     }
     Ok((imgs, if combined_sig == 0 { 1 } else { combined_sig }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::geometry::augment_bonus_crop_rects;
+
+    #[test]
+    fn sparse_four_card_titles_and_one_body_use_a_single_frame() {
+        for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440)] {
+            let rect = ScreenRect { x: -40, y: 10, width, height };
+            let mut regions = augment_crop_rects_4(rect).to_vec();
+            regions.push(augment_bonus_crop_rects(rect, 4)[1]);
+            let mut captures = 0;
+            let (imgs, _) = capture_rects(&regions, true, |r| {
+                captures += 1;
+                let (width, height) = (r.width as usize, r.height as usize);
+                Ok(BgraImage { width, height, data: vec![captures; width * height * 4] })
+            }).unwrap();
+            assert_eq!(captures, 1);
+            assert_eq!(imgs.len(), regions.len());
+            for (img, region) in imgs.iter().zip(&regions) {
+                assert_eq!((img.width, img.height), (region.width as usize, region.height as usize));
+                assert!(img.data.iter().all(|&v| v == 1));
+            }
+        }
+    }
 }

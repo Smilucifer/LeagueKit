@@ -35,21 +35,25 @@ const pageSize = 40;
 const personalAudit = ref<PersonalAugmentAudit | null>(null);
 const personalLoading = ref(false);
 const personalError = ref<string | null>(null);
+const ownerPuuid = computed(() => {
+  const { connected, summoner } = appStore.connection;
+  return connected === false ? null : summoner?.puuid?.trim() || null;
+});
 let personalReqSeq = 0;
 
 async function loadPersonalAudit() {
+  const puuid = ownerPuuid.value;
+  if (!puuid) return;
   const seq = ++personalReqSeq;
   personalLoading.value = true;
   personalError.value = null;
   try {
-    const puuid =
-      matchesStore.activePuuid || appStore.connection.summoner?.puuid || undefined;
     const res = await safeInvoke<PersonalAugmentAudit>("get_personal_augment_audit", {
       puuid,
       minGames: 5,
     });
     if (seq !== personalReqSeq) return;
-    if (res) {
+    if (res?.puuid === puuid) {
       const rewrite = <T extends { iconUrl: string }>(rows: T[]) =>
         rows.map((r) => (r.iconUrl ? { ...r, iconUrl: cachedIconUrl(r.iconUrl) } : r));
       res.topBest = rewrite(res.topBest);
@@ -159,14 +163,19 @@ const totalItems = computed(() =>
 const totalPages = computed(() => Math.max(1, Math.ceil(totalItems.value / pageSize)));
 const safePage = computed(() => Math.min(page.value, totalPages.value));
 
-watch(subMode, (mode) => {
+watch(subMode, () => {
   query.value = "";
   page.value = 1;
   expandedAugId.value = null;
-  if (mode === "personal") {
-    void loadPersonalAudit();
-  }
 });
+
+watch([subMode, ownerPuuid], ([mode, puuid]) => {
+  personalReqSeq++;
+  personalAudit.value = null;
+  personalError.value = null;
+  personalLoading.value = false;
+  if (mode === "personal" && puuid) void loadPersonalAudit();
+}, { flush: "sync" });
 
 watch([query, rarityFilter, tierFilter, augSortKey, augSortDesc, heroSortKey, heroSortDesc, heroSource], () => {
   page.value = 1;
@@ -743,7 +752,7 @@ function formatDate(d: string): string {
           <button
             type="button"
             class="chamfer-sm inline-flex h-7 cursor-pointer items-center gap-1.5 whitespace-nowrap border border-[#9a7b42]/45 bg-[#191613] px-2.5 text-[11.5px] font-semibold text-[#f5efe6] transition-colors hover:border-[#d8b46a] hover:bg-[#241d13] hover:text-[#f0d9a0] disabled:opacity-50"
-            :disabled="personalLoading"
+            :disabled="personalLoading || !ownerPuuid"
             @click="loadPersonalAudit"
           >
             <RefreshCw class="h-3 w-3" :class="personalLoading ? 'animate-spin' : ''" />
@@ -769,7 +778,9 @@ function formatDate(d: string): string {
 
       <div v-else-if="!personalAudit || personalAudit.qualifiedCount === 0" class="gilded-frame chamfer-md">
         <div class="chamfer-md bg-[#13110f] px-4 py-12 text-center text-[13px] text-[#a99e8e]">
-          {{ personalLoading ? "正在统计本地战绩库..." : "暂未找到样本 ≥ 5 场的海斗强化记录，请先在「战绩查询」同步本账号海斗战绩。" }}
+          <template v-if="!ownerPuuid">请先登录英雄联盟客户端，再查看本账号的强化记录。</template>
+          <template v-else-if="personalLoading">正在统计本地战绩库...</template>
+          <template v-else>暂未找到样本 ≥ 5 场的海斗强化记录，请先在「战绩查询」同步本账号海斗战绩。</template>
         </div>
       </div>
 

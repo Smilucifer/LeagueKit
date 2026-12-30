@@ -1,3 +1,5 @@
+import type { HaidouMmrEstimate } from "./matches";
+
 export interface AnnualReportStatus {
   puuid: string;
   year: number;
@@ -89,12 +91,7 @@ export interface AnnualRhythmSection {
   monthly: AnnualMonthlyPoint[];
 }
 
-export interface AnnualMmrSection {
-  estMmr: number | null;
-  tierLabel: string;
-  tierStepIndex: number;
-  rankedPoolSize: number;
-  poolPercentile: number | null;
+export interface AnnualMmrSection extends HaidouMmrEstimate {
   bestFormMonth: number | null;
   bestFormScore: number | null;
 }

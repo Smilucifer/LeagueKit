@@ -5,9 +5,16 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+mod migration;
+#[cfg(test)]
+mod rehearsal;
+mod schema;
+mod write;
 
 pub const ANNUAL_EXTRAS_SCHEMA_VER: u8 = 2;
+pub(crate) const GAME_CREATION_MS: std::ops::Range<i64> = 1_000_000_000_000..10_000_000_000_000;
 
 /// Extended SGP telemetry fields for Annual Report (all `#[serde(default)]` for zero-migration backward compatibility).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,6 +147,25 @@ pub struct NormalizedMatch {
     pub participants: Vec<NormalizedParticipant>,
 }
 
+/// Both LCU platform IDs and SGP match IDs map to the same canonical key.
+/// Old LCU rows may have no platform. Never use the bare game ID as their identity.
+pub fn match_key(platform_or_match_id: &str, game_id: i64, game_creation_ms: i64) -> String {
+    let platform = platform_or_match_id.trim().to_ascii_uppercase();
+    if platform.is_empty() {
+        format!("unknown:{game_id}:{game_creation_ms}")
+    } else if platform.contains('_') {
+        platform
+    } else {
+        format!("{platform}_{game_id}")
+    }
+}
+
+impl NormalizedMatch {
+    pub fn match_key(&self) -> String {
+        match_key(&self.platform_match_id, self.game_id, self.game_creation_ms)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RankedCacheEntry {
@@ -151,13 +177,44 @@ pub struct RankedCacheEntry {
     pub fetched_at_ms: i64,
     #[serde(default)]
     pub games: u32,
-    /// Origin of anchor: "solo_current" | "solo_prev" | "flex_current" | "flex_prev" | "unranked" | "legacy"
+    /// Effective source of this rank, including provisional legacy values.
     #[serde(default)]
     pub source_kind: String,
+    #[serde(default)]
+    pub parser_version: i64,
 }
 
-pub type FamiliarEncounterRowMap =
-    std::collections::HashMap<String, (u32, u32, u32, u32, i64)>;
+pub const RANK_PARSER_VERSION: i64 = 1;
+
+impl RankedCacheEntry {
+    pub(crate) fn needs_refresh(&self) -> bool {
+        self.parser_version < RANK_PARSER_VERSION
+            && matches!(self.source_kind.as_str(), "highest_prev" | "solo_prev" | "legacy")
+    }
+
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let parser_version = row.get(8)?;
+        let mut source_kind = row.get::<_, Option<String>>(7)?.unwrap_or_else(|| "legacy".into());
+        // v0 conflated solo and unknown-queue season highs. Keep the on-disk
+        // record untouched until a successful response resolves its provenance.
+        if parser_version < RANK_PARSER_VERSION && source_kind == "solo_prev" {
+            source_kind = "highest_prev".into();
+        }
+        Ok(Self {
+            puuid: row.get(0)?,
+            tier: row.get(1)?,
+            division: row.get(2)?,
+            lp: row.get(3)?,
+            numeric_score: row.get(4)?,
+            fetched_at_ms: row.get(5)?,
+            games: row.get::<_, i64>(6).unwrap_or(0).max(0) as u32,
+            source_kind,
+            parser_version,
+        })
+    }
+}
+
+pub type FamiliarEncounterRowMap = std::collections::HashMap<String, (u32, u32, u32, u32, i64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpsertOutcome {
@@ -165,147 +222,59 @@ pub enum UpsertOutcome {
     Upgraded,
     Updated,
     SkippedDowngrade,
+    SkippedIncomplete,
+    SkippedAmbiguous,
 }
 
 pub struct MatchStorage {
     conn: Mutex<Connection>,
+    lobby_invalidator: OnceLock<Box<dyn Fn(Vec<String>) + Send + Sync>>,
 }
 
 impl MatchStorage {
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+            lobby_invalidator: OnceLock::new(),
+        }
+    }
+
+    pub fn set_lobby_invalidator(&self, callback: impl Fn(Vec<String>) + Send + Sync + 'static) {
+        let _ = self.lobby_invalidator.set(Box::new(callback));
+    }
+
     pub fn open_default() -> Result<Self, String> {
         let path = db_file_path().ok_or_else(|| "无法解析本地数据库目录".to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        let store = Self {
-            conn: Mutex::new(conn),
-        };
-        store.init_schema()?;
-        Ok(store)
+        let conn = migration::open(&path)?;
+        Ok(Self::from_connection(conn))
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        let store = Self {
-            conn: Mutex::new(conn),
-        };
+        let store = Self::from_connection(conn);
         store.init_schema()?;
         Ok(store)
     }
 
-    fn init_schema(&self) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
-
-            CREATE TABLE IF NOT EXISTS matches (
-                game_id INTEGER PRIMARY KEY,
-                queue_id INTEGER NOT NULL,
-                game_creation_ms INTEGER NOT NULL,
-                game_duration_sec INTEGER NOT NULL,
-                game_mode TEXT NOT NULL,
-                data_source TEXT NOT NULL,
-                match_json TEXT NOT NULL,
-                fetched_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS match_participants (
-                game_id INTEGER NOT NULL,
-                puuid TEXT NOT NULL,
-                queue_id INTEGER NOT NULL,
-                game_creation_ms INTEGER NOT NULL,
-                game_duration_sec INTEGER NOT NULL,
-                champion_id INTEGER NOT NULL,
-                team_id INTEGER NOT NULL,
-                win INTEGER NOT NULL,
-                kills INTEGER NOT NULL,
-                deaths INTEGER NOT NULL,
-                assists INTEGER NOT NULL,
-                spell1_id INTEGER NOT NULL,
-                spell2_id INTEGER NOT NULL,
-                PRIMARY KEY (game_id, puuid)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_mp_puuid_queue_time
-                ON match_participants (puuid, queue_id, game_creation_ms DESC);
-
-            CREATE INDEX IF NOT EXISTS idx_mp_puuid_time
-                ON match_participants (puuid, game_creation_ms DESC);
-
-            CREATE TABLE IF NOT EXISTS ranked_tier_cache (
-                puuid TEXT PRIMARY KEY,
-                tier TEXT NOT NULL,
-                division TEXT NOT NULL,
-                lp INTEGER NOT NULL,
-                numeric_score REAL,
-                fetched_at_ms INTEGER NOT NULL,
-                games INTEGER NOT NULL DEFAULT 0,
-                source_kind TEXT NOT NULL DEFAULT 'legacy'
-            );
-
-            CREATE TABLE IF NOT EXISTS player_notes (
-                puuid TEXT PRIMARY KEY,
-                note TEXT NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS annual_sync_log (
-                puuid TEXT NOT NULL,
-                year INTEGER NOT NULL,
-                last_sync_ms INTEGER NOT NULL,
-                last_deep_sync_ms INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (puuid, year)
-            );
-
-            CREATE TABLE IF NOT EXISTS annual_daily_quota (
-                day_key TEXT NOT NULL,
-                puuid TEXT NOT NULL,
-                recorded_at_ms INTEGER NOT NULL,
-                PRIMARY KEY (day_key, puuid)
-            );
-            "#,
-        )
-        .map_err(|e| e.to_string())?;
-
-        // Safe backward-compatible migrations for existing local SQLite databases
-        let mut has_games = false;
-        let mut has_source_kind = false;
-        if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(ranked_tier_cache)") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-                for col in rows.flatten() {
-                    if col == "games" {
-                        has_games = true;
-                    } else if col == "source_kind" {
-                        has_source_kind = true;
-                    }
-                }
-            }
-        }
-        if !has_games {
-            let _ = conn.execute(
-                "ALTER TABLE ranked_tier_cache ADD COLUMN games INTEGER NOT NULL DEFAULT 0",
-                [],
-            );
-        }
-        if !has_source_kind {
-            let _ = conn.execute(
-                "ALTER TABLE ranked_tier_cache ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'legacy'",
-                [],
-            );
-        }
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn set_query_only_for_test(&self, enabled: bool) {
+        self.conn.lock().unwrap().pragma_update(None, "query_only", enabled).unwrap();
     }
 
-    pub fn existing_source(&self, game_id: i64) -> Option<DataSourceKind> {
+    fn init_schema(&self) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        schema::initialize(&mut conn).map_err(|e| e.to_string())
+    }
+
+    pub fn existing_source(&self, match_key: &str) -> Option<DataSourceKind> {
         let conn = self.conn.lock().ok()?;
         let src: Option<String> = conn
             .query_row(
-                "SELECT data_source FROM matches WHERE game_id = ?1",
-                params![game_id],
+                "SELECT data_source FROM matches WHERE match_key = ?1",
+                params![match_key],
                 |row| row.get(0),
             )
             .optional()
@@ -318,285 +287,23 @@ impl MatchStorage {
         }
     }
 
-    /// Atomically upsert a normalized match. Upgrades an existing LCU record to SGP when richer SGP data arrives,
-    /// and never downgrades an existing SGP record to LCU (checked inside one SQLite transaction).
-    pub fn upsert_match(&self, m: &NormalizedMatch, fetched_at_ms: i64) -> Result<UpsertOutcome, String> {
-        let source_str = match m.data_source {
-            DataSourceKind::SgpFull => "sgp",
-            DataSourceKind::LcuDetailFallback => "lcu",
-        };
-        let json = serde_json::to_string(m).map_err(|e| e.to_string())?;
-
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT data_source FROM matches WHERE game_id = ?1",
-                params![m.game_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let outcome = match (existing.as_deref(), m.data_source) {
-            (Some("sgp"), DataSourceKind::LcuDetailFallback) => {
-                return Ok(UpsertOutcome::SkippedDowngrade);
-            }
-            (None, _) => UpsertOutcome::Inserted,
-            (Some("lcu"), DataSourceKind::SgpFull) => UpsertOutcome::Upgraded,
-            _ => UpsertOutcome::Updated,
-        };
-        tx.execute(
-            r#"
-            INSERT INTO matches (game_id, queue_id, game_creation_ms, game_duration_sec, game_mode, data_source, match_json, fetched_at_ms)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT(game_id) DO UPDATE SET
-                queue_id = excluded.queue_id,
-                game_creation_ms = excluded.game_creation_ms,
-                game_duration_sec = excluded.game_duration_sec,
-                game_mode = excluded.game_mode,
-                data_source = excluded.data_source,
-                match_json = excluded.match_json,
-                fetched_at_ms = excluded.fetched_at_ms
-            WHERE matches.data_source != 'sgp' OR excluded.data_source = 'sgp'
-            "#,
-            params![
-                m.game_id,
-                m.queue_id,
-                m.game_creation_ms,
-                m.game_duration_sec as i64,
-                &m.game_mode,
-                source_str,
-                &json,
-                fetched_at_ms
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-
-        if outcome == UpsertOutcome::Upgraded {
-            tx.execute(
-                "DELETE FROM match_participants WHERE game_id = ?1",
-                params![m.game_id],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    r#"
-                    INSERT INTO match_participants (
-                        game_id, puuid, queue_id, game_creation_ms, game_duration_sec,
-                        champion_id, team_id, win, kills, deaths, assists, spell1_id, spell2_id
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                    ON CONFLICT(game_id, puuid) DO UPDATE SET
-                        queue_id = excluded.queue_id,
-                        game_creation_ms = excluded.game_creation_ms,
-                        game_duration_sec = excluded.game_duration_sec,
-                        champion_id = excluded.champion_id,
-                        team_id = excluded.team_id,
-                        win = excluded.win,
-                        kills = excluded.kills,
-                        deaths = excluded.deaths,
-                        assists = excluded.assists,
-                        spell1_id = excluded.spell1_id,
-                        spell2_id = excluded.spell2_id
-                    "#,
-                )
-                .map_err(|e| e.to_string())?;
-            for p in &m.participants {
-                if p.puuid.is_empty() {
-                    continue;
-                }
-                stmt.execute(params![
-                    m.game_id,
-                    &p.puuid,
-                    m.queue_id,
-                    m.game_creation_ms,
-                    m.game_duration_sec as i64,
-                    p.champion_id,
-                    p.team_id as i64,
-                    if p.win { 1i64 } else { 0i64 },
-                    p.kills as i64,
-                    p.deaths as i64,
-                    p.assists as i64,
-                    p.spell1_id as i64,
-                    p.spell2_id as i64,
-                ])
-                .map_err(|e| e.to_string())?;
-            }
-        }
-
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(outcome)
-    }
-
-    /// Atomically upsert a batch of normalized matches inside a SINGLE SQLite transaction.
-    /// Pre-serializes JSON strings before acquiring the mutex so lock hold time is minimal
-    /// and 40–80 matches commit in 1 fsync instead of 40–80 separate transactions.
-    pub fn upsert_matches_batch(
-        &self,
-        games: &[NormalizedMatch],
-        fetched_at_ms: i64,
-    ) -> Result<usize, String> {
-        let (written, _) = self.upsert_matches_batch_counts(games, fetched_at_ms)?;
-        Ok(written)
-    }
-
-    /// Like [`Self::upsert_matches_batch`], returning `(written_total, inserted_or_upgraded)`.
-    pub fn upsert_matches_batch_counts(
-        &self,
-        games: &[NormalizedMatch],
-        fetched_at_ms: i64,
-    ) -> Result<(usize, usize), String> {
-        if games.is_empty() {
-            return Ok((0, 0));
-        }
-        let prepared: Vec<(&NormalizedMatch, &'static str, String)> = games
-            .iter()
-            .filter_map(|m| {
-                let source_str = match m.data_source {
-                    DataSourceKind::SgpFull => "sgp",
-                    DataSourceKind::LcuDetailFallback => "lcu",
-                };
-                serde_json::to_string(m).ok().map(|json| (m, source_str, json))
-            })
-            .collect();
-        if prepared.is_empty() {
-            return Ok((0, 0));
-        }
-
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let mut written = 0usize;
-        let mut inserted_or_upgraded = 0usize;
-
-        {
-            let mut check_stmt = tx
-                .prepare_cached("SELECT data_source FROM matches WHERE game_id = ?1")
-                .map_err(|e| e.to_string())?;
-            let mut match_stmt = tx
-                .prepare_cached(
-                    r#"
-                    INSERT INTO matches (game_id, queue_id, game_creation_ms, game_duration_sec, game_mode, data_source, match_json, fetched_at_ms)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                    ON CONFLICT(game_id) DO UPDATE SET
-                        queue_id = excluded.queue_id,
-                        game_creation_ms = excluded.game_creation_ms,
-                        game_duration_sec = excluded.game_duration_sec,
-                        game_mode = excluded.game_mode,
-                        data_source = excluded.data_source,
-                        match_json = excluded.match_json,
-                        fetched_at_ms = excluded.fetched_at_ms
-                    WHERE matches.data_source != 'sgp' OR excluded.data_source = 'sgp'
-                    "#,
-                )
-                .map_err(|e| e.to_string())?;
-            let mut del_part_stmt = tx
-                .prepare_cached("DELETE FROM match_participants WHERE game_id = ?1")
-                .map_err(|e| e.to_string())?;
-            let mut part_stmt = tx
-                .prepare_cached(
-                    r#"
-                    INSERT INTO match_participants (
-                        game_id, puuid, queue_id, game_creation_ms, game_duration_sec,
-                        champion_id, team_id, win, kills, deaths, assists, spell1_id, spell2_id
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                    ON CONFLICT(game_id, puuid) DO UPDATE SET
-                        queue_id = excluded.queue_id,
-                        game_creation_ms = excluded.game_creation_ms,
-                        game_duration_sec = excluded.game_duration_sec,
-                        champion_id = excluded.champion_id,
-                        team_id = excluded.team_id,
-                        win = excluded.win,
-                        kills = excluded.kills,
-                        deaths = excluded.deaths,
-                        assists = excluded.assists,
-                        spell1_id = excluded.spell1_id,
-                        spell2_id = excluded.spell2_id
-                    "#,
-                )
-                .map_err(|e| e.to_string())?;
-
-            for (m, source_str, json) in &prepared {
-                let existing: Option<String> = check_stmt
-                    .query_row(params![m.game_id], |row| row.get(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-                let outcome = match (existing.as_deref(), m.data_source) {
-                    (Some("sgp"), DataSourceKind::LcuDetailFallback) => {
-                        continue;
-                    }
-                    (None, _) => UpsertOutcome::Inserted,
-                    (Some("lcu"), DataSourceKind::SgpFull) => UpsertOutcome::Upgraded,
-                    _ => UpsertOutcome::Updated,
-                };
-                match_stmt
-                    .execute(params![
-                        m.game_id,
-                        m.queue_id,
-                        m.game_creation_ms,
-                        m.game_duration_sec as i64,
-                        &m.game_mode,
-                        *source_str,
-                        json,
-                        fetched_at_ms
-                    ])
-                    .map_err(|e| e.to_string())?;
-
-                if outcome == UpsertOutcome::Upgraded {
-                    del_part_stmt
-                        .execute(params![m.game_id])
-                        .map_err(|e| e.to_string())?;
-                }
-
-                for p in &m.participants {
-                    if p.puuid.is_empty() {
-                        continue;
-                    }
-                    part_stmt
-                        .execute(params![
-                            m.game_id,
-                            &p.puuid,
-                            m.queue_id,
-                            m.game_creation_ms,
-                            m.game_duration_sec as i64,
-                            p.champion_id,
-                            p.team_id as i64,
-                            if p.win { 1i64 } else { 0i64 },
-                            p.kills as i64,
-                            p.deaths as i64,
-                            p.assists as i64,
-                            p.spell1_id as i64,
-                            p.spell2_id as i64,
-                        ])
-                        .map_err(|e| e.to_string())?;
-                }
-                written += 1;
-                if matches!(outcome, UpsertOutcome::Inserted | UpsertOutcome::Upgraded) {
-                    inserted_or_upgraded += 1;
-                }
-            }
-        }
-
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok((written, inserted_or_upgraded))
-    }
-
-    /// Check whether all given `game_id`s already exist as `sgp` in a single lock acquisition.
-    pub fn are_all_known_sgp(&self, game_ids: &[i64]) -> bool {
-        if game_ids.is_empty() {
+    /// Check whether all given match keys already exist as `sgp` in a single lock acquisition.
+    pub fn are_all_known_sgp(&self, match_keys: &[String]) -> bool {
+        if match_keys.is_empty() {
             return false;
         }
         let Ok(conn) = self.conn.lock() else {
             return false;
         };
-        let Ok(mut stmt) = conn.prepare_cached("SELECT data_source FROM matches WHERE game_id = ?1")
+        let Ok(mut stmt) =
+            conn.prepare_cached("SELECT data_source FROM matches WHERE match_key = ?1
+                AND NOT EXISTS (SELECT 1 FROM pending_match_rosters WHERE match_key=?1)")
         else {
             return false;
         };
-        for &gid in game_ids {
+        for key in match_keys {
             let src: Option<String> = stmt
-                .query_row(params![gid], |row| row.get(0))
+                .query_row(params![key], |row| row.get(0))
                 .optional()
                 .ok()
                 .flatten();
@@ -631,10 +338,10 @@ impl MatchStorage {
         let sql = format!(
             r#"
             WITH recent AS (
-                SELECT game_id, team_id, win, game_creation_ms, game_duration_sec
+                SELECT match_key, team_id, win, game_creation_ms, game_duration_sec
                 FROM match_participants
                 WHERE puuid = ?1
-                ORDER BY game_creation_ms DESC
+                ORDER BY game_creation_ms DESC, match_key DESC
                 LIMIT ?2
             )
             SELECT
@@ -645,7 +352,7 @@ impl MatchStorage {
                 SUM(CASE WHEN p.team_id != r.team_id AND r.win = 1 THEN 1 ELSE 0 END) AS enemy_wins,
                 MAX(r.game_creation_ms) AS last_seen_ms
             FROM recent r
-            JOIN match_participants p ON p.game_id = r.game_id
+            JOIN match_participants p ON p.match_key = r.match_key
             WHERE r.game_duration_sec >= ?3
               AND p.puuid IN ({in_clause})
             GROUP BY p.puuid
@@ -733,15 +440,15 @@ impl MatchStorage {
         let sql = format!(
             r#"
             WITH recent AS (
-                SELECT game_id, team_id, game_duration_sec
+                SELECT match_key, team_id, game_duration_sec
                 FROM match_participants
                 WHERE puuid = ?1 {queue_clause}
-                ORDER BY game_creation_ms DESC
+                ORDER BY game_creation_ms DESC, match_key DESC
                 LIMIT ?{lim_idx}
             )
             SELECT p.puuid, COUNT(*) AS ally_games
             FROM recent r
-            JOIN match_participants p ON p.game_id = r.game_id AND p.team_id = r.team_id
+            JOIN match_participants p ON p.match_key = r.match_key AND p.team_id = r.team_id
             WHERE r.game_duration_sec >= ?{dur_idx}
               AND p.puuid IN ({})
             GROUP BY p.puuid
@@ -772,7 +479,11 @@ impl MatchStorage {
         min_duration_sec: u32,
         recent_limit: usize,
     ) -> Result<Vec<NormalizedMatch>, String> {
-        let champs: Vec<i64> = target_champ_ids.iter().copied().filter(|&id| id > 0).collect();
+        let champs: Vec<i64> = target_champ_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0)
+            .collect();
         if puuid.trim().is_empty() || champs.is_empty() {
             return Ok(Vec::new());
         }
@@ -786,7 +497,9 @@ impl MatchStorage {
                 String::new()
             } else {
                 let start = bind_vals.len() + 1;
-                let ph: Vec<String> = (0..queue_ids.len()).map(|i| format!("?{}", start + i)).collect();
+                let ph: Vec<String> = (0..queue_ids.len())
+                    .map(|i| format!("?{}", start + i))
+                    .collect();
                 for &q in queue_ids {
                     bind_vals.push(rusqlite::types::Value::Integer(q));
                 }
@@ -810,15 +523,15 @@ impl MatchStorage {
             let sql = format!(
                 r#"
                 WITH recent AS (
-                    SELECT game_id, champion_id, game_duration_sec
+                    SELECT match_key, champion_id, game_duration_sec
                     FROM match_participants
                     WHERE puuid = ?1 {queue_clause}
-                    ORDER BY game_creation_ms DESC
+                    ORDER BY game_creation_ms DESC, match_key DESC
                     LIMIT ?{lim_idx}
                 )
                 SELECT m.match_json
                 FROM recent r
-                JOIN matches m ON m.game_id = r.game_id
+                JOIN matches m ON m.match_key = r.match_key
                 WHERE r.game_duration_sec >= ?{dur_idx}
                   AND r.champion_id IN ({})
                 "#,
@@ -850,19 +563,18 @@ impl MatchStorage {
         let mut stmt = conn
             .prepare_cached(
                 r#"
-                SELECT json_extract(m.match_json, '$.platformMatchId')
+                SELECT m.match_key
                 FROM match_participants mp
-                JOIN matches m ON m.game_id = mp.game_id
+                JOIN matches m ON m.match_key = mp.match_key
                 WHERE mp.puuid = ?1
                   AND m.data_source = 'sgp'
-                  AND COALESCE(json_extract(m.match_json, '$.platformMatchId'), '') != ''
-                ORDER BY mp.game_creation_ms DESC
+                  AND m.match_key NOT GLOB 'unknown:*'
+                ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
                 LIMIT 1
                 "#,
             )
             .ok()?;
-        let raw: Option<String> = stmt.query_row(params![puuid], |r| r.get(0)).ok().flatten();
-        raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        stmt.query_row(params![puuid], |r| r.get(0)).ok()
     }
 
     fn build_queue_filter_binds(
@@ -873,7 +585,8 @@ impl MatchStorage {
         let placeholders: Vec<String> = (0..queue_ids.len())
             .map(|i| format!("?{}", i + 2))
             .collect();
-        let mut bind_vals = Vec::with_capacity(queue_ids.len() + if limit.is_some() { 2 } else { 1 });
+        let mut bind_vals =
+            Vec::with_capacity(queue_ids.len() + if limit.is_some() { 2 } else { 1 });
         bind_vals.push(rusqlite::types::Value::Text(puuid.to_string()));
         for &q in queue_ids {
             bind_vals.push(rusqlite::types::Value::Integer(q));
@@ -899,9 +612,9 @@ impl MatchStorage {
                         r#"
                         SELECT m.match_json
                         FROM match_participants mp
-                        JOIN matches m ON m.game_id = mp.game_id
+                        JOIN matches m ON m.match_key = mp.match_key
                         WHERE mp.puuid = ?1
-                        ORDER BY mp.game_creation_ms DESC
+                        ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
                         LIMIT ?2
                         "#,
                     )
@@ -917,9 +630,9 @@ impl MatchStorage {
                     r#"
                     SELECT m.match_json
                     FROM match_participants mp
-                    JOIN matches m ON m.game_id = mp.game_id
+                    JOIN matches m ON m.match_key = mp.match_key
                     WHERE mp.puuid = ?1 AND mp.queue_id IN ({in_clause})
-                    ORDER BY mp.game_creation_ms DESC
+                    ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
                     LIMIT ?{}
                     "#,
                     queue_ids.len() + 2
@@ -966,39 +679,52 @@ impl MatchStorage {
         }
     }
 
-    pub fn get_ranked_cache(&self, puuid: &str, min_fetched_at_ms: i64) -> Option<RankedCacheEntry> {
+    pub fn get_ranked_cache(
+        &self,
+        puuid: &str,
+        min_fetched_at_ms: i64,
+        now: i64,
+    ) -> Option<RankedCacheEntry> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
             r#"
-            SELECT puuid, tier, division, lp, numeric_score, fetched_at_ms, games, source_kind
+            SELECT puuid, tier, division, lp, numeric_score, fetched_at_ms, games, source_kind, parser_version
             FROM ranked_tier_cache
-            WHERE puuid = ?1 AND fetched_at_ms >= ?2
+            WHERE puuid = ?1 AND fetched_at_ms BETWEEN ?2 AND ?3
             "#,
-            params![puuid, min_fetched_at_ms],
-            |row| {
-                Ok(RankedCacheEntry {
-                    puuid: row.get(0)?,
-                    tier: row.get(1)?,
-                    division: row.get(2)?,
-                    lp: row.get(3)?,
-                    numeric_score: row.get(4)?,
-                    fetched_at_ms: row.get(5)?,
-                    games: row.get::<_, i64>(6).unwrap_or(0).max(0) as u32,
-                    source_kind: row.get::<_, String>(7).unwrap_or_else(|_| "legacy".to_string()),
-                })
-            },
+            params![puuid, min_fetched_at_ms, now],
+            RankedCacheEntry::from_row,
         )
         .optional()
         .ok()
         .flatten()
     }
 
+    /// Read fresh MMR anchors with their source and sample size in one query.
+    pub fn list_fresh_ranked_entries(&self, min_ts: i64, now: i64) -> HashMap<String, RankedCacheEntry> {
+        let Ok(conn) = self.conn.lock() else {
+            return HashMap::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT puuid, tier, division, lp, numeric_score, fetched_at_ms, games, source_kind, parser_version
+             FROM ranked_tier_cache WHERE fetched_at_ms BETWEEN ?1 AND ?2",
+        ) else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map([min_ts, now], RankedCacheEntry::from_row) else {
+            return HashMap::new();
+        };
+        rows.flatten()
+            .map(|entry| (entry.puuid.clone(), entry))
+            .collect()
+    }
+
     pub fn upsert_ranked_cache(&self, entry: &RankedCacheEntry) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             r#"
-            INSERT INTO ranked_tier_cache (puuid, tier, division, lp, numeric_score, fetched_at_ms, games, source_kind)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO ranked_tier_cache (puuid, tier, division, lp, numeric_score, fetched_at_ms, games, source_kind, parser_version)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(puuid) DO UPDATE SET
                 tier = excluded.tier,
                 division = excluded.division,
@@ -1006,7 +732,8 @@ impl MatchStorage {
                 numeric_score = excluded.numeric_score,
                 fetched_at_ms = excluded.fetched_at_ms,
                 games = excluded.games,
-                source_kind = excluded.source_kind
+                source_kind = excluded.source_kind,
+                parser_version = excluded.parser_version
             "#,
             params![
                 &entry.puuid,
@@ -1016,7 +743,8 @@ impl MatchStorage {
                 entry.numeric_score,
                 entry.fetched_at_ms,
                 entry.games as i64,
-                &entry.source_kind
+                &entry.source_kind,
+                entry.parser_version
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -1035,7 +763,12 @@ impl MatchStorage {
         .flatten()
     }
 
-    pub fn set_player_note(&self, puuid: &str, note: &str, updated_at_ms: i64) -> Result<(), String> {
+    pub fn set_player_note(
+        &self,
+        puuid: &str,
+        note: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if note.trim().is_empty() {
             conn.execute("DELETE FROM player_notes WHERE puuid = ?1", params![puuid])
@@ -1079,12 +812,12 @@ impl MatchStorage {
                         r#"
                         SELECT m.match_json
                         FROM match_participants mp
-                        INNER JOIN matches m ON m.game_id = mp.game_id
+                        INNER JOIN matches m ON m.match_key = mp.match_key
                         WHERE mp.puuid = ?1
                           AND mp.game_creation_ms >= ?2
                           AND mp.game_creation_ms < ?3
                           AND mp.game_duration_sec >= ?4
-                        ORDER BY mp.game_creation_ms DESC
+                        ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
                         LIMIT ?5
                         "#,
                     )
@@ -1097,20 +830,21 @@ impl MatchStorage {
                     .map_err(|e| e.to_string())?;
                 rows.flatten().collect()
             } else {
-                let placeholders: Vec<String> =
-                    (0..queue_ids.len()).map(|i| format!("?{}", i + 6)).collect();
+                let placeholders: Vec<String> = (0..queue_ids.len())
+                    .map(|i| format!("?{}", i + 6))
+                    .collect();
                 let in_clause = placeholders.join(", ");
                 let sql = format!(
                     r#"
                     SELECT m.match_json
                     FROM match_participants mp
-                    INNER JOIN matches m ON m.game_id = mp.game_id
+                    INNER JOIN matches m ON m.match_key = mp.match_key
                     WHERE mp.puuid = ?1
                       AND mp.queue_id IN ({in_clause})
                       AND mp.game_creation_ms >= ?2
                       AND mp.game_creation_ms < ?3
                       AND mp.game_duration_sec >= ?4
-                    ORDER BY mp.game_creation_ms DESC
+                    ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
                     LIMIT ?5
                     "#
                 );
@@ -1145,9 +879,9 @@ impl MatchStorage {
         Ok(out)
     }
 
-    /// Lightweight scan of `(game_id, game_creation_ms, upgraded_for_annual)` for matches in range
+    /// Lightweight scan of `(match_key, game_creation_ms, upgraded_for_annual)` for matches in range
     /// without allocating full `NormalizedMatch` vectors when checking sync coverage.
-    pub fn list_player_year_match_meta(
+    pub fn list_player_match_keys_in_range(
         &self,
         puuid: &str,
         queue_ids: &[i64],
@@ -1155,40 +889,43 @@ impl MatchStorage {
         end_ms: i64,
         min_duration_sec: u32,
         limit: usize,
-    ) -> Result<Vec<(i64, i64, bool)>, String> {
+    ) -> Result<Vec<(String, i64, bool)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let lim = limit.clamp(1, 2000) as i64;
         let mut out = Vec::new();
         let schema_needle = format!("\"schemaVer\":{ANNUAL_EXTRAS_SCHEMA_VER}");
 
-        let placeholders: Vec<String> =
-            (0..queue_ids.len()).map(|i| format!("?{}", i + 7)).collect();
+        let placeholders: Vec<String> = (0..queue_ids.len())
+            .map(|i| format!("?{}", i + 7))
+            .collect();
         let in_clause = placeholders.join(", ");
         let sql = if queue_ids.is_empty() {
             r#"
-            SELECT mp.game_id, mp.game_creation_ms, INSTR(m.match_json, ?6) > 0
+            SELECT mp.match_key, mp.game_creation_ms, INSTR(m.match_json, ?6) > 0
+                AND NOT EXISTS (SELECT 1 FROM pending_match_rosters WHERE match_key=m.match_key)
             FROM match_participants mp
-            INNER JOIN matches m ON m.game_id = mp.game_id
+            INNER JOIN matches m ON m.match_key = mp.match_key
             WHERE mp.puuid = ?1
               AND mp.game_creation_ms >= ?2
               AND mp.game_creation_ms < ?3
               AND mp.game_duration_sec >= ?4
-            ORDER BY mp.game_creation_ms DESC
+            ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
             LIMIT ?5
             "#
             .to_string()
         } else {
             format!(
                 r#"
-                SELECT mp.game_id, mp.game_creation_ms, INSTR(m.match_json, ?6) > 0
+                SELECT mp.match_key, mp.game_creation_ms, INSTR(m.match_json, ?6) > 0
+                    AND NOT EXISTS (SELECT 1 FROM pending_match_rosters WHERE match_key=m.match_key)
                 FROM match_participants mp
-                INNER JOIN matches m ON m.game_id = mp.game_id
+                INNER JOIN matches m ON m.match_key = mp.match_key
                 WHERE mp.puuid = ?1
                   AND mp.queue_id IN ({in_clause})
                   AND mp.game_creation_ms >= ?2
                   AND mp.game_creation_ms < ?3
                   AND mp.game_duration_sec >= ?4
-                ORDER BY mp.game_creation_ms DESC
+                ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
                 LIMIT ?5
                 "#
             )
@@ -1208,10 +945,10 @@ impl MatchStorage {
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(bind_vals), |row| {
-                let gid: i64 = row.get(0)?;
+                let key: String = row.get(0)?;
                 let cms: i64 = row.get(1)?;
                 let upgraded: bool = row.get::<_, i64>(2)? != 0;
-                Ok((gid, cms, upgraded))
+                Ok((key, cms, upgraded))
             })
             .map_err(|e| e.to_string())?;
         for item in rows.flatten() {
@@ -1219,27 +956,6 @@ impl MatchStorage {
         }
         out.reverse();
         Ok(out)
-    }
-
-    /// Load all cached numeric ranked scores (puuid -> score) in one query for local MMR anchor estimation.
-    pub fn list_ranked_scores_map(&self) -> HashMap<String, f64> {
-        let Ok(conn) = self.conn.lock() else {
-            return HashMap::new();
-        };
-        let mut map = HashMap::new();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT puuid, numeric_score FROM ranked_tier_cache WHERE numeric_score IS NOT NULL",
-        ) else {
-            return map;
-        };
-        if let Ok(rows) = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        }) {
-            for (p, s) in rows.flatten() {
-                map.insert(p, s);
-            }
-        }
-        map
     }
 
     pub fn get_annual_sync_quota(
@@ -1339,7 +1055,7 @@ fn db_file_path() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    fn mk_match(game_id: i64, queue_id: i64, src: DataSourceKind) -> NormalizedMatch {
+    pub(super) fn mk_match(game_id: i64, queue_id: i64, src: DataSourceKind) -> NormalizedMatch {
         NormalizedMatch {
             game_id,
             platform_match_id: format!("HN1_{game_id}"),
@@ -1397,19 +1113,381 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_matches_without_stale_players_or_losing_user_data() {
+        let store = legacy_store();
+        store.init_schema().unwrap();
+        store.init_schema().unwrap();
+        assert_eq!(store.count_player_matches("stale", &[]), 0);
+        assert_eq!(store.get_player_note("p-1").as_deref(), Some("keep"));
+        assert_eq!(store.get_ranked_cache("p-1", 100, 1_200_000).unwrap().tier, "GOLD");
+        let mut other = mk_match(123, 2400, DataSourceKind::SgpFull);
+        other.platform_match_id = "HN10_123".into();
+        other.game_creation_ms += 1000;
+        assert_eq!(
+            store.upsert_match(&other, 200).unwrap(),
+            UpsertOutcome::Inserted
+        );
+        let list = store.list_player_matches("p-1", &[2400], 10).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].platform_match_id, "HN10_123");
+        assert_eq!(list[1].platform_match_id, "HN1_123");
+    }
+
+    pub(super) fn legacy_store() -> MatchStorage {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE matches (
+                game_id INTEGER PRIMARY KEY, queue_id INTEGER, game_creation_ms INTEGER,
+                game_duration_sec INTEGER, game_mode TEXT, data_source TEXT,
+                match_json TEXT, fetched_at_ms INTEGER
+            );
+            CREATE TABLE match_participants (
+                game_id INTEGER, puuid TEXT, queue_id INTEGER, game_creation_ms INTEGER,
+                game_duration_sec INTEGER, champion_id INTEGER, team_id INTEGER, win INTEGER,
+                kills INTEGER, deaths INTEGER, assists INTEGER, spell1_id INTEGER, spell2_id INTEGER,
+                PRIMARY KEY (game_id, puuid)
+            );
+            CREATE INDEX idx_mp_puuid_time ON match_participants (puuid, game_creation_ms DESC);
+            INSERT INTO match_participants VALUES
+                (123, 'p-1', 2400, 1770000000123, 1100, 25, 100, 1, 10, 4, 22, 32, 4),
+                (123, 'stale', 2400, 1770000000000, 1100, 25, 100, 1, 10, 4, 22, 32, 4);
+            CREATE TABLE player_notes (puuid TEXT PRIMARY KEY, note TEXT, updated_at_ms INTEGER);
+            INSERT INTO player_notes VALUES ('p-1', 'keep', 100);
+            CREATE TABLE ranked_tier_cache (
+                puuid TEXT PRIMARY KEY, tier TEXT, division TEXT, lp INTEGER,
+                numeric_score REAL, fetched_at_ms INTEGER
+            );
+            INSERT INTO ranked_tier_cache VALUES ('p-1', 'GOLD', 'I', 20, 1500, 100);
+            "#,
+        )
+        .unwrap();
+        let old = mk_match(123, 2400, DataSourceKind::SgpFull);
+        conn.execute(
+            "INSERT INTO matches VALUES (123, 2400, ?1, 1100, 'KIWI', 'sgp', ?2, 100)",
+            params![old.game_creation_ms, serde_json::to_string(&old).unwrap()],
+        )
+        .unwrap();
+        MatchStorage::from_connection(conn)
+    }
+
+    #[test]
+    fn migration_does_not_prune_an_index_from_unusable_roster_evidence() {
+        for roster in ["[]", "[{}]", "[null]", r#"[{"puuid":"p-1"},{"puuid":""}]"#] {
+            let store = legacy_store();
+            store.conn.lock().unwrap().execute(
+                "UPDATE matches SET match_json = json_set(match_json, '$.participants', json(?1))",
+                [roster],
+            ).unwrap();
+            store.init_schema().unwrap();
+            assert_eq!(store.count_player_matches("p-1", &[]), 1);
+            assert_eq!(store.count_player_matches("stale", &[]), 1);
+        }
+    }
+
+    #[test]
+    fn only_a_verified_refetch_can_repair_a_mixed_legacy_index() {
+        let store = legacy_store();
+        let mut complete = mk_match(123, 2400, DataSourceKind::SgpFull);
+        complete.participants[0].annual_extras.schema_ver = ANNUAL_EXTRAS_SCHEMA_VER;
+        let template = complete.participants[0].clone();
+        for n in 2..=10 {
+            let mut participant = template.clone();
+            participant.puuid = format!("p-{n}");
+            if n > 5 {
+                participant.team_id = 200;
+            }
+            complete.participants.push(participant);
+        }
+        let mut incomplete = complete.clone();
+        incomplete.participants[9].puuid.clear();
+        let original = serde_json::to_string(&incomplete).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("UPDATE matches SET match_json=?1", [&original])
+                .unwrap();
+            for id in (2..=9)
+                .map(|n| format!("p-{n}"))
+                .chain((1..=9).map(|n| format!("other-{n}")))
+            {
+                conn.execute(
+                    "INSERT INTO match_participants VALUES
+                     (123, ?1, 2400, 1770000000123, 1100, 25, 200, 0, 10, 4, 22, 32, 4)",
+                    [id],
+                )
+                .unwrap();
+            }
+        }
+        store.init_schema().unwrap();
+        // A previous match_key installation can predate the pending marker.
+        store.conn.lock().unwrap().execute_batch("DROP TABLE pending_match_rosters").unwrap();
+        store.init_schema().unwrap();
+        let ready = || store.list_player_match_keys_in_range("p-1", &[2400], 0, i64::MAX, 300, 1).unwrap()[0].2;
+        assert!(!ready(), "annual extras alone cannot certify a mixed roster");
+        for change in [
+            |g: &mut NormalizedMatch| g.participants.truncate(9),
+            |g: &mut NormalizedMatch| g.participants[9].team_id = 100,
+            |g: &mut NormalizedMatch| g.participants[0].puuid = "other-1".into(),
+            |g: &mut NormalizedMatch| g.game_creation_ms += 1,
+            |g: &mut NormalizedMatch| g.platform_match_id.clear(),
+        ] {
+            let mut unverified = complete.clone();
+            change(&mut unverified);
+            assert_eq!(store.upsert_matches_batch(&[unverified], 2).unwrap(), 0);
+        }
+        let saved: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT match_json FROM matches", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, original);
+        assert_eq!(store.count_player_matches("stale", &[]), 1);
+        assert_eq!(
+            store.upsert_match(&complete, 3).unwrap(),
+            UpsertOutcome::Updated
+        );
+        store.init_schema().unwrap();
+        assert!(ready());
+        let restored = store.list_player_matches("p-10", &[], 1).unwrap();
+        assert_eq!(
+            serde_json::to_string(&restored).unwrap(),
+            serde_json::to_string(&[complete.clone()]).unwrap()
+        );
+        for player in &complete.participants {
+            assert_eq!(store.count_player_matches(&player.puuid, &[]), 1);
+        }
+        assert_eq!(store.count_player_matches("stale", &[]), 0);
+        assert_eq!(store.count_player_matches("other-1", &[]), 0);
+        complete.participants.pop();
+        assert_eq!(
+            store.upsert_match(&complete, 4).unwrap(),
+            UpsertOutcome::SkippedIncomplete
+        );
+    }
+
+    #[test]
+    fn failed_migration_preserves_the_original_tables_and_rows() {
+        let store = legacy_store();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE matches SET queue_id = NULL", [])
+            .unwrap();
+        assert!(store.init_schema().is_err());
+        let conn = store.conn.lock().unwrap();
+        let legacy_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM matches JOIN match_participants USING(game_id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_rows, 2);
+    }
+
+    #[test]
+    fn same_game_id_on_two_platforms_keeps_histories_and_participants_separate() {
+        let store = MatchStorage::open_in_memory().unwrap();
+        let hn1 = mk_match(123, 2400, DataSourceKind::SgpFull);
+        let mut hn10 = hn1.clone();
+        hn10.platform_match_id = "HN10_123".into();
+        hn10.participants[0].puuid = "p-10".into();
+        hn10.participants[0].champion_id = 99;
+
+        let counts = store
+            .upsert_matches_batch_counts(&[hn1, hn10], 100)
+            .unwrap();
+        assert_eq!(counts, (2, 2));
+        for (puuid, platform) in [("p-1", "HN1_123"), ("p-10", "HN10_123")] {
+            let list = store.list_player_matches(puuid, &[], 10).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].game_id, 123);
+            assert_eq!(list[0].platform_match_id, platform);
+            assert_eq!(list[0].participants[0].puuid, puuid);
+            assert_eq!(
+                store.latest_player_platform_match_id(puuid).as_deref(),
+                Some(platform)
+            );
+        }
+        let targets = ["p-10".to_string()];
+        assert!(store
+            .query_familiar_encounters_sql("p-1", &targets, 300, 20)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .query_recent_teammate_counts_sql("p-1", &[2400], &targets, 300, 20)
+            .unwrap()
+            .is_empty());
+        let filtered = store
+            .list_player_champion_matches_filtered("p-1", &[], &[25], 300, 20)
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].platform_match_id, "HN1_123");
+    }
+
+    #[test]
+    fn tied_times_use_the_same_match_key_order_for_both_range_queries() {
+        let store = MatchStorage::open_in_memory().unwrap();
+        let hn1 = mk_match(123, 2400, DataSourceKind::SgpFull);
+        let mut hn10 = hn1.clone();
+        hn10.platform_match_id = "HN10_123".into();
+        store.upsert_matches_batch(&[hn10, hn1], 100).unwrap();
+        // Lexicographically HN1_123 sorts after HN10_123.
+        for queues in [&[][..], &[2400][..], &[2400, 3270][..]] {
+            let games = store
+                .list_player_matches_in_range("p-1", queues, 0, i64::MAX, 300, 1)
+                .unwrap();
+            let keys = store
+                .list_player_match_keys_in_range("p-1", queues, 0, i64::MAX, 300, 1)
+                .unwrap();
+            assert_eq!(games[0].match_key(), "HN1_123");
+            assert_eq!(keys[0].0, games[0].match_key());
+            assert_eq!(
+                store.list_player_matches("p-1", queues, 1).unwrap()[0].match_key(),
+                games[0].match_key()
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_platform_lookup_skips_newer_unknown_matches() {
+        let store = MatchStorage::open_in_memory().unwrap();
+        let mut known = mk_match(123, 2400, DataSourceKind::SgpFull);
+        known.platform_match_id = " hn10_123 ".into();
+        assert_eq!(
+            known.match_key(),
+            match_key("HN10", 123, known.game_creation_ms)
+        );
+        let mut unknown = mk_match(124, 2400, DataSourceKind::SgpFull);
+        unknown.platform_match_id.clear();
+        store.upsert_matches_batch(&[known, unknown], 100).unwrap();
+        assert_eq!(
+            store.latest_player_platform_match_id("p-1").as_deref(),
+            Some("HN10_123")
+        );
+    }
+
+    #[test]
+    fn failed_roster_insert_rolls_back_batch_and_restores_original_match() {
+        let store = MatchStorage::open_in_memory().unwrap();
+        let mut game = mk_match(123, 2400, DataSourceKind::SgpFull);
+        store.upsert_match(&game, 100).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_new_players BEFORE INSERT ON match_participants
+             WHEN NEW.puuid = 'fail' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+            )
+            .unwrap();
+        game.participants[0].puuid = "fail".into();
+        let new = mk_match(124, 2400, DataSourceKind::SgpFull);
+        assert!(store.upsert_matches_batch(&[new, game], 200).is_err());
+        let remaining = store.list_player_matches("p-1", &[], 10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].game_id, 123);
+        assert_eq!(remaining[0].participants[0].puuid, "p-1");
+    }
+
+    #[test]
+    fn legacy_json_without_platform_can_still_upgrade() {
+        let store = legacy_store();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE matches SET data_source = 'lcu', match_json = json_set(
+                 json_remove(match_json, '$.platformMatchId'), '$.dataSource', 'lcuDetailFallback'
+             )",
+                [],
+            )
+            .unwrap();
+        store.init_schema().unwrap();
+        let known = mk_match(123, 2400, DataSourceKind::SgpFull);
+        assert_eq!(
+            store.upsert_match(&known, 200).unwrap(),
+            UpsertOutcome::Upgraded
+        );
+        assert_eq!(store.count_player_matches("p-1", &[]), 1);
+        assert_eq!(
+            store.existing_source("HN1_123"),
+            Some(DataSourceKind::SgpFull)
+        );
+    }
+
+    #[test]
+    fn replacing_the_same_source_drops_stale_participants() {
+        let store = MatchStorage::open_in_memory().unwrap();
+        let mut game = mk_match(123, 2400, DataSourceKind::SgpFull);
+        store.upsert_match(&game, 100).unwrap();
+        game.participants[0].puuid = "p-new".into();
+        assert_eq!(
+            store.upsert_match(&game, 200).unwrap(),
+            UpsertOutcome::Updated
+        );
+        assert_eq!(store.count_player_matches("p-1", &[]), 0);
+        assert_eq!(store.count_player_matches("p-new", &[]), 1);
+    }
+
+    #[test]
+    fn platformless_lcu_upgrades_only_with_matching_time_and_participant() {
+        let store = MatchStorage::open_in_memory().unwrap();
+        let mut lcu = mk_match(123, 2400, DataSourceKind::LcuDetailFallback);
+        lcu.platform_match_id.clear();
+        store.upsert_match(&lcu, 100).unwrap();
+        let sgp = mk_match(123, 2400, DataSourceKind::SgpFull);
+        let mut other = sgp.clone();
+        other.platform_match_id = "HN10_123".into();
+        other.participants[0].puuid = "p-10".into();
+        assert_eq!(
+            store.upsert_match(&other, 200).unwrap(),
+            UpsertOutcome::Inserted
+        );
+        assert_eq!(
+            store.upsert_match(&sgp, 300).unwrap(),
+            UpsertOutcome::Upgraded
+        );
+        assert_eq!(
+            store.upsert_match(&lcu, 400).unwrap(),
+            UpsertOutcome::SkippedDowngrade
+        );
+        assert_eq!(store.count_player_matches("p-1", &[]), 1);
+        assert_eq!(store.count_player_matches("p-10", &[]), 1);
+        lcu.game_creation_ms += 1000;
+        assert_eq!(
+            store.upsert_match(&lcu, 500).unwrap(),
+            UpsertOutcome::Inserted
+        );
+        assert_eq!(store.count_player_matches("p-1", &[]), 2);
+    }
+
+    #[test]
     fn upgrades_lcu_to_sgp_and_never_downgrades_sgp_to_lcu() {
         let store = MatchStorage::open_in_memory().unwrap();
         let lcu_m = mk_match(1001, 2400, DataSourceKind::LcuDetailFallback);
         store.upsert_match(&lcu_m, 100).unwrap();
-        assert_eq!(store.existing_source(1001), Some(DataSourceKind::LcuDetailFallback));
+        assert_eq!(
+            store.existing_source("HN1_1001"),
+            Some(DataSourceKind::LcuDetailFallback)
+        );
 
         let sgp_m = mk_match(1001, 2400, DataSourceKind::SgpFull);
         store.upsert_match(&sgp_m, 200).unwrap();
-        assert_eq!(store.existing_source(1001), Some(DataSourceKind::SgpFull));
+        assert_eq!(
+            store.existing_source("HN1_1001"),
+            Some(DataSourceKind::SgpFull)
+        );
 
         // Attempt downgrade must be ignored
         store.upsert_match(&lcu_m, 300).unwrap();
-        assert_eq!(store.existing_source(1001), Some(DataSourceKind::SgpFull));
+        assert_eq!(
+            store.existing_source("HN1_1001"),
+            Some(DataSourceKind::SgpFull)
+        );
 
         let list = store.list_player_matches("p-1", &[2400, 3270], 20).unwrap();
         assert_eq!(list.len(), 1);
@@ -1429,15 +1507,34 @@ mod tests {
             fetched_at_ms: 1_000_000,
             games: 80,
             source_kind: "solo_current".to_string(),
+            parser_version: RANK_PARSER_VERSION,
         };
         store.upsert_ranked_cache(&entry).unwrap();
-        let got = store.get_ranked_cache("p-1", 900_000).unwrap();
+        let got = store.get_ranked_cache("p-1", 900_000, 1_200_000).unwrap();
         assert_eq!(got.games, 80);
+        assert_eq!(got.parser_version, RANK_PARSER_VERSION);
+        assert!(store.get_ranked_cache("p-1", 0, 999_999).is_none());
+        assert!(store.list_fresh_ranked_entries(0, 999_999).is_empty());
         assert_eq!(got.source_kind, "solo_current");
-        assert!(store.get_ranked_cache("p-1", 1_100_000).is_none());
+        assert!(store.get_ranked_cache("p-1", 1_100_000, 1_200_000).is_none());
+        store
+            .upsert_ranked_cache(&RankedCacheEntry {
+                puuid: "stale".into(),
+                fetched_at_ms: 999_999,
+                ..entry
+            })
+            .unwrap();
+        let fresh = store.list_fresh_ranked_entries(1_000_000, 1_200_000);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh["p-1"].numeric_score, Some(2645.0));
+        assert_eq!(fresh["p-1"].source_kind, "solo_current");
+        assert_eq!(fresh["p-1"].games, 80);
 
         store.set_player_note("p-1", "海斗神级辅助", 500).unwrap();
-        assert_eq!(store.get_player_note("p-1").as_deref(), Some("海斗神级辅助"));
+        assert_eq!(
+            store.get_player_note("p-1").as_deref(),
+            Some("海斗神级辅助")
+        );
         store.set_player_note("p-1", "   ", 600).unwrap();
         assert_eq!(store.get_player_note("p-1"), None);
     }
@@ -1466,8 +1563,8 @@ mod tests {
         let written = store.upsert_matches_batch(&[m1, m2], 500).unwrap();
         assert_eq!(written, 2);
 
-        assert!(store.are_all_known_sgp(&[2001, 2002]));
-        assert!(!store.are_all_known_sgp(&[2001, 9999]));
+        assert!(store.are_all_known_sgp(&["HN1_2001".into(), "HN10_2002".into()]));
+        assert!(!store.are_all_known_sgp(&["HN1_2001".into(), "HN1_2002".into()]));
         assert_eq!(
             store.latest_player_platform_match_id("p-1").as_deref(),
             Some("HN10_2002")
@@ -1482,8 +1579,14 @@ mod tests {
                 350,
             )
             .unwrap();
-        assert_eq!(fam.get("p-ally").map(|v| (v.0, v.1, v.2, v.3)), Some((2, 2, 0, 0)));
-        assert_eq!(fam.get("p-enemy").map(|v| (v.0, v.1, v.2, v.3)), Some((0, 0, 2, 2)));
+        assert_eq!(
+            fam.get("p-ally").map(|v| (v.0, v.1, v.2, v.3)),
+            Some((2, 2, 0, 0))
+        );
+        assert_eq!(
+            fam.get("p-enemy").map(|v| (v.0, v.1, v.2, v.3)),
+            Some((0, 0, 2, 2))
+        );
 
         // Champion filter returns ONLY the 1 match where p-1 played champion 99
         let filtered = store
@@ -1535,7 +1638,9 @@ mod tests {
             .unwrap();
         assert_eq!((w1, ins1), (2, 2));
         // Re-upserting same SGP row updates without counting as inserted/upgraded
-        let (w2, ins2) = store.upsert_matches_batch_counts(&[m1.clone()], 600).unwrap();
+        let (w2, ins2) = store
+            .upsert_matches_batch_counts(&[m1.clone()], 600)
+            .unwrap();
         assert_eq!((w2, ins2), (1, 0));
 
         // Newer LCU fallback match with empty platformMatchId must not mask earlier SGP shard prefix
@@ -1560,7 +1665,7 @@ mod tests {
         assert_eq!(matches[1].game_id, 3002);
 
         let meta = store
-            .list_player_year_match_meta(
+            .list_player_match_keys_in_range(
                 "p-1",
                 &[2400, 3270],
                 1_749_000_000_000,
@@ -1571,8 +1676,15 @@ mod tests {
             .unwrap();
         assert_eq!(meta.len(), 2);
         // Ordered chronological ASC by game_creation_ms (so existing_meta.first() yields earliest_ms)
-        assert_eq!(meta[0], (3001, 1_750_000_000_000, true));
-        assert_eq!(meta[1], (3002, 1_750_000_010_000, false));
+        assert_eq!(meta[0], ("HN10_3001".into(), 1_750_000_000_000, true));
+        assert_eq!(
+            meta[1],
+            (
+                "unknown:3002:1750000010000".into(),
+                1_750_000_010_000,
+                false
+            )
+        );
 
         // Verify EXPLAIN QUERY PLAN uses idx_mp_puuid_time without TEMP B-TREE for empty-queue range & latest platform ID
         let conn = store.conn.lock().unwrap();
@@ -1582,19 +1694,25 @@ mod tests {
                 EXPLAIN QUERY PLAN
                 SELECT m.match_json
                 FROM match_participants mp
-                INNER JOIN matches m ON m.game_id = mp.game_id
+                INNER JOIN matches m ON m.match_key = mp.match_key
                 WHERE mp.puuid = ?1
                   AND mp.game_creation_ms >= ?2
                   AND mp.game_creation_ms < ?3
                   AND mp.game_duration_sec >= ?4
-                ORDER BY mp.game_creation_ms DESC
+                ORDER BY mp.game_creation_ms DESC, mp.match_key DESC
                 LIMIT ?5
                 "#,
             )
             .unwrap();
         let details: Vec<String> = explain
             .query_map(
-                params!["p-1", 1_749_000_000_000i64, 1_760_000_000_000i64, 300i64, 100i64],
+                params![
+                    "p-1",
+                    1_749_000_000_000i64,
+                    1_760_000_000_000i64,
+                    300i64,
+                    100i64
+                ],
                 |row| row.get::<_, String>(3),
             )
             .unwrap()

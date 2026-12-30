@@ -248,13 +248,99 @@ use std::time::Instant;
 
         // Single-slot transient miss (e.g. cursor hover dims 1 of 3 cards) -> keep silent & preserve last_ids!
         let three = vec![mk_slot(0, Some(1004)), mk_slot(1, Some(1088)), mk_slot(2, Some(1022))];
+        let mut rolling = AugmentWatchTracker::default();
+        rolling.step(&three);
+        rolling.reroll(2);
+        assert_eq!(rolling.confirmed_ids(), &[Some(1004), Some(1088), None]);
+        assert!(!rolling.can_skip_titles());
+        let mut flipping = three.clone();
+        assert!(rolling.mask_pending_rerolls(&mut flipping));
+        assert!(!flipping[2].matched);
+        assert_eq!(flipping[2].slot_index, 2);
+        rolling.step(&flipping);
+        assert_eq!(rolling.confirmed_ids()[2], None);
+        let mut replacement = three.clone();
+        replacement[2] = mk_slot(2, Some(2003));
+        assert!(!rolling.mask_pending_rerolls(&mut replacement));
+        assert_eq!(rolling.step(&replacement), AugmentWatchAction::EmitAndKeepWatching);
+        assert_eq!(rolling.confirmed_ids()[2], Some(2003));
         assert_eq!(tracker.step(&three), AugmentWatchAction::EmitAndKeepWatching);
         let hover_drop = vec![mk_slot(0, Some(1004)), mk_slot(1, Some(1088)), mk_slot(2, None)];
         assert_eq!(tracker.step(&hover_drop), AugmentWatchAction::KeepWatchingSilent);
         assert_eq!(tracker.last_ids[2], Some(1022));
+        // A one-frame visual hold is never a safe click target or a cache hit.
+        assert!(!tracker.can_skip_titles());
+        assert_eq!(tracker.confirmed_ids()[2], None);
+        let click = resolve_watcher_dismiss(&WatcherDismissContext {
+            dismissed_by_tracker: true,
+            confirmed_click: true,
+            clicked_slot: Some(2),
+            recent_hovered_slot: None,
+            clean_zero_match_streak: 2,
+            riot_foreground: true,
+            last_ids: tracker.confirmed_ids(),
+        });
+        assert_eq!(click.picked_augment_id, None);
+        // A score update may have published this partial frame. Reconfirming
+        // the original card must restore it before static reuse is allowed.
+        assert_eq!(tracker.step(&three), AugmentWatchAction::EmitAndKeepWatching);
+        assert!(tracker.can_skip_titles());
+        assert_eq!(tracker.step(&hover_drop), AugmentWatchAction::KeepWatchingSilent);
+        assert_eq!(tracker.step(&hover_drop), AugmentWatchAction::EmitAndKeepWatching);
+        assert_eq!(tracker.last_ids[2], None);
+        assert_eq!(tracker.step(&three), AugmentWatchAction::EmitAndKeepWatching);
+        assert!(tracker.can_skip_titles());
+        assert_eq!(tracker.confirmed_ids()[2], Some(1022));
 
+        // A tab overlay may leave two or more plausible titles visible.
+        assert_eq!(tracker.step_with_context(&initial, true, false), AugmentWatchAction::KeepWatchingSilent);
+        assert_eq!(tracker.confirmed_ids(), &[Some(1004), Some(1088), Some(1022)]);
         // Tab held while all 3 cards occluded -> pause miss counting completely!
         let gone = vec![mk_slot(0, None), mk_slot(1, None), mk_slot(2, None)];
+        let mut quick = AugmentWatchTracker::default();
+        quick.step(&three);
+        quick.reroll(2);
+        quick.observe_frame(&gone, true, true);
+        assert_eq!(quick.observe_frame(&gone, true, true), AugmentWatchAction::DismissOverlay);
+        let decision = resolve_watcher_dismiss(&WatcherDismissContext {
+            dismissed_by_tracker: true, confirmed_click: true, clicked_slot: Some(2),
+            recent_hovered_slot: None, clean_zero_match_streak: quick.clean_zero_match_streak,
+            riot_foreground: true, last_ids: quick.confirmed_ids(),
+        });
+        assert!(decision.advance_round);
+        assert_eq!(decision.picked_augment_id, None);
+
+        let mut interrupted = AugmentWatchTracker::default();
+        interrupted.step(&three);
+        interrupted.observe_frame(&gone, false, true);
+        interrupted.observe_frame(&gone, false, true);
+        interrupted.scan_failed();
+        for _ in 0..4 {
+            assert_eq!(interrupted.observe_frame(&gone, false, true), AugmentWatchAction::KeepWatchingSilent);
+        }
+        assert_eq!(interrupted.observe_frame(&gone, false, true), AugmentWatchAction::DismissOverlay);
+        assert_eq!(interrupted.clean_zero_match_streak, 5);
+        let mut noisy = AugmentWatchTracker::default();
+        noisy.step(&three);
+        for _ in 0..2 {
+            for _ in 0..4 {
+                assert_eq!(noisy.observe_frame(&gone, false, true), AugmentWatchAction::KeepWatchingSilent);
+            }
+            noisy.scan_failed();
+        }
+        noisy.observe_frame(&gone, false, true);
+        assert_eq!(noisy.observe_frame(&gone, false, true), AugmentWatchAction::DismissOverlay);
+        assert!(noisy.lost_tracking());
+        assert!(noisy.clean_zero_match_streak < 5);
+        noisy.pause_for_scoreboard(false);
+        assert!(!noisy.lost_tracking());
+        noisy.step(&three);
+        noisy.pause_for_scoreboard(false);
+        noisy.observe_frame(&gone, true, true);
+        assert_eq!(noisy.confirmed_ids()[2], None);
+        noisy.step(&three);
+        noisy.pause_for_scoreboard(true);
+        assert_eq!(noisy.confirmed_ids()[2], Some(1022));
         for _ in 0..20 {
             assert_eq!(tracker.step_with_context(&gone, true, false), AugmentWatchAction::KeepWatchingSilent);
         }
@@ -262,6 +348,23 @@ use std::time::Instant;
 
         // Single-slot background noise after modal closed MUST NOT lock overlay forever (dismisses at 7th frame)!
         let one_left = vec![mk_slot(0, Some(1004)), mk_slot(1, None), mk_slot(2, None)];
+        let mut weak = AugmentWatchTracker::default();
+        weak.observe_frame(&three, false, true);
+        weak.observe_frame(&one_left, false, true);
+        for _ in 0..4 {
+            assert_eq!(weak.observe_frame(&gone, false, true), AugmentWatchAction::KeepWatchingSilent);
+        }
+        assert_eq!(weak.observe_frame(&gone, false, true), AugmentWatchAction::DismissOverlay);
+        let mut uncertain = AugmentWatchTracker::default();
+        uncertain.step(&three);
+        uncertain.step(&one_left);
+        assert_eq!(uncertain.confirmed_ids(), &[Some(1004), None, None]);
+        assert_eq!(uncertain.step_with_context(&gone, false, true), AugmentWatchAction::DismissOverlay);
+        assert_eq!(uncertain.confirmed_ids()[2], None);
+        let mut after_pick = AugmentWatchTracker::default();
+        after_pick.step(&three);
+        after_pick.step_with_context(&gone, false, true);
+        assert_eq!(after_pick.confirmed_ids()[2], Some(1022));
         for _ in 0..6 {
             assert_eq!(tracker.step_with_context(&one_left, false, false), AugmentWatchAction::KeepWatchingSilent);
         }

@@ -15,9 +15,15 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 pub enum LcuWsEvent {
     Connected,
     GameflowPhaseChanged(GameflowPhase),
-    GameflowSessionChanged { queue_id: Option<i64> },
+    GameflowSessionChanged {
+        queue_id: Option<i64>,
+        game_id: Option<i64>,
+    },
     ChampSelectUpdated,
-    CurrentSummonerUpdated { deleted: bool },
+    CurrentSummonerUpdated {
+        deleted: bool,
+        puuid: Option<String>,
+    },
     Disconnected(String),
 }
 
@@ -46,13 +52,10 @@ pub fn parse_wamp_frame(raw: &str) -> Option<LcuWsEvent> {
     }
 
     if topic == "OnJsonApiEvent_lol-gameflow_v1_session" {
-        let queue_id = payload
-            .get("data")
-            .and_then(|d| d.get("gameData"))
-            .and_then(|g| g.get("queue"))
-            .and_then(|q| q.get("id"))
-            .and_then(|id| id.as_i64());
-        return Some(LcuWsEvent::GameflowSessionChanged { queue_id });
+        let game = &payload["data"]["gameData"];
+        let queue_id = game["queue"]["id"].as_i64().filter(|id| *id > 0);
+        let game_id = game["gameId"].as_i64().filter(|id| *id > 0);
+        return Some(LcuWsEvent::GameflowSessionChanged { queue_id, game_id });
     }
 
     if topic == "OnJsonApiEvent_lol-champ-select_v1_session" {
@@ -74,7 +77,12 @@ pub fn parse_wamp_frame(raw: &str) -> Option<LcuWsEvent> {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let deleted = ev_type.eq_ignore_ascii_case("Delete");
-        return Some(LcuWsEvent::CurrentSummonerUpdated { deleted });
+        let puuid = payload["data"]["puuid"]
+            .as_str()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        return Some(LcuWsEvent::CurrentSummonerUpdated { deleted, puuid });
     }
 
     None
@@ -207,6 +215,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_port_events_distinguish_accounts_and_consecutive_games() {
+        let account = r#"[8,"OnJsonApiEvent_lol-summoner_v1_current-summoner",{"data":{"puuid":"first"},"eventType":"Update"}]"#;
+        let game = r#"[8,"OnJsonApiEvent_lol-gameflow_v1_session",{"data":{"gameData":{"gameId":123,"queue":{"id":2400}}}}]"#;
+        assert_ne!(
+            parse_wamp_frame(account),
+            parse_wamp_frame(&account.replace("first", "second"))
+        );
+        assert_ne!(
+            parse_wamp_frame(game),
+            parse_wamp_frame(&game.replace("123", "456"))
+        );
+    }
+
+    #[test]
     fn parses_gameflow_phase_wamp_event() {
         let raw = r#"[8,"OnJsonApiEvent_lol-gameflow_v1_gameflow-phase",{"data":"InProgress","eventType":"Update","uri":"/lol-gameflow/v1/gameflow-phase"}]"#;
         assert_eq!(
@@ -220,7 +242,17 @@ mod tests {
         let raw = r#"[8,"OnJsonApiEvent_lol-gameflow_v1_session",{"data":{"gameData":{"queue":{"id":2400}}},"eventType":"Update","uri":"/lol-gameflow/v1/session"}]"#;
         assert_eq!(
             parse_wamp_frame(raw),
-            Some(LcuWsEvent::GameflowSessionChanged { queue_id: Some(2400) })
+            Some(LcuWsEvent::GameflowSessionChanged {
+                queue_id: Some(2400),
+                game_id: None
+            })
+        );
+        assert_eq!(
+            parse_wamp_frame(&raw.replace("2400", "0")),
+            Some(LcuWsEvent::GameflowSessionChanged {
+                queue_id: None,
+                game_id: None
+            })
         );
     }
 
@@ -238,19 +270,28 @@ mod tests {
         let upd = r#"[8,"OnJsonApiEvent_lol-summoner_v1_current-summoner",{"data":{"puuid":"abc"},"eventType":"Update","uri":"/lol-summoner/v1/current-summoner"}]"#;
         assert_eq!(
             parse_wamp_frame(upd),
-            Some(LcuWsEvent::CurrentSummonerUpdated { deleted: false })
+            Some(LcuWsEvent::CurrentSummonerUpdated {
+                deleted: false,
+                puuid: Some("abc".into())
+            })
         );
 
         let cre = r#"[8,"OnJsonApiEvent_lol-summoner_v1_current-summoner",{"data":{"puuid":"abc"},"eventType":"Create","uri":"/lol-summoner/v1/current-summoner"}]"#;
         assert_eq!(
             parse_wamp_frame(cre),
-            Some(LcuWsEvent::CurrentSummonerUpdated { deleted: false })
+            Some(LcuWsEvent::CurrentSummonerUpdated {
+                deleted: false,
+                puuid: Some("abc".into())
+            })
         );
 
         let del = r#"[8,"OnJsonApiEvent_lol-summoner_v1_current-summoner",{"data":null,"eventType":"Delete","uri":"/lol-summoner/v1/current-summoner"}]"#;
         assert_eq!(
             parse_wamp_frame(del),
-            Some(LcuWsEvent::CurrentSummonerUpdated { deleted: true })
+            Some(LcuWsEvent::CurrentSummonerUpdated {
+                deleted: true,
+                puuid: None
+            })
         );
     }
 }

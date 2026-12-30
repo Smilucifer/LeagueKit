@@ -1,4 +1,7 @@
+mod augment;
 mod emit;
+mod hero_build;
+mod hex_data;
 mod post_game;
 pub use emit::emit_overlay_preview;
 use emit::*;
@@ -22,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,36 +59,6 @@ pub struct MatchesAutoSyncedEvent {
 }
 
 type PersonalAugmentCacheEntry = (String, u64, HashMap<u32, (u32, u32)>);
-type HeroBuildInflightMap = HashMap<i64, (u64, watch::Receiver<Option<Arc<HexHeroBuildDetail>>>)>;
-
-/// RAII guard ensuring `hero_build_inflight` never leaks a champion key if an async fetch is
-/// cancelled/aborted, and never removes a newer `force_refresh` entry registered under a higher seq.
-struct HeroBuildInflightGuard<'a> {
-    map: &'a StdMutex<HeroBuildInflightMap>,
-    champion_id: i64,
-    seq: u64,
-    tx: Option<watch::Sender<Option<Arc<HexHeroBuildDetail>>>>,
-}
-
-impl<'a> HeroBuildInflightGuard<'a> {
-    fn finish(mut self, result: Option<Arc<HexHeroBuildDetail>>) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(result);
-        }
-    }
-}
-
-impl Drop for HeroBuildInflightGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.lock() {
-            if guard.get(&self.champion_id).is_some_and(|(s, _)| *s == self.seq) {
-                guard.remove(&self.champion_id);
-            }
-        }
-        // Dropping `self.tx` (if not already sent in `finish`) wakes any waiting receivers immediately.
-        let _ = self.tx.take();
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DerivedLiveCacheKey {
@@ -163,12 +136,9 @@ pub struct AppRuntimeState {
     pub hex_data: RwLock<Arc<HexDataSnapshot>>,
     pub patch_notes: RwLock<Arc<PatchNotesSnapshot>>,
     pub ddragon_load_lock: AsyncMutex<()>,
-    pub hex_data_load_lock: AsyncMutex<()>,
+    hex_loads: hex_data::HexLoads,
     pub patch_notes_load_lock: AsyncMutex<()>,
-    pub hero_builds: RwLock<HashMap<i64, Arc<HexHeroBuildDetail>>>,
-    hero_build_inflight: StdMutex<HeroBuildInflightMap>,
-    hero_build_req_seq: AtomicU64,
-    hero_build_latest_written: StdMutex<HashMap<i64, u64>>,
+    hero_builds: Arc<hero_build::HeroBuildCache>,
     derived_live_cache: RwLock<Option<DerivedLiveCache>>,
     pub live_game: RwLock<LiveGameSnapshot>,
     pub live_client: RwLock<LiveClientSnapshot>,
@@ -176,7 +146,7 @@ pub struct AppRuntimeState {
     pub last_ocr_result: RwLock<Option<OcrAugmentResultEvent>>,
     pub picked_augments: RwLock<Vec<u32>>,
     pub big_data_stages: RwLock<Arc<BigDataStageSnapshot>>,
-    pub big_data_load_lock: AsyncMutex<()>,
+    big_data_load_lock: AsyncMutex<hex_data::SourceRetry>,
     pub auto_detect: RwLock<ocr::AutoDetectWindowController>,
     /// Cached personal augment history `(puuid, match_db_write_gen, map)` pre-warmed as soon as
     /// LCU connects in lobby and invalidated only when post-game sync stores new matches.
@@ -195,6 +165,7 @@ pub struct AppRuntimeState {
     pub live_http: Client,
     pub hex_http: Client,
     pub sgp_cursors: RwLock<HashMap<(String, String), SgpTagCursor>>,
+    pub rank_hydrator: crate::lcu::matches::lobby::RankHydrator,
     pub annual_report_sync_lock: AsyncMutex<()>,
     pub annual_report_cancel: Arc<AtomicBool>,
     pub annual_report_epoch: AtomicU64,
@@ -204,6 +175,7 @@ impl AppRuntimeState {
     pub fn new(
         hotkey_tx: mpsc::UnboundedSender<HotkeyAction>,
         refresh_tx: mpsc::UnboundedSender<oneshot::Sender<ConnectionSnapshot>>,
+        storage: MatchStorage,
     ) -> Self {
         let layout = overlay::load_layout_config();
         let hotkeys = Arc::new(HotkeyManager::start(
@@ -211,10 +183,6 @@ impl AppRuntimeState {
             layout.toggle_side_hotkey.clone(),
             hotkey_tx,
         ));
-        let storage = MatchStorage::open_default().unwrap_or_else(|e| {
-            tracing::warn!("Falling back to in-memory SQLite storage: {e}");
-            MatchStorage::open_in_memory().expect("in-memory sqlite")
-        });
         let lcu_http = lcu::build_lcu_http_client().expect("build shared LCU HTTP client");
         let sgp_http = Client::builder()
             .timeout(Duration::from_secs(10))
@@ -246,12 +214,9 @@ impl AppRuntimeState {
             hex_data: RwLock::new(Arc::new(HexDataSnapshot::default())),
             patch_notes: RwLock::new(Arc::new(PatchNotesSnapshot::default())),
             ddragon_load_lock: AsyncMutex::new(()),
-            hex_data_load_lock: AsyncMutex::new(()),
+            hex_loads: Default::default(),
             patch_notes_load_lock: AsyncMutex::new(()),
-            hero_builds: RwLock::new(HashMap::new()),
-            hero_build_inflight: StdMutex::new(HashMap::new()),
-            hero_build_req_seq: AtomicU64::new(0),
-            hero_build_latest_written: StdMutex::new(HashMap::new()),
+            hero_builds: Default::default(),
             derived_live_cache: RwLock::new(None),
             live_game: RwLock::new(LiveGameSnapshot::default()),
             live_client: RwLock::new(LiveClientSnapshot::default()),
@@ -259,7 +224,7 @@ impl AppRuntimeState {
             last_ocr_result: RwLock::new(None),
             picked_augments: RwLock::new(Vec::new()),
             big_data_stages: RwLock::new(Arc::new(BigDataStageSnapshot::default())),
-            big_data_load_lock: AsyncMutex::new(()),
+            big_data_load_lock: Default::default(),
             auto_detect: RwLock::new(ocr::AutoDetectWindowController::default()),
             personal_aug_cache: RwLock::new(None),
             match_db_write_gen: AtomicU64::new(0),
@@ -276,6 +241,7 @@ impl AppRuntimeState {
             live_http,
             hex_http,
             sgp_cursors: RwLock::new(HashMap::new()),
+            rank_hydrator: Default::default(),
             annual_report_sync_lock: AsyncMutex::new(()),
             annual_report_cancel: Arc::new(AtomicBool::new(false)),
             annual_report_epoch: AtomicU64::new(0),
@@ -336,52 +302,6 @@ impl AppRuntimeState {
         }
     }
 
-    /// Singleflight 101 + AramKit high-Elo catalog loader (eliminates startup WebView2 thundering herd).
-    pub async fn ensure_hex_data_loaded(
-        &self,
-        force_refresh: bool,
-        app: Option<&AppHandle>,
-    ) -> (Arc<HexDataSnapshot>, bool) {
-        if !force_refresh {
-            let cur = Arc::clone(&*self.hex_data.read().await);
-            if !cur.augments.is_empty() && !cur.high_elo_heroes.is_empty() {
-                return (cur, false);
-            }
-        }
-        let _guard = self.hex_data_load_lock.lock().await;
-        if !force_refresh {
-            let cur = Arc::clone(&*self.hex_data.read().await);
-            if !cur.augments.is_empty() && !cur.high_elo_heroes.is_empty() {
-                return (cur, false);
-            }
-        }
-        let (loaded, he_ranks) = tokio::join!(
-            hex101::load_or_fetch_hex_data(&self.hex_http, force_refresh),
-            crate::sources::aramkit::load_or_fetch_high_elo_champion_rankings(
-                &self.hex_http,
-                force_refresh
-            )
-        );
-        let existing = Arc::clone(&*self.hex_data.read().await);
-        let merged = crate::commands::catalog::merge_hex_snapshot(&existing, loaded, he_ranks);
-        if !merged.catalog.is_empty()
-            || !merged.augments.is_empty()
-            || !merged.high_elo_heroes.is_empty()
-        {
-            let arc = Arc::new(merged);
-            {
-                let mut w = self.hex_data.write().await;
-                *w = Arc::clone(&arc);
-            }
-            self.bump_catalog_version();
-            if let Some(ah) = app {
-                let _ = ah.emit("hexdata:ready", true);
-            }
-            (arc, true)
-        } else {
-            (Arc::new(merged), false)
-        }
-    }
 
     /// Singleflight patch-notes loader that cleanly waits on DDragon + HexData singleflight
     /// so Chinese champion/augment names always resolve cleanly with zero duplicate HTTP fetches.
@@ -445,7 +365,7 @@ impl AppRuntimeState {
             if !force && !st.big_data_stages.read().await.by_augment.is_empty() {
                 return;
             }
-            let _guard = if force {
+            let mut retry = if force {
                 st.big_data_load_lock.lock().await
             } else {
                 match st.big_data_load_lock.try_lock() {
@@ -453,11 +373,12 @@ impl AppRuntimeState {
                     Err(_) => return,
                 }
             };
-            if !force && !st.big_data_stages.read().await.by_augment.is_empty() {
+            if !retry.due(force, Instant::now()) {
                 return;
             }
             let bd =
                 crate::sources::aramkit::load_or_fetch_bigdata_stages(&st.hex_http, force).await;
+            retry.record(!bd.by_augment.is_empty(), Instant::now());
             if !bd.by_augment.is_empty() {
                 let mut guard = st.big_data_stages.write().await;
                 *guard = Arc::new(bd);
@@ -478,105 +399,6 @@ impl AppRuntimeState {
         discover_credentials_blocking().await
     }
 
-    pub async fn ensure_hero_build(
-        &self,
-        app: &AppHandle,
-        champion_id: i64,
-        force_refresh: bool,
-    ) -> Arc<HexHeroBuildDetail> {
-        if champion_id <= 0 {
-            return Arc::new(HexHeroBuildDetail::default());
-        }
-        let has_payload = |b: &HexHeroBuildDetail| {
-            !b.augments.is_empty()
-                || !b.core.is_empty()
-                || !b.starter.is_empty()
-                || !b.boots.is_empty()
-                || !b.situational.is_empty()
-                || (!b.skills.is_empty() && b.notice.is_none())
-        };
-        if !force_refresh {
-            if let Some(cached) = self.hero_builds.read().await.get(&champion_id).cloned() {
-                if has_payload(&cached) {
-                    emit_hero_build_targeted(app, &*cached);
-                    return cached;
-                }
-            }
-            // Singleflight dedup: if another task is already fetching this hero, await its watch
-            // channel (bounded by 12s) instead of returning an empty default after 180ms.
-            let existing_rx = self
-                .hero_build_inflight
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&champion_id).map(|(_, rx)| rx.clone()));
-            if let Some(mut rx) = existing_rx {
-                if let Some(b) = rx.borrow().clone() {
-                    return b;
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(12), rx.changed()).await;
-                if let Some(b) = rx.borrow().clone() {
-                    return b;
-                }
-                if let Some(cached) = self.hero_builds.read().await.get(&champion_id).cloned() {
-                    if has_payload(&cached) {
-                        return cached;
-                    }
-                }
-                return Arc::new(HexHeroBuildDetail::default());
-            }
-        }
-
-        let my_seq = self.hero_build_req_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, rx) = watch::channel(None);
-        if let Ok(mut guard) = self.hero_build_inflight.lock() {
-            guard.insert(champion_id, (my_seq, rx));
-        }
-        let inflight_guard = HeroBuildInflightGuard {
-            map: &self.hero_build_inflight,
-            champion_id,
-            seq: my_seq,
-            tx: Some(tx),
-        };
-
-        let (mut fetched, high_elo) = tokio::join!(
-            hex101::load_or_fetch_hero_build(&self.hex_http, champion_id, force_refresh),
-            crate::sources::aramkit::load_or_fetch_hero_high_elo(
-                &self.hex_http,
-                champion_id,
-                force_refresh
-            )
-        );
-        crate::sources::kiwi_guides::enrich_hero_build(&mut fetched, high_elo.as_ref());
-        let arc_fetched = Arc::new(fetched);
-        // Only cache non-empty hero build responses so transient failures retry cleanly
-        let mut published = Arc::clone(&arc_fetched);
-        if has_payload(&arc_fetched) {
-            let should_write = self
-                .hero_build_latest_written
-                .lock()
-                .map(|mut latest| {
-                    let prev = latest.get(&champion_id).copied().unwrap_or(0);
-                    if my_seq >= prev {
-                        latest.insert(champion_id, my_seq);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(true);
-            if should_write {
-                let mut guard = self.hero_builds.write().await;
-                guard.insert(champion_id, Arc::clone(&arc_fetched));
-                drop(guard);
-                self.bump_hero_build_version();
-                emit_hero_build_targeted(app, &*arc_fetched);
-            } else if let Some(newer) = self.hero_builds.read().await.get(&champion_id).cloned() {
-                published = newer;
-            }
-        }
-        inflight_guard.finish(Some(Arc::clone(&published)));
-        published
-    }
 
     pub async fn current_augment_round(&self) -> u8 {
         let completed = self.auto_detect.read().await.rounds_completed;
@@ -600,7 +422,11 @@ impl AppRuntimeState {
         let layout_ver = self.layout_version.load(Ordering::Relaxed);
         let catalog_ver = self.catalog_version.load(Ordering::Acquire);
         let hero_build_ver = self.hero_build_version.load(Ordering::Acquire);
-        let effective_build = hero_build.filter(|b| b.champion_id == hero_id);
+        // A background refresh may have completed while we were reading layout and OCR data.
+        // Pair this version with the newest available build, never an older captured Arc.
+        let effective_build = self.hero_builds.get(hero_id)
+            .or(hero_build)
+            .filter(|b| b.champion_id == hero_id);
 
         let cache_key = DerivedLiveCacheKey {
             hero_id,
@@ -769,17 +595,21 @@ impl AppRuntimeState {
             self.live_game.read().await.local_champion_id
         };
         let hero_build = if hero_id > 0 {
-            self.hero_builds.read().await.get(&hero_id).cloned()
+            self.hero_builds.get(hero_id)
         } else {
             None
         };
         self.enrich_live_client_derived(&mut lc, hero_id, hero_build)
             .await;
-        if self.session_gen.load(Ordering::SeqCst) != my_session_gen {
-            return;
-        }
         {
             let mut guard = self.live_client.write().await;
+            // A force-refresh can finish after the next poll or a new session.
+            if self.session_gen.load(Ordering::SeqCst) != my_session_gen
+                || guard.updated_at_ms != lc.updated_at_ms
+                || guard.active_champion_id != lc.active_champion_id
+            {
+                return;
+            }
             *guard = lc.clone();
         }
         {
@@ -843,7 +673,7 @@ impl AppRuntimeState {
             live_game_champ
         };
         let hero_build = if hero_id > 0 {
-            self.hero_builds.read().await.get(&hero_id).cloned()
+            self.hero_builds.get(hero_id)
         } else {
             None
         };
@@ -888,6 +718,8 @@ impl AppRuntimeState {
     }
 }
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct OcrContext {
     pub hex_data: Arc<HexDataSnapshot>,
     pub ddragon: Arc<DDragonCatalog>,
@@ -1261,7 +1093,6 @@ pub fn spawn_augment_ocr_watcher(
         precomputed_first,
         None,
         None,
-        None,
     );
 }
 
@@ -1272,7 +1103,6 @@ fn spawn_augment_ocr_watcher_with_sig(
     precomputed_first: Option<OcrAugmentResultEvent>,
     precomputed_fp: Option<ocr::StripFingerprint>,
     precomputed_sig: Option<u64>,
-    precomputed_bonus_cache: Option<ocr::BonusOcrCache>,
 ) {
     let my_gen = state.augments_watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
     state.augments_active.store(true, Ordering::SeqCst);
@@ -1293,55 +1123,36 @@ fn spawn_augment_ocr_watcher_with_sig(
             state.spawn_big_data_stages_refresh(false);
         }
 
-        let OcrContext {
-            hex_data,
-            ddragon,
-            big_data,
-            hero_id,
-            hero_build,
-            owned_items,
-            tactics,
-            special_rules,
-            picked_augments: _,
-            current_round,
-            personal_aug_map,
-        } = ctx;
+        let mut ctx = Arc::new(ctx);
+        let hero_id = ctx.hero_id;
+        let mut precomputed = precomputed_first.filter(|event| {
+            event.hero_champion_id == hero_id && event.current_round == ctx.current_round
+        });
+        let mut bonus = ocr::BonusReader::default();
 
-        let bonus_cache = Arc::new(std::sync::Mutex::new(
-            precomputed_bonus_cache.unwrap_or_default(),
-        ));
-
-        let run_once = |rect: Option<ScreenRect>,
+        let run_once = |ctx: Arc<OcrContext>,
+                        rect: Option<ScreenRect>,
                         build_for_scan: Option<Arc<HexHeroBuildDetail>>,
                         prev_fp: Option<ocr::StripFingerprint>,
                         prev_sig: Option<u64>,
                         allow_skip: bool,
                         empty_mode: ocr::EmptyFrameMode| {
-            let hex_c = Arc::clone(&hex_data);
-            let dd_c = Arc::clone(&ddragon);
-            let bd_c = Arc::clone(&big_data);
-            let items_c = owned_items.clone();
-            let tactics_c = tactics.clone();
-            let rules_c = special_rules.clone();
-            let bcache_c = Arc::clone(&bonus_cache);
             tokio::task::spawn_blocking(move || {
-                let mut cache_guard = bcache_c.lock().unwrap_or_else(|e| e.into_inner());
                 ocr::run_native_augment_ocr_ex(
                     rect,
-                    &hex_c,
+                    &ctx.hex_data,
                     hero_id,
                     build_for_scan.as_deref(),
-                    &items_c,
-                    tactics_c.as_ref(),
-                    &rules_c,
-                    current_round,
-                    &bd_c,
-                    &dd_c,
+                    &ctx.owned_items,
+                    ctx.tactics.as_ref(),
+                    &ctx.special_rules,
+                    ctx.current_round,
+                    &ctx.big_data,
+                    &ctx.ddragon,
                     prev_fp,
                     prev_sig,
                     allow_skip,
                     empty_mode,
-                    Some(&mut *cache_guard),
                 )
             })
         };
@@ -1351,125 +1162,14 @@ fn spawn_augment_ocr_watcher_with_sig(
         let mut last_emitted_event: Option<OcrAugmentResultEvent> = None;
         let mut last_strip_fp: Option<ocr::StripFingerprint> = precomputed_fp;
         let mut last_strip_sig: Option<u64> = precomputed_sig;
-        let mut last_scored_picked: Vec<u32> = state.picked_augments.read().await.clone();
-        let mut last_had_build: bool = hero_build.is_some();
+        let mut last_scored_picked = Vec::new();
+        let mut last_scored_build = None;
         let mut scan_idx: usize = 0;
         let mut current_card_count: usize = 3;
-        let mut last_hovered_slot: Option<(Instant, usize)> = None;
-        let mut last_card_click: Option<(Instant, Option<usize>)> = None;
-        let mut clean_zero_match_streak: u8 = 0;
+        let mut clicks = augment::ClickTracker::default();
+        let mut last_title_read = None;
+        let mut scan_errors = 0u8;
         let mut dismissed_by_tracker = false;
-
-        fn record_click(
-            last_click: &mut Option<(Instant, Option<usize>)>,
-            last_hovered: Option<(Instant, usize)>,
-            ev: Option<ocr::CardClickEvent>,
-        ) {
-            let recent_hover = last_hovered
-                .filter(|(t, _)| t.elapsed() <= Duration::from_millis(1500))
-                .map(|(_, s)| s);
-            match ev {
-                Some(ocr::CardClickEvent::OnSlot {
-                    slot,
-                    is_realtime_down,
-                }) => {
-                    let slot_opt = if is_realtime_down {
-                        Some(slot)
-                    } else {
-                        last_click
-                            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(2))
-                            .and_then(|(_, s)| s)
-                            .or(recent_hover)
-                            .or(Some(slot))
-                    };
-                    *last_click = Some((Instant::now(), slot_opt));
-                }
-                Some(ocr::CardClickEvent::FlickedAway) => {
-                    // Never overwrite a confirmed slot click within 2s (e.g. player picked card 0
-                    // then immediately left-clicked shop or minimap before the watcher dismissed).
-                    if last_click
-                        .is_some_and(|(t, s)| s.is_some() && t.elapsed() <= Duration::from_secs(2))
-                    {
-                        return;
-                    }
-                    // Fast click-and-flick: require a tight <=350ms hover window so hovering a card
-                    // earlier and then clicking Reroll/Hide never misattributes a pick.
-                    let tight_hover = last_hovered
-                        .filter(|(t, _)| t.elapsed() <= Duration::from_millis(350))
-                        .map(|(_, s)| s);
-                    if let Some(hovered_slot) = tight_hover {
-                        *last_click = Some((Instant::now(), Some(hovered_slot)));
-                    }
-                }
-                None => {}
-            }
-        }
-
-        // Helper: sleep while sampling card-body clicks at 50ms resolution so quick clicks are never missed;
-        // wakes up early (after 150ms settle) if a fresh card click is detected during longer idle waits.
-        async fn sleep_sampling_clicks(
-            total_ms: u64,
-            rect: Option<ScreenRect>,
-            card_count: usize,
-            last_click: &mut Option<(Instant, Option<usize>)>,
-            last_hovered: &mut Option<(Instant, usize)>,
-        ) {
-            let prev_ts = last_click.map(|(t, _)| t);
-            let steps = (total_ms / 50).max(1);
-            let mut post_click_steps = 0u32;
-            for _ in 0..steps {
-                if let Some(r) = rect {
-                    // Sample click BEFORE updating hover so a fast flick crossing another slot
-                    // never overwrites the pre-click hovered slot.
-                    record_click(
-                        last_click,
-                        *last_hovered,
-                        ocr::detect_card_click_event(r, card_count),
-                    );
-                    if let Some(slot) = ocr::detect_cursor_card_slot_n(r, card_count) {
-                        *last_hovered = Some((Instant::now(), slot));
-                    }
-                }
-                let clicked_now = last_click.map(|(t, _)| t) != prev_ts;
-                if clicked_now {
-                    post_click_steps += 1;
-                    if post_click_steps >= 3 {
-                        break;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-
-        if let Some(first_ev) = precomputed_first {
-            if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
-                return;
-            }
-            current_card_count = (first_ev.card_count as usize).clamp(3, 4);
-            watch_tracker.step_with_context(&first_ev.slots, false, false);
-            if first_ev.slots.iter().filter(|s| s.matched).count() >= 2 {
-                if let Some(rect) = initial_game_rect.or_else(overlay::find_riot_game_client_rect) {
-                    if let Some(slot) = ocr::detect_cursor_card_slot_n(rect, current_card_count) {
-                        last_hovered_slot = Some((Instant::now(), slot));
-                    }
-                }
-            }
-            last_emitted_event = Some(first_ev.clone());
-            {
-                let mut guard = state.last_ocr_result.write().await;
-                *guard = Some(first_ev.clone());
-            }
-            emit_ocr_result_targeted(&app, &first_ev);
-            scan_idx = 1;
-            sleep_sampling_clicks(
-                400,
-                initial_game_rect,
-                current_card_count,
-                &mut last_card_click,
-                &mut last_hovered_slot,
-            )
-            .await;
-        }
 
         loop {
             if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
@@ -1485,205 +1185,239 @@ fn spawn_augment_ocr_watcher_with_sig(
             if rect.is_none() && scan_idx > 0 {
                 break;
             }
+            if ocr::is_scoreboard_tab_held() {
+                // The scoreboard can leave enough titles visible to look like
+                // another layout. Require a fresh frame after it is released.
+                precomputed = None;
+                last_strip_fp = None;
+                last_strip_sig = None;
+                watch_tracker.pause_for_scoreboard(clicks.recent_pick());
+                clicks.pause_input();
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            }
             if let Some(r) = rect {
-                record_click(
-                    &mut last_card_click,
-                    last_hovered_slot,
-                    ocr::detect_card_click_event(r, current_card_count),
-                );
+                clicks.sample(r, current_card_count);
+            }
+            if clicks.has_reroll() {
+                clicks.invalidate_rerolls(&mut watch_tracker, &mut bonus);
+                precomputed = None;
+                last_strip_fp = None;
+                last_strip_sig = None;
             }
             let cursor_slot_before_scan =
                 rect.and_then(|r| ocr::detect_cursor_card_slot_n(r, current_card_count));
-            let tab_held = ocr::is_scoreboard_tab_held();
 
-            // Re-read latest hero_build if background fetch completed after watcher started
-            let latest_build = if hero_id > 0 {
-                state
-                    .hero_builds
-                    .read()
-                    .await
-                    .get(&hero_id)
-                    .cloned()
-                    .or_else(|| hero_build.clone())
-            } else {
-                hero_build.clone()
-            };
-            let latest_picked_pre = state.picked_augments.read().await.clone();
-            let all_matched_prev = last_emitted_event
-                .as_ref()
-                .map(|e| e.slots.len() >= 3 && e.slots.iter().all(|s| s.matched))
-                .unwrap_or(false);
-            let allow_static_skip = scan_idx > 0
-                && watch_tracker.has_seen_modal
-                && watch_tracker.consecutive_misses == 0
-                && !tab_held
-                && all_matched_prev
-                && latest_picked_pre == last_scored_picked
-                && latest_build.is_some() == last_had_build;
+            let latest_build = state
+                .hero_builds
+                .get(hero_id)
+                .or_else(|| ctx.hero_build.clone());
+            // The raw frame alone controls title reuse. A change in scoring
+            // inputs can always be handled from confirmed IDs without OCR.
+            let allow_static_skip = watch_tracker.can_skip_titles()
+                && augment::may_reuse(last_title_read, Instant::now());
             let empty_mode = if watch_tracker.has_seen_modal {
                 ocr::EmptyFrameMode::FastEmptyMiss
             } else {
                 ocr::EmptyFrameMode::FullScan
             };
 
-            let Ok((maybe_event, next_fp, next_sig)) = run_once(
-                rect,
-                latest_build.clone(),
-                last_strip_fp,
-                last_strip_sig,
-                allow_static_skip,
-                empty_mode,
-            )
-            .await
-            else {
-                break;
+            let used_precomputed = precomputed.is_some();
+            let (maybe_event, next_fp, next_sig) = if let Some(event) = precomputed.take() {
+                (Some(event), precomputed_fp, precomputed_sig)
+            } else {
+                let Ok(frame) = run_once(
+                    Arc::clone(&ctx),
+                    rect,
+                    latest_build.clone(),
+                    last_strip_fp,
+                    last_strip_sig,
+                    allow_static_skip,
+                    empty_mode,
+                )
+                .await
+                else {
+                    break;
+                };
+                frame
             };
             if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
                 return;
             }
-            let Some(mut event) = maybe_event else {
-                // Inner card title pixels are perceptually unchanged while all cards are cleanly matched:
-                // skip PaddleOCR title/bonus inference + IPC emit (0ms CPU), widening idle cadence to 850ms
-                // while 50ms click sampling wakes early on any fresh click.
-                if let Some(slot) = cursor_slot_before_scan {
-                    last_hovered_slot = Some((Instant::now(), slot));
+            // Active scans return None only for a verified static frame.
+            let static_frame = maybe_event.is_none();
+            let mut event = match maybe_event {
+                Some(event) => event,
+                None if allow_static_skip && next_fp.is_some() => {
+                    let Some(event) = last_emitted_event.clone() else {
+                        break;
+                    };
+                    event
                 }
-                scan_idx += 1;
-                sleep_sampling_clicks(
-                    850,
-                    rect,
-                    current_card_count,
-                    &mut last_card_click,
-                    &mut last_hovered_slot,
-                )
-                .await;
-                continue;
+                None => break,
             };
-            if event.card_count == 3 || event.card_count == 4 {
-                current_card_count = event.card_count as usize;
+            if ocr::is_scoreboard_tab_held() {
+                watch_tracker.pause_for_scoreboard(clicks.recent_pick());
+                clicks.pause_input();
+                last_strip_fp = None;
+                last_strip_sig = None;
+                continue;
             }
+            let masked = watch_tracker.mask_pending_rerolls(&mut event.slots);
+            let raw_matched_count = event.slots.iter().filter(|s| s.matched).count();
+            let visible = event.error.is_none() && raw_matched_count >= 2;
+            current_card_count =
+                augment::click_layout(current_card_count, event.card_count, visible);
             // Capture any click that happened during OCR inference via latched 0x8001 bit
             if let Some(r) = rect {
-                record_click(
-                    &mut last_card_click,
-                    last_hovered_slot,
-                    ocr::detect_card_click_event(r, current_card_count),
-                );
+                clicks.sample(r, current_card_count);
             }
 
-            // Evaluate watch_tracker on RAW unhealed slots FIRST so a single post-pick background
-            // false positive can NEVER be healed into a fake 3-card match that keeps the overlay stuck!
-            let raw_matched_count = event.slots.iter().filter(|s| s.matched).count();
-            if raw_matched_count == 0
-                && event.error.is_none()
-                && !tab_held
-                && ocr::is_riot_game_foreground()
-            {
-                clean_zero_match_streak = clean_zero_match_streak.saturating_add(1);
-            } else if !tab_held {
-                clean_zero_match_streak = 0;
+            if clicks.has_reroll() {
+                // A reroll during capture makes this frame stale even if it
+                // arrived with a full set of plausible titles.
+                continue;
             }
-            if raw_matched_count >= 2 {
-                if next_fp.is_some() {
-                    last_strip_fp = next_fp;
+            if event.error.is_some() {
+                // Capture/inference failure is not a disappearance. Keep the
+                // last good result, invalidate the skip and retry while visible.
+                watch_tracker.scan_failed();
+                last_strip_fp = None;
+                last_strip_sig = None;
+                scan_errors += 1;
+                if !watch_tracker.has_seen_modal
+                    || scan_errors >= 5
+                    || watch_tracker.lost_tracking()
+                {
+                    {
+                        let mut guard = state.last_ocr_result.write().await;
+                        if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
+                            return;
+                        }
+                        *guard = Some(event.clone());
+                    }
+                    emit_ocr_result_targeted(&app, &event);
+                    tokio::time::sleep(Duration::from_millis(1400)).await;
+                    break;
                 }
-                if next_sig.is_some() {
-                    last_strip_sig = next_sig;
+                clicks
+                    .sleep_sampling_clicks(None, 400, rect, current_card_count)
+                    .await;
+                continue;
+            }
+            scan_errors = 0;
+            if !static_frame {
+                last_title_read = Some(Instant::now());
+            }
+            let clicked_recently = clicks.recent_pick();
+            let action = watch_tracker.observe_frame(
+                &event.slots,
+                clicked_recently,
+                raw_matched_count == 0 && ocr::is_riot_game_foreground(),
+            );
+            if action == ocr::AugmentWatchAction::DismissOverlay {
+                dismissed_by_tracker = !watch_tracker.lost_tracking();
+                if !watch_tracker.has_seen_modal {
+                    tokio::time::sleep(Duration::from_millis(1400)).await;
+                }
+                break;
+            }
+
+            if watch_tracker.can_skip_titles() && visible {
+                last_strip_fp = next_fp;
+                last_strip_sig = next_sig;
+            } else {
+                last_strip_fp = None;
+                last_strip_sig = None;
+            }
+            let mut context_changed = false;
+            let mut body_cleared = false;
+            if visible {
+                // The first scan may have started before the stage data arrived.
+                // An updated score must be published even on a static frame.
+                let stages = Arc::clone(&*state.big_data_stages.read().await);
+                let round = state.current_augment_round().await;
+                if !Arc::ptr_eq(&stages, &ctx.big_data) || round != ctx.current_round {
+                    if round != ctx.current_round {
+                        bonus = ocr::BonusReader::default();
+                    }
+                    let update = Arc::make_mut(&mut ctx);
+                    update.big_data = stages;
+                    update.current_round = round;
+                    context_changed = true;
                 }
                 if let Some(slot) = cursor_slot_before_scan {
-                    last_hovered_slot = Some((Instant::now(), slot));
+                    clicks.last_hovered = Some((Instant::now(), slot));
+                }
+                if let (Some(rect), Some(fp)) = (rect, next_fp) {
+                    body_cleared = bonus.observe(rect, fp, watch_tracker.confirmed_ids());
                 }
             }
 
-            let clicked_card_recently = last_card_click
-                .map(|(t, _)| t.elapsed() <= Duration::from_secs(4))
-                .unwrap_or(false);
-            let action = watch_tracker.step_with_context(&event.slots, tab_held, clicked_card_recently);
-
-            // Multi-frame non-regressing slot healing ONLY when modal is confirmed still open
-            if raw_matched_count >= 2 && action != ocr::AugmentWatchAction::DismissOverlay {
-                ocr::heal_augment_event_with_prev(last_emitted_event.as_ref(), &mut event);
-            }
-            // Apply dual-augment combo boost AFTER healing with fresh picked_augments so healed combo
-            // cards preserve `is_best_pick` and manual side-panel toggles take effect immediately!
-            let latest_picked = state.picked_augments.read().await.clone();
-            last_scored_picked = latest_picked.clone();
-            last_had_build = latest_build.is_some();
-            ocr::apply_dual_augment_combo_boost(
-                &mut event.slots,
-                &latest_picked,
-                latest_build.as_deref(),
-                &hex_data,
-            );
-            ocr::apply_personal_augment_memory(&mut event.slots, &personal_aug_map);
-
-            if scan_idx == 0 {
-                last_emitted_event = Some(event.clone());
+            let body_changed = visible && bonus.collect().await;
+            let picked = state.picked_augments.read().await.clone();
+            let scores_changed = picked != last_scored_picked
+                || augment::build_changed(&last_scored_build, &latest_build)
+                || context_changed
+                || body_cleared
+                || body_changed;
+            if scan_idx == 0 || augment::should_publish(action, visible, scores_changed) {
+                // Do not recirculate a healed/boosted score. Rebuild from the
+                // recognized slot IDs, preserving icon-only matches.
+                if used_precomputed
+                    || masked
+                    || context_changed
+                    || static_frame
+                    || bonus.texts().iter().any(|text| !text.is_empty())
+                {
+                    augment::rescore(&ctx, &mut event, latest_build.as_deref(), bonus.texts());
+                }
+                ocr::apply_dual_augment_combo_boost(
+                    &mut event.slots,
+                    &picked,
+                    latest_build.as_deref(),
+                    &ctx.hex_data,
+                );
+                ocr::apply_personal_augment_memory(&mut event.slots, &ctx.personal_aug_map);
+                event.timestamp_ms = lcu::now_ms();
                 {
                     let mut guard = state.last_ocr_result.write().await;
+                    if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
                     *guard = Some(event.clone());
                 }
                 emit_ocr_result_targeted(&app, &event);
-
-                if !watch_tracker.has_seen_modal {
-                    sleep_sampling_clicks(
-                        650,
-                        rect,
-                        current_card_count,
-                        &mut last_card_click,
-                        &mut last_hovered_slot,
-                    )
-                    .await;
-                    scan_idx += 1;
-                    continue;
-                }
-            } else {
-                match action {
-                    ocr::AugmentWatchAction::EmitAndKeepWatching => {
-                        last_emitted_event = Some(event.clone());
-                        {
-                            let mut guard = state.last_ocr_result.write().await;
-                            *guard = Some(event.clone());
-                        }
-                        emit_ocr_result_targeted(&app, &event);
-                    }
-                    ocr::AugmentWatchAction::KeepWatchingSilent => {}
-                    ocr::AugmentWatchAction::DismissOverlay => {
-                        dismissed_by_tracker = true;
-                        if !watch_tracker.has_seen_modal {
-                            tokio::time::sleep(Duration::from_millis(1400)).await;
-                        }
-                        break;
-                    }
-                }
+                last_emitted_event = Some(event);
+                last_scored_picked = picked;
+                last_scored_build = latest_build;
+            }
+            // Start expensive body inference only AFTER the title event. Results
+            // stay local to this watcher and are consumed after a new title check.
+            if visible && !clicked_recently {
+                bonus.start();
             }
 
             scan_idx += 1;
-            let all_matched_now =
-                event.slots.len() >= 3 && event.slots.iter().all(|s| s.matched);
-            let wait_ms = if watch_tracker.has_seen_modal && all_matched_now {
+            let wait_ms = if watch_tracker.can_skip_titles() {
                 850
             } else {
                 400
             };
-            sleep_sampling_clicks(
-                wait_ms,
-                rect,
-                current_card_count,
-                &mut last_card_click,
-                &mut last_hovered_slot,
-            )
-            .await;
+            clicks
+                .sleep_sampling_clicks(visible.then_some(&bonus), wait_ms, rect, current_card_count)
+                .await;
         }
 
         // Only clean up if this watcher generation is still the active one
         if state.augments_watch_gen.load(Ordering::SeqCst) == my_gen {
-            state.augments_active.store(false, Ordering::SeqCst);
             if watch_tracker.has_seen_modal {
                 let is_dead_now = state.live_client.read().await.is_dead;
-                let recent_click =
-                    last_card_click.filter(|(t, _)| t.elapsed() <= Duration::from_secs(6));
-                let recent_hover = last_hovered_slot
+                let recent_click = clicks
+                    .last_click
+                    .filter(|(t, _)| t.elapsed() <= Duration::from_secs(6));
+                let recent_hover = clicks
+                    .last_hovered
                     .filter(|(t, _)| t.elapsed() <= Duration::from_secs(6))
                     .map(|(_, s)| s);
                 let decision = ocr::resolve_watcher_dismiss(&ocr::WatcherDismissContext {
@@ -1691,12 +1425,15 @@ fn spawn_augment_ocr_watcher_with_sig(
                     confirmed_click: recent_click.is_some(),
                     clicked_slot: recent_click.and_then(|(_, s)| s),
                     recent_hovered_slot: recent_hover,
-                    clean_zero_match_streak,
+                    clean_zero_match_streak: watch_tracker.clean_zero_match_streak,
                     riot_foreground: ocr::is_riot_game_foreground(),
-                    last_ids: &watch_tracker.last_ids,
+                    last_ids: watch_tracker.confirmed_ids(),
                 });
                 {
                     let mut ad = state.auto_detect.write().await;
+                    if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
                     if decision.advance_round {
                         ad.on_round_dismissed(Instant::now(), is_dead_now);
                     } else {
@@ -1706,6 +1443,9 @@ fn spawn_augment_ocr_watcher_with_sig(
                 let mut added_pick = false;
                 if let Some(aug_id) = decision.picked_augment_id {
                     let mut picked = state.picked_augments.write().await;
+                    if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
                     if !picked.contains(&aug_id) {
                         picked.push(aug_id);
                         added_pick = true;
@@ -1717,7 +1457,11 @@ fn spawn_augment_ocr_watcher_with_sig(
             }
             {
                 let mut guard = state.last_ocr_result.write().await;
+                if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 *guard = None;
+                state.augments_active.store(false, Ordering::SeqCst);
             }
             overlay::hide_overlay(&app, "overlay-augments");
             state.bump_layout_version();
@@ -1748,8 +1492,7 @@ fn spawn_silent_augment_auto_probe(
         let prev_fp = last_fp_slot.lock().ok().and_then(|g| *g);
 
         let res = tokio::task::spawn_blocking(move || {
-            let mut probe_bonus_cache = ocr::BonusOcrCache::new();
-            let (maybe_ev, next_fp, next_sig) = ocr::run_native_augment_ocr_ex(
+            ocr::run_native_augment_ocr_ex(
                 Some(game_rect),
                 &ctx.hex_data,
                 ctx.hero_id,
@@ -1764,51 +1507,27 @@ fn spawn_silent_augment_auto_probe(
                 prev_fp.map(|fp| fp.to_u64_sig()),
                 true,
                 ocr::EmptyFrameMode::SilentNone,
-                Some(&mut probe_bonus_cache),
-            );
-            let ev_opt = maybe_ev.map(|mut ev| {
-                ocr::apply_dual_augment_combo_boost(
-                    &mut ev.slots,
-                    &ctx.picked_augments,
-                    ctx.hero_build.as_deref(),
-                    &ctx.hex_data,
-                );
-                ev
-            });
-            (ev_opt, next_fp, next_sig, probe_bonus_cache)
+            )
         })
         .await;
 
-        if let Ok((maybe_event, next_fp, next_sig, probe_bonus_cache)) = res {
-            // Always sync `last_fp_slot` (including clearing to `None` when a card-like frame
-            // failed OCR) so a failed animation/hover frame never deadlocks subsequent probes.
-            if let Ok(mut g) = last_fp_slot.lock() {
-                *g = next_fp;
-            }
-            if let Some(mut event) = maybe_event {
-                let matched_count = event.slots.iter().filter(|s| s.matched).count();
-                let still_in_progress =
-                    state.connection.read().await.phase == GameflowPhase::InProgress;
-                let same_session = state.session_gen.load(Ordering::SeqCst) == start_session_gen
-                    && state.augments_watch_gen.load(Ordering::SeqCst) == start_watch_gen;
-                if matched_count >= 2
-                    && still_in_progress
-                    && same_session
+        if let Ok((maybe_event, next_fp, next_sig)) = res {
+            let in_progress = state.connection.read().await.phase == GameflowPhase::InProgress;
+            let current = || {
+                state.session_gen.load(Ordering::SeqCst) == start_session_gen
+                    && state.augments_watch_gen.load(Ordering::SeqCst) == start_watch_gen
                     && !state.augments_active.load(Ordering::Acquire)
+            };
+            // A delayed probe must never make a subsequent window skip a
+            // visible card. Cache only negative probes in the current session.
+            if let Ok(mut g) = last_fp_slot.lock() {
+                if in_progress && current() {
+                    *g = if maybe_event.is_none() { next_fp } else { None };
+                }
+            }
+            if let Some(event) = maybe_event {
+                if in_progress && current() && event.slots.iter().filter(|s| s.matched).count() >= 2
                 {
-                    let local_puuid = state
-                        .connection
-                        .read()
-                        .await
-                        .summoner
-                        .as_ref()
-                        .map(|s| s.puuid.clone())
-                        .unwrap_or_default();
-                    if !local_puuid.is_empty() {
-                        let personal_aug_map =
-                            state.get_personal_augment_map_cached(&local_puuid).await;
-                        ocr::apply_personal_augment_memory(&mut event.slots, &personal_aug_map);
-                    }
                     spawn_augment_ocr_watcher_with_sig(
                         app,
                         Arc::clone(&state),
@@ -1816,7 +1535,6 @@ fn spawn_silent_augment_auto_probe(
                         Some(event),
                         next_fp,
                         next_sig,
-                        Some(probe_bonus_cache),
                     );
                 }
             }
@@ -1929,12 +1647,14 @@ pub fn spawn_fsm_loop(
         let mut last_discover_at: Option<Instant> = None;
         let mut idle_discover_misses: u32 = 0;
         let mut last_http_poll_at: Option<Instant> = None;
+        let mut next_hex_retry_check = Instant::now() + Duration::from_secs(5);
         let mut force_http_refresh = true;
         let mut force_session_refresh = true;
         let mut force_summoner_refresh = false;
         let mut summoner_hydration_misses: u32 = 0;
         let mut sgp_hydration_misses: u32 = 0;
         let mut last_summoner_ws_refresh_at: Option<Instant> = None;
+        let mut last_account: Option<String> = None;
         let mut pending_refresh_replies: Vec<oneshot::Sender<ConnectionSnapshot>> = Vec::new();
         let mut last_ok_snap: Option<ConnectionSnapshot> = None;
         let mut tracker = OverlaySyncTracker::default();
@@ -1970,6 +1690,8 @@ pub fn spawn_fsm_loop(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            let mut deleted_account = false;
+            let mut expected_account = None;
             tokio::select! {
                 Some(first_ws) = ws_rx.recv() => {
                     let mut next_ws = Some(first_ws);
@@ -1982,21 +1704,16 @@ pub fn spawn_fsm_loop(
                             LcuWsEvent::Connected => {
                                 ws_connected = true;
                                 ws_next_retry_at = None;
-                                let summoner_missing_now = last_ok_snap
-                                    .as_ref()
-                                    .and_then(|s| s.summoner.as_ref())
-                                    .map(|u| u.puuid.trim().is_empty())
-                                    .unwrap_or(true);
                                 if let Some(ref mut snap) = last_ok_snap {
                                     snap.transport = "websocket".to_string();
+                                    // A same-port login change may have been missed during the gap.
+                                    snap.invalidate_identity();
                                 }
                                 summoner_hydration_misses = 0;
                                 sgp_hydration_misses = 0;
                                 force_http_refresh = true;
                                 force_session_refresh = true;
-                                if summoner_missing_now {
-                                    force_summoner_refresh = true;
-                                }
+                                force_summoner_refresh = true;
                             }
                             LcuWsEvent::GameflowPhaseChanged(new_phase) => {
                                 disconnect_since = None;
@@ -2012,12 +1729,7 @@ pub fn spawn_fsm_loop(
                                         transport: "websocket".to_string(),
                                         port: Some(creds.port),
                                         phase: new_phase.clone(),
-                                        queue_id: None,
-                                        sgp_ready: false,
-                                        sgp_region: None,
-                                        summoner: None,
-                                        last_error: None,
-                                        updated_at_ms: lcu::now_ms(),
+                                        ..Default::default()
                                     });
                                 }
                                 if prev_phase.as_ref() != Some(&new_phase)
@@ -2035,9 +1747,10 @@ pub fn spawn_fsm_loop(
                                 force_http_refresh = true;
                                 force_session_refresh = true;
                             }
-                            LcuWsEvent::GameflowSessionChanged { queue_id } => {
+                            LcuWsEvent::GameflowSessionChanged { queue_id, game_id } => {
                                 if let Some(ref mut snap) = last_ok_snap {
                                     snap.queue_id = queue_id;
+                                    snap.game_id = game_id;
                                     snap.updated_at_ms = lcu::now_ms();
                                 }
                             }
@@ -2062,16 +1775,24 @@ pub fn spawn_fsm_loop(
                                     }
                                 }
                             }
-                            LcuWsEvent::CurrentSummonerUpdated { deleted } => {
-                                let summoner_missing_now = last_ok_snap
+                            LcuWsEvent::CurrentSummonerUpdated { deleted, puuid } => {
+                                deleted_account = deleted;
+                                let cached_puuid = last_ok_snap
                                     .as_ref()
                                     .and_then(|s| s.summoner.as_ref())
-                                    .map(|u| u.puuid.trim().is_empty())
-                                    .unwrap_or(true);
+                                    .map(|u| u.puuid.as_str());
+                                let changed = deleted || cached_puuid.is_none()
+                                    || puuid.as_deref().is_some_and(|p| Some(p) != cached_puuid);
                                 let throttle_elapsed = last_summoner_ws_refresh_at
                                     .map(|t| t.elapsed() >= Duration::from_millis(750))
                                     .unwrap_or(true);
-                                if deleted || summoner_missing_now || throttle_elapsed {
+                                if changed {
+                                    expected_account = puuid;
+                                    if let Some(snap) = last_ok_snap.as_mut() {
+                                        snap.invalidate_identity();
+                                    }
+                                }
+                                if changed || throttle_elapsed {
                                     force_http_refresh = true;
                                     force_summoner_refresh = true;
                                     summoner_hydration_misses = 0;
@@ -2157,6 +1878,17 @@ pub fn spawn_fsm_loop(
 
             let now = Instant::now();
 
+            if now >= next_hex_retry_check {
+                next_hex_retry_check = now + Duration::from_secs(5);
+                if state.hex_loads.retry_due(now) {
+                    let st = Arc::clone(&state);
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        st.ensure_hex_data_loaded(false, Some(&handle)).await;
+                    });
+                }
+            }
+
             // 1. Handle temporary desktop preview timer from Settings (read-first to avoid 10Hz write lock)
             let (preview_rem, preview_expired) = {
                 let deadline = *state.preview_until.read().await;
@@ -2220,6 +1952,9 @@ pub fn spawn_fsm_loop(
                 sgp_hydration_misses,
             );
             let should_poll = force_http_refresh
+                || last_ok_snap.as_ref().is_some_and(|s| {
+                    s.summoner.is_some() && s.identity_expired(now)
+                })
                 || last_http_poll_at
                     .map(|t| now.duration_since(t) >= poll_interval)
                     .unwrap_or(true);
@@ -2289,6 +2024,12 @@ pub fn spawn_fsm_loop(
 
                     match poll_res {
                         Ok(mut snap) => {
+                            if deleted_account || expected_account.as_deref().is_some_and(|p| {
+                                snap.summoner.as_ref().is_some_and(|s| s.puuid != p)
+                            }) {
+                                // A lagging HTTP response must not restore the previous account.
+                                snap.invalidate_identity();
+                            }
                             force_session_refresh = false;
                             force_summoner_refresh = false;
                             if snap
@@ -2381,7 +2122,7 @@ pub fn spawn_fsm_loop(
 
             let (effective_snap, hard_disconnected) = if let Some(ref snap) = last_ok_snap {
                 (snap.clone(), false)
-            } else if is_manual_refresh {
+            } else if is_manual_refresh || deleted_account || expected_account.is_some() {
                 (ConnectionSnapshot::default(), true)
             } else {
                 let started = *disconnect_since.get_or_insert(now);
@@ -2393,6 +2134,25 @@ pub fn spawn_fsm_loop(
                     (prev, false)
                 }
             };
+
+            let current_account = effective_snap.summoner.as_ref().map(|s| s.puuid.as_str());
+            let account_hydrated = current_account.is_some() && last_emitted_snap.summoner.is_none();
+            let account_changed = deleted_account
+                || matches!((last_account.as_deref(), expected_account.as_deref()), (Some(old), Some(new)) if old != new)
+                || matches!((last_account.as_deref(), current_account), (Some(old), Some(new)) if old != new);
+            if account_changed {
+                post_game_tracker = PostGameSyncTracker::default();
+                state.post_game_sync_gen.fetch_add(1, Ordering::SeqCst);
+                *state.personal_aug_cache.write().await = None;
+                state.live_player_fetch_cooldown.write().await.clear();
+                last_warmed_puuid = None;
+                clear_live_state(&app, &state).await;
+            }
+            // Retain only the last verified key across logout so a later login can
+            // invalidate any match context collected while the account was unknown.
+            if current_account.is_some() && current_account != last_account.as_deref() {
+                last_account = current_account.map(str::to_owned);
+            }
 
             let snap_changed = !effective_snap.semantically_eq(&last_emitted_snap);
             if snap_changed {
@@ -2442,6 +2202,7 @@ pub fn spawn_fsm_loop(
                 &current_live_phase,
                 effective_snap.summoner.as_ref().map(|s| s.puuid.as_str()),
                 effective_snap.queue_id,
+                effective_snap.game_id,
                 lcu::now_ms(),
             ) {
                 PostGameSyncAction::CancelPending => {
@@ -2452,7 +2213,9 @@ pub fn spawn_fsm_loop(
                 }
                 PostGameSyncAction::None => {}
             }
-            if current_live_phase != last_live_phase {
+            let hydrate_roster = account_hydrated
+                && matches!(current_live_phase, GameflowPhase::ChampSelect | GameflowPhase::InProgress);
+            if current_live_phase != last_live_phase || account_changed || hydrate_roster {
                 last_live_phase = current_live_phase.clone();
                 two_card_watch_started_at = None;
                 if let Ok(mut g) = two_card_last_fp.lock() {
@@ -2472,9 +2235,10 @@ pub fn spawn_fsm_loop(
                             false,
                         );
                     }
-                    _ => {
+                    _ if !account_changed => {
                         clear_live_state(&app, &state).await;
                     }
+                    _ => {}
                 }
             }
 
@@ -2514,21 +2278,7 @@ pub fn spawn_fsm_loop(
                             } else {
                                 fallback_champ
                             };
-                            let cached_build = if hero_id > 0 {
-                                state_lc.hero_builds.read().await.get(&hero_id).cloned()
-                            } else {
-                                None
-                            };
-                            let effective_build = if hero_id > 0 && cached_build.is_none() {
-                                let fetched = state_lc.ensure_hero_build(&app_lc, hero_id, false).await;
-                                if fetched.champion_id == hero_id {
-                                    Some(fetched)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                cached_build
-                            };
+                            let effective_build = state_lc.live_build(&app_lc, hero_id, my_session_gen);
 
                             if state_lc.session_gen.load(Ordering::SeqCst) != my_session_gen {
                                 flag.store(false, Ordering::Release);
@@ -3031,7 +2781,7 @@ pub fn spawn_fsm_loop(
                                 lg.local_champion_id
                             };
                             if cid > 0 {
-                                if let Some(b) = state.hero_builds.read().await.get(&cid).cloned() {
+                                if let Some(b) = state.hero_builds.get(cid) {
                                     let _ = app.emit_to("overlay-build", "live:hero-build", &*b);
                                 }
                             }
@@ -3155,58 +2905,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn same_port_account_change_does_not_sync_previous_players_match() {
+        let mut tracker = PostGameSyncTracker::default();
+        tracker.observe(&GameflowPhase::InProgress, Some("first"), Some(2400), None, 1000);
+        assert_eq!(
+            tracker.observe(&GameflowPhase::Lobby, Some("second"), Some(2400), None, 2000),
+            PostGameSyncAction::None
+        );
+    }
+
+    #[test]
+    fn champion_change_immediately_updates_live_build_target() {
+        let prev = LiveClientSnapshot {
+            connected: true,
+            active_champion_id: 1,
+            ..Default::default()
+        };
+        let next = LiveClientSnapshot {
+            active_champion_id: 2,
+            ..prev.clone()
+        };
+        assert!(live_client_should_emit(&prev, &next));
+    }
+
+    #[test]
     fn post_game_tracker_triggers_once_per_completed_match() {
         let mut tracker = PostGameSyncTracker::default();
 
         // Lobby / ChampSelect without entering InProgress never triggers
         assert_eq!(
-            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), 1000),
+            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), None, 1000),
             PostGameSyncAction::None
         );
         assert_eq!(
-            tracker.observe(&GameflowPhase::ChampSelect, Some("me"), Some(2400), 2000),
+            tracker.observe(&GameflowPhase::ChampSelect, Some("me"), Some(2400), None, 2000),
             PostGameSyncAction::None
         );
         assert_eq!(
-            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), 3000),
+            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), None, 3000),
             PostGameSyncAction::None
         );
 
         // Entering InProgress cancels any stale pending sync; subsequent InProgress ticks enrich context
         assert_eq!(
-            tracker.observe(&GameflowPhase::InProgress, None, None, 10_000),
+            tracker.observe(&GameflowPhase::InProgress, None, None, None, 10_000),
             PostGameSyncAction::CancelPending
         );
         assert_eq!(
-            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(2400), 15_000),
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(2400), Some(123), 15_000),
             PostGameSyncAction::None
         );
         // Transient None queue_id during InProgress must not wipe known queue_id
         assert_eq!(
-            tracker.observe(&GameflowPhase::InProgress, Some("me"), None, 20_000),
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), None, None, 20_000),
             PostGameSyncAction::None
         );
 
         // Leaving InProgress into WaitingForStats triggers exactly once
         assert_eq!(
-            tracker.observe(&GameflowPhase::WaitingForStats, Some("me"), None, 25_000),
+            tracker.observe(&GameflowPhase::WaitingForStats, Some("me"), None, None, 25_000),
             PostGameSyncAction::TriggerSync(ActiveMatchContext {
                 puuid: Some("me".to_string()),
                 queue_id: Some(2400),
+                game_id: Some(123),
+                first_seen_in_progress_ms: 10_000,
                 last_seen_in_progress_ms: 20_000,
             })
         );
         // Subsequent EndOfGame -> Lobby -> Matchmaking must NOT re-trigger
         assert_eq!(
-            tracker.observe(&GameflowPhase::EndOfGame, Some("me"), Some(2400), 28_000),
+            tracker.observe(&GameflowPhase::EndOfGame, Some("me"), Some(2400), None, 28_000),
             PostGameSyncAction::None
         );
         assert_eq!(
-            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), 32_000),
+            tracker.observe(&GameflowPhase::Lobby, Some("me"), Some(2400), None, 32_000),
             PostGameSyncAction::None
         );
         assert_eq!(
-            tracker.observe(&GameflowPhase::Matchmaking, Some("me"), Some(2400), 35_000),
+            tracker.observe(&GameflowPhase::Matchmaking, Some("me"), Some(2400), None, 35_000),
             PostGameSyncAction::None
         );
     }
@@ -3215,28 +2991,30 @@ mod tests {
     fn post_game_tracker_survives_disconnect_and_respects_expiry() {
         let mut tracker = PostGameSyncTracker::default();
         assert_eq!(
-            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(450), 1000),
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(450), None, 1000),
             PostGameSyncAction::CancelPending
         );
 
         // Disconnecting mid-game must NOT trigger sync and preserves context
         assert_eq!(
-            tracker.observe(&GameflowPhase::Disconnected, None, None, 5000),
+            tracker.observe(&GameflowPhase::Disconnected, None, None, None, 5000),
             PostGameSyncAction::None
         );
         // Reconnecting directly into EndOfGame still triggers once
         assert_eq!(
-            tracker.observe(&GameflowPhase::EndOfGame, Some("me"), None, 12_000),
+            tracker.observe(&GameflowPhase::EndOfGame, Some("me"), None, None, 12_000),
             PostGameSyncAction::TriggerSync(ActiveMatchContext {
                 puuid: Some("me".to_string()),
                 queue_id: Some(450),
+                game_id: None,
+                first_seen_in_progress_ms: 1000,
                 last_seen_in_progress_ms: 1000,
             })
         );
 
         // Expired context (> 3h) is silently dropped
         assert_eq!(
-            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(420), 1000),
+            tracker.observe(&GameflowPhase::InProgress, Some("me"), Some(420), None, 1000),
             PostGameSyncAction::CancelPending
         );
         assert_eq!(
@@ -3244,6 +3022,7 @@ mod tests {
                 &GameflowPhase::Lobby,
                 Some("me"),
                 Some(420),
+                None,
                 1000 + POST_GAME_CONTEXT_MAX_AGE_MS + 1,
             ),
             PostGameSyncAction::None

@@ -397,22 +397,24 @@ pub fn extract_multiline_text_crops(img: &BgraImage) -> Vec<BgraImage> {
     crops
 }
 
-/// Compact perceptual inner-crop fingerprint (up to 4 cards × 8×4 coarse luma grid = 128 bytes)
-/// sampled strictly inside each card's inner title box (excluding the 40.5% live 3D game background
-/// outside the 3 cards). Tolerates prismatic card shimmer/glow while instantly catching card rerolls
-/// or modal dismissal.
+const GLYPH_COLS: usize = 32;
+const GLYPH_ROWS: usize = 4;
+const GLYPH_CELLS: usize = GLYPH_COLS * GLYPH_ROWS;
+
+/// Per-card luminance grids for the inner title box (8×4) and glyphs (32×4).
+/// The tighter cells preserve local stroke changes even on otherwise identical cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StripFingerprint {
     pub card_count: u8,
     cells: [u8; 128],
-    glyph_band: [u8; 128],
+    glyph_band: [u8; 4 * GLYPH_CELLS],
 }
 
 impl StripFingerprint {
     pub fn from_crops(crops: &[BgraImage]) -> Self {
         let count = crops.len().min(4);
         let mut cells = [0u8; 128];
-        let mut glyph_band = [0u8; 128];
+        let mut glyph_band = [0u8; 4 * GLYPH_CELLS];
         for (slot_idx, img) in crops.iter().take(count).enumerate() {
             if img.width < 8 || img.height < 4 || img.data.len() < img.width * img.height * 4 {
                 continue;
@@ -451,20 +453,19 @@ impl StripFingerprint {
                 }
             }
 
-            // High-resolution 16x2 glyph-band grid strictly over the centered title text rows
-            // (`x = 10%..90%`, `y = 22%..82%`) so single-card 2-char / 4-char rerolls reliably
-            // flip multiple cell deltas even when surrounding card backgrounds stay identical.
+            // Sample each pixel in the text band once. A 1080p cell is about 7×7 pixels.
+            let glyph_base = slot_idx * GLYPH_CELLS;
             let gx0 = (img.width * 10 / 100).min(img.width / 4);
             let gw = img.width.saturating_sub(gx0 * 2).max(1);
             let gy0 = (img.height * 22 / 100).min(img.height / 3);
             let gy1_end = (img.height * 82 / 100).max(gy0 + 2).min(img.height);
             let gh = gy1_end.saturating_sub(gy0).max(1);
-            for gy in 0..2usize {
-                let y0 = gy0 + (gy * gh) / 2;
-                let y1 = (gy0 + ((gy + 1) * gh) / 2).max(y0 + 1).min(img.height);
-                for gx in 0..16usize {
-                    let x0 = gx0 + (gx * gw) / 16;
-                    let x1 = (gx0 + ((gx + 1) * gw) / 16).max(x0 + 1).min(img.width);
+            for gy in 0..GLYPH_ROWS {
+                let y0 = gy0 + (gy * gh) / GLYPH_ROWS;
+                let y1 = (gy0 + ((gy + 1) * gh) / GLYPH_ROWS).max(y0 + 1).min(img.height);
+                for gx in 0..GLYPH_COLS {
+                    let x0 = gx0 + (gx * gw) / GLYPH_COLS;
+                    let x1 = (gx0 + ((gx + 1) * gw) / GLYPH_COLS).max(x0 + 1).min(img.width);
                     let mut sum = 0u32;
                     let mut cnt = 0u32;
                     for y in y0..y1 {
@@ -478,7 +479,7 @@ impl StripFingerprint {
                             cnt += 1;
                         }
                     }
-                    glyph_band[base + gy * 16 + gx] = sum.checked_div(cnt).unwrap_or(0) as u8;
+                    glyph_band[glyph_base + gy * GLYPH_COLS + gx] = sum.checked_div(cnt).unwrap_or(0) as u8;
                 }
             }
         }
@@ -490,39 +491,31 @@ impl StripFingerprint {
     }
 
     pub fn is_similar_to(&self, other: &Self) -> bool {
-        if self.card_count == 0 || self.card_count != other.card_count {
+        self.card_count != 0 && (0..self.card_count as usize).all(|i| self.slot_similar(other, i))
+    }
+
+    pub(crate) fn slot_similar(&self, other: &Self, slot: usize) -> bool {
+        if self.card_count != other.card_count || slot >= (self.card_count as usize).min(4) {
             return false;
         }
-        let count = (self.card_count as usize).min(4);
-        // Evaluate EACH card slot independently so a single-card reroll is never diluted by
-        // 2-3 unchanged neighbor cards.
-        for slot in 0..count {
-            let base = slot * 32;
-            let mut coarse_diff = 0u32;
-            let mut coarse_outliers = 0u32;
-            let mut band_diff = 0u32;
-            let mut band_outliers = 0u32;
-            for i in base..(base + 32) {
-                let dc = self.cells[i].abs_diff(other.cells[i]) as u32;
-                coarse_diff += dc;
-                if dc > 14 {
-                    coarse_outliers += 1;
-                }
-                let db = self.glyph_band[i].abs_diff(other.glyph_band[i]) as u32;
-                band_diff += db;
-                if db > 14 {
-                    band_outliers += 1;
+        // Allow minor global shimmer, but limit the number of locally changed cells.
+        let similar = |a: &[u8], b: &[u8], mean_limit: usize, outlier_limit: usize| {
+            let mut total = 0;
+            let mut outliers = 0;
+            for (&left, &right) in a.iter().zip(b) {
+                let delta = left.abs_diff(right) as usize;
+                total += delta;
+                outliers += usize::from(delta > 14);
+                if outliers > outlier_limit {
+                    return false;
                 }
             }
-            if coarse_diff > 32 * 4
-                || coarse_outliers > 1
-                || band_diff > 32 * 5
-                || band_outliers > 2
-            {
-                return false;
-            }
-        }
-        true
+            total <= a.len() * mean_limit
+        };
+        let coarse = slot * 32..(slot + 1) * 32;
+        let glyph = slot * GLYPH_CELLS..(slot + 1) * GLYPH_CELLS;
+        similar(&self.cells[coarse.clone()], &other.cells[coarse], 4, 1)
+            && similar(&self.glyph_band[glyph.clone()], &other.glyph_band[glyph], 5, 2)
     }
 
     pub fn to_u64_sig(&self) -> u64 {
@@ -533,7 +526,7 @@ impl StripFingerprint {
             hash ^= (c & 0xF0) as u64;
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        for &g in &self.glyph_band[..n] {
+        for &g in &self.glyph_band[..(self.card_count as usize).min(4) * GLYPH_CELLS] {
             hash ^= (g & 0xF0) as u64;
             hash = hash.wrapping_mul(0x100000001b3);
         }
@@ -587,5 +580,34 @@ pub(super) fn crop_bgra_subimage(src: &BgraImage, offset_x: usize, offset_y: usi
         width: cw,
         height: ch,
         data: out,
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn one_changed_stroke_in_an_otherwise_identical_title_invalidates_the_strip() {
+        // A stroke moves within the same old 16x2 averaging cell. Its ink area,
+        // both neighbouring cards, and the rest of the title stay identical.
+        let crop = |stroke: usize| {
+            let mut data = vec![18; 268 * 44 * 4];
+            for y in 15..33 {
+                for x in [stroke, 92, 111, 130, 149, 168, 187] {
+                    let start = (268 * y + x) * 4;
+                    data[start..start + 8].fill(230);
+                }
+            }
+            BgraImage { width: 268, height: 44, data }
+        };
+        let before = StripFingerprint::from_crops(&[crop(70), crop(70), crop(70)]);
+        let after = StripFingerprint::from_crops(&[crop(70), crop(76), crop(70)]);
+        assert!(!before.is_similar_to(&after));
+        assert!(before.slot_similar(&after, 0));
+        assert!(!before.slot_similar(&after, 1));
+        assert!(before.slot_similar(&after, 2));
+        assert!(!before.slot_similar(&after, 3));
+        assert_ne!(before.to_u64_sig(), after.to_u64_sig());
     }
 }

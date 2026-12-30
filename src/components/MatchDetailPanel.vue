@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { useMatchesStore, type DetailSubTab } from "@/stores/matches";
+import { matchKey, useMatchesStore, type DetailSubTab } from "@/stores/matches";
 import {
   augmentBorderClass,
   augmentTooltip,
@@ -49,16 +49,18 @@ const activeSubTab = computed<DetailSubTab>({
   set: (v) => matchesStore.setDetailSubTab(props.activePuuid, v),
 });
 
-const timeline = computed(() => matchesStore.timelines[props.match.gameId] ?? null);
-const isTlLoading = computed(() => Boolean(matchesStore.timelineLoading[props.match.gameId]));
-const tlError = computed(() => matchesStore.timelineErrors[props.match.gameId] ?? null);
+const timelineKey = computed(() => matchKey(props.match));
+const timeline = computed(() => matchesStore.timelines[timelineKey.value] ?? null);
+const isTlLoading = computed(() => Boolean(matchesStore.timelineLoading[timelineKey.value]));
+const tlError = computed(() => matchesStore.timelineErrors[timelineKey.value] ?? null);
 
 function retryTimeline() {
-  void matchesStore.loadMatchTimeline(props.match.gameId, props.match.platformMatchId);
+  const { gameId, platformMatchId, gameCreationMs } = props.match;
+  void matchesStore.loadMatchTimeline(gameId, platformMatchId, gameCreationMs);
 }
 
 watch(
-  [activeSubTab, () => props.match.gameId],
+  [activeSubTab, timelineKey],
   ([tab]) => {
     if (tab === "events" || tab === "builds" || tab === "timeline") {
       retryTimeline();

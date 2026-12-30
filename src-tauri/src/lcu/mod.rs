@@ -10,7 +10,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +62,10 @@ pub struct ConnectionSnapshot {
     pub port: Option<u16>,
     pub phase: GameflowPhase,
     pub queue_id: Option<i64>,
+    #[serde(skip)]
+    pub(crate) game_id: Option<i64>,
+    #[serde(skip)]
+    pub(crate) summoner_checked_at: Option<Instant>,
     pub sgp_ready: bool,
     pub sgp_region: Option<String>,
     pub summoner: Option<SummonerBrief>,
@@ -78,6 +82,8 @@ impl Default for ConnectionSnapshot {
             port: None,
             phase: GameflowPhase::Disconnected,
             queue_id: None,
+            game_id: None,
+            summoner_checked_at: None,
             sgp_ready: false,
             sgp_region: None,
             summoner: None,
@@ -88,6 +94,21 @@ impl Default for ConnectionSnapshot {
 }
 
 impl ConnectionSnapshot {
+    /// WS heartbeats and phase changes must not renew an account's lifetime.
+    pub(crate) fn identity_expired(&self, now: Instant) -> bool {
+        self.summoner_checked_at
+            .is_none_or(|checked| now.duration_since(checked) >= Duration::from_secs(30))
+    }
+
+    pub(crate) fn invalidate_identity(&mut self) {
+        self.summoner = None;
+        self.summoner_checked_at = None;
+        self.sgp_ready = false;
+        self.sgp_region = None;
+        self.queue_id = None;
+        self.game_id = None;
+    }
+
     /// Compare semantic fields (ignoring updated_at_ms) to decide whether to push an event.
     pub fn semantically_eq(&self, other: &Self) -> bool {
         self.connected == other.connected
@@ -527,6 +548,7 @@ struct RawGameflowSession {
 #[serde(rename_all = "camelCase")]
 struct RawGameData {
     queue: Option<RawQueue>,
+    game_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,8 +639,7 @@ async fn probe_sgp_region(client: &Client, base: &str, auth: &str) -> Option<Str
     }
 }
 
-/// Lightweight LCU heartbeat & session sync: reuses session-static fields (`summoner`, `sgp_ready`,
-/// `sgp_region`) once populated for the same LCU port unless `force_summoner_refresh` is requested,
+/// Lightweight LCU heartbeat & session sync: reuses a verified account for at most 30 seconds,
 /// skips `/lol-gameflow/v1/session` when idle, and always refreshes queue session in `Lobby` or
 /// when `force_session_refresh` is requested.
 pub async fn poll_snapshot_with_cache(
@@ -644,11 +665,13 @@ pub async fn poll_snapshot_with_cache(
     let phase_text = phase_resp.text().await.map_err(|e| e.to_string())?;
     let phase = GameflowPhase::from_lcu_str(&phase_text);
 
-    let cached_summoner = prev
-        .filter(|_| same_port)
+    let identity = prev
+        .filter(|p| same_port && !force_summoner_refresh && !p.identity_expired(Instant::now()));
+    let cached_summoner = identity
         .and_then(|p| p.summoner.as_ref())
         .filter(|s| !s.puuid.trim().is_empty())
         .cloned();
+    let check_identity = cached_summoner.is_none();
     let in_queue_phase = matches!(
         phase,
         GameflowPhase::Lobby
@@ -659,21 +682,21 @@ pub async fn poll_snapshot_with_cache(
             | GameflowPhase::WaitingForStats
             | GameflowPhase::EndOfGame
     );
-    let prev_queue_id = prev.filter(|_| same_port).and_then(|p| p.queue_id);
-    let reuse_queue_id = !force_session_refresh
-        && same_port
-        && phase != GameflowPhase::Lobby
-        && prev.map(|p| p.phase == phase).unwrap_or(false)
-        && prev_queue_id.is_some();
+    let prev_session = prev
+        .filter(|p| same_port && !check_identity && p.phase == phase)
+        .map(|p| (p.queue_id, p.game_id))
+        .unwrap_or_default();
+    let reuse_queue_id =
+        !force_session_refresh && phase != GameflowPhase::Lobby && prev_session.0.is_some();
 
     let prev_sgp_ready = same_port && prev.map(|p| p.sgp_ready).unwrap_or(false);
-    let should_probe_entitlements = !same_port || force_summoner_refresh || !prev_sgp_ready;
+    let should_probe_entitlements = check_identity || !prev_sgp_ready;
 
     let prev_region = prev.filter(|_| same_port).and_then(|p| p.sgp_region.clone());
-    let should_probe_region = !same_port || force_summoner_refresh || prev_region.is_none();
+    let should_probe_region = check_identity || prev_region.is_none();
 
     let summoner_fut = async {
-        if !force_summoner_refresh && cached_summoner.is_some() {
+        if !check_identity {
             return cached_summoner;
         }
         match client
@@ -693,30 +716,30 @@ pub async fn poll_snapshot_with_cache(
                     if parsed.is_none() {
                         tracing::debug!("LCU current-summoner returned empty puuid");
                     }
-                    parsed.or(cached_summoner)
+                    parsed
                 }
                 Err(e) => {
                     tracing::debug!("LCU current-summoner JSON parse error: {e}");
-                    cached_summoner
+                    None
                 }
             },
             Ok(resp) => {
                 tracing::debug!("LCU current-summoner non-200 HTTP {}", resp.status());
-                cached_summoner
+                None
             }
             Err(e) => {
                 tracing::debug!("LCU current-summoner request error: {e}");
-                cached_summoner
+                None
             }
         }
     };
 
     let queue_fut = async {
         if !in_queue_phase {
-            return None;
+            return (None, None);
         }
         if reuse_queue_id {
-            return prev_queue_id;
+            return prev_session;
         }
         match client
             .get(format!("{base}/lol-gameflow/v1/session"))
@@ -727,19 +750,22 @@ pub async fn poll_snapshot_with_cache(
         {
             Ok(resp) if resp.status().is_success() => match resp.json::<RawGameflowSession>().await
             {
-                Ok(s) => s.game_data.and_then(|g| g.queue).and_then(|q| q.id),
+                Ok(s) => s
+                    .game_data
+                    .map(|g| (g.queue.and_then(|q| q.id), g.game_id.filter(|id| *id > 0)))
+                    .unwrap_or_default(),
                 Err(e) => {
                     tracing::debug!("LCU gameflow-session JSON parse error: {e}");
-                    prev_queue_id
+                    prev_session
                 }
             },
             Ok(resp) => {
                 tracing::debug!("LCU gameflow-session non-200 HTTP {}", resp.status());
-                prev_queue_id
+                prev_session
             }
             Err(e) => {
                 tracing::debug!("LCU gameflow-session request error: {e}");
-                prev_queue_id
+                prev_session
             }
         }
     };
@@ -760,35 +786,14 @@ pub async fn poll_snapshot_with_cache(
         }
     };
 
-    let (summoner, queue_id, mut sgp_ready, mut sgp_region) =
+    let (summoner, (queue_id, game_id), sgp_ready, sgp_region) =
         tokio::join!(summoner_fut, queue_fut, sgp_ready_fut, sgp_region_fut);
 
-    let summoner_changed = prev
-        .and_then(|p| p.summoner.as_ref())
-        .map(|s| s.puuid.as_str())
-        != summoner.as_ref().map(|s| s.puuid.as_str());
-    if summoner.is_none() {
-        sgp_ready = false;
-    } else if summoner_changed && (!should_probe_entitlements || !should_probe_region) {
-        let (fresh_ready, fresh_region) = tokio::join!(
-            async {
-                if should_probe_entitlements {
-                    sgp_ready
-                } else {
-                    probe_sgp_ready(client, &base, &auth).await
-                }
-            },
-            async {
-                if should_probe_region {
-                    sgp_region.clone()
-                } else {
-                    probe_sgp_region(client, &base, &auth).await
-                }
-            }
-        );
-        sgp_ready = fresh_ready;
-        sgp_region = fresh_region;
-    }
+    let summoner_checked_at = if check_identity {
+        summoner.as_ref().map(|_| Instant::now())
+    } else {
+        identity.and_then(|p| p.summoner_checked_at)
+    };
 
     Ok(ConnectionSnapshot {
         connected: true,
@@ -797,8 +802,10 @@ pub async fn poll_snapshot_with_cache(
         port: Some(creds.port),
         phase,
         queue_id,
-        sgp_ready,
-        sgp_region,
+        game_id,
+        summoner_checked_at,
+        sgp_ready: summoner.is_some() && sgp_ready,
+        sgp_region: sgp_region.filter(|_| summoner.is_some()),
         summoner,
         last_error: None,
         updated_at_ms: now_ms(),
@@ -808,6 +815,34 @@ pub async fn poll_snapshot_with_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_expiration_is_independent_of_heartbeats_and_forced_invalidation() {
+        let checked = Instant::now();
+        let mut snap = ConnectionSnapshot {
+            port: Some(1234),
+            summoner_checked_at: Some(checked),
+            sgp_ready: true,
+            sgp_region: Some("HN1".into()),
+            queue_id: Some(2400),
+            game_id: Some(123),
+            summoner: Some(SummonerBrief {
+                puuid: "first".to_owned(),
+                game_name: "first".to_owned(),
+                tag_line: String::new(),
+                profile_icon_id: 0,
+                summoner_level: 1,
+            }),
+            ..Default::default()
+        };
+        assert!(!snap.identity_expired(checked + Duration::from_secs(29)));
+        snap.updated_at_ms += 30_000;
+        assert!(snap.identity_expired(checked + Duration::from_secs(30)));
+        snap.invalidate_identity();
+        assert!(snap.identity_expired(checked));
+        assert!(snap.summoner.is_none() && snap.game_id.is_none());
+        assert!(!snap.sgp_ready && snap.sgp_region.is_none());
+    }
 
     #[test]
     fn default_lockfile_paths_contain_windows_separators() {

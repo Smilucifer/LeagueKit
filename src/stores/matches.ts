@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, markRaw, nextTick, ref, shallowRef, triggerRef } from "vue";
+import { computed, markRaw, nextTick, onScopeDispose, ref, shallowRef, triggerRef } from "vue";
 import { safeInvoke, safeListen } from "@/lib/tauri";
 import { cachedIconUrl } from "@/lib/iconCache";
 import type {
@@ -8,7 +8,9 @@ import type {
   DDragonCatalog,
   HexDataSnapshot,
   ItemMeta,
+  LobbyInvalidatedEvent,
   MatchesAutoSyncedEvent,
+  RanksReadyEvent,
   MatchTimelinePayload,
   PlayerMatchOverview,
   PlayerTab,
@@ -18,9 +20,24 @@ import type {
 
 export type DetailSubTab = "overview" | "table" | "events" | "builds" | "timeline";
 
+// The Rust estimator includes both ends of its seven-day interval.
+export function scheduleLobbyExpiry(oldest: number, refresh: () => void) {
+  const deadline = oldest + 7 * 86_400_000 + 1;
+  const timer = setTimeout(refresh, Math.max(0, deadline - Date.now()));
+  return () => clearTimeout(timer);
+}
+
+export function matchKey(match: { gameId: number; platformMatchId?: string; gameCreationMs?: number }): string {
+  const platformId = match.platformMatchId?.trim();
+  if (platformId) return platformId.toUpperCase();
+  return match.gameCreationMs
+    ? `unknown:${match.gameId}:${match.gameCreationMs}`
+    : String(match.gameId);
+}
+
 export interface TabUiSnapshot {
   scrollTop: number;
-  expandedGameId: number | null;
+  expandedGameId: string | null;
   queueFilter: QueueFilter;
   page: number;
   pageSize: number;
@@ -78,19 +95,41 @@ export const useMatchesStore = defineStore("matches", () => {
   const loadingMoreKeys = ref<Record<string, boolean>>({});
   const errorKeys = ref<Record<string, string | null>>({});
 
-  const timelines = shallowRef<Record<number, MatchTimelinePayload>>({});
-  const timelineLoading = ref<Record<number, boolean>>({});
-  const timelineErrors = ref<Record<number, string | null>>({});
+  const timelines = shallowRef<Record<string, MatchTimelinePayload>>({});
+  const timelineLoading = ref<Record<string, boolean>>({});
+  const timelineErrors = ref<Record<string, string | null>>({});
 
   const searchLoading = ref(false);
   const searchError = ref<string | null>(null);
 
-  let ddragonListenerBound = false;
   let ddragonInflight: Promise<void> | null = null;
   let ddragonPendingReload = false;
-  let hexListenerBound = false;
-  let hexPendingReload = false;
-  let autoSyncListenerBound = false;
+  let hexGeneration = -1;
+  let hexRequest = 0;
+  let hexApplied = 0;
+
+  const listeners = new Map<string, Promise<void>>();
+  const unlisten: Array<() => void> = [];
+  let disposed = false;
+  onScopeDispose(() => {
+    disposed = true;
+    for (const stop of unlisten) stop();
+    for (const state of summaries.values()) clearExpiry(state);
+  });
+
+  function listenOnce<T>(event: string, handle: (payload: T) => void) {
+    const existing = listeners.get(event);
+    if (existing) return existing;
+    const task = safeListen(event, handle).then((stop) => {
+      if (disposed) stop();
+      else unlisten.push(stop);
+    }).catch((error) => {
+      listeners.delete(event);
+      console.warn(`[matches] ${event} subscription failed:`, error);
+    });
+    listeners.set(event, task);
+    return task;
+  }
 
   const ALL_QUEUE_FILTERS: QueueFilter[] = ["kiwi", "ranked", "aram"];
 
@@ -172,7 +211,7 @@ export const useMatchesStore = defineStore("matches", () => {
     });
   }
 
-  function setExpandedGame(gameId: number | null) {
+  function setExpandedGame(gameId: string | null) {
     const p = activePuuid.value;
     if (!p) return;
     ensureUiState(p).expandedGameId = gameId;
@@ -198,12 +237,9 @@ export const useMatchesStore = defineStore("matches", () => {
   }
 
   async function ensureDDragon() {
-    if (!ddragonListenerBound) {
-      ddragonListenerBound = true;
-      await safeListen<string>("ddragon:ready", () => {
-        void loadDDragonMeta(true);
-      });
-    }
+    await listenOnce<string>("ddragon:ready", () => {
+      void loadDDragonMeta(true);
+    });
     if (!ddragonLoaded.value) {
       await loadDDragonMeta();
     }
@@ -241,74 +277,70 @@ export const useMatchesStore = defineStore("matches", () => {
   }
 
   async function ensureHexData(forceRefresh = false) {
-    if (!hexListenerBound) {
-      hexListenerBound = true;
-      await safeListen<boolean>("hexdata:ready", () => {
-        void fetchHexData(false, true);
-      });
-    }
-    if (forceRefresh || !hexLoaded.value) {
-      await fetchHexData(forceRefresh);
+    void ensureDDragon();
+    await listenOnce<number>("hexdata:ready", (generation) => {
+      if (generation <= hexGeneration) return;
+      hexGeneration = generation;
+      // The loading command can itself emit this event, even for a partial catalog.
+      void fetchHexData(true);
+    });
+    if (!hexLoading.value && (forceRefresh || !hexLoaded.value)) {
+      hexLoading.value = true;
+      try {
+        await fetchHexData(false, forceRefresh);
+      } finally {
+        hexLoading.value = false;
+      }
     }
   }
 
-  async function fetchHexData(forceRefresh: boolean, fromReadyEvent = false) {
-    if (hexLoading.value) {
-      if (fromReadyEvent) hexPendingReload = true;
-      return;
-    }
-    hexLoading.value = true;
+  async function fetchHexData(snapshotOnly: boolean, forceRefresh = false) {
+    const request = ++hexRequest;
     try {
-      let currentForce = forceRefresh;
-      do {
-        hexPendingReload = false;
-        await ensureDDragon();
-        const snap = await safeInvoke<HexDataSnapshot>("get_hex_data", {
-          forceRefresh: currentForce,
-        });
-        currentForce = false;
-        if (snap) {
-          for (const aug of Object.values(snap.catalog)) {
-            if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
-            if (aug.smallIconUrl) aug.smallIconUrl = cachedIconUrl(aug.smallIconUrl);
-          }
-          for (const aug of snap.augments) {
-            if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
-          }
-          hexData.value = markRaw(snap);
-          if (snap.augments.length > 0 || Object.keys(snap.catalog).length > 0) {
-            hexLoaded.value = true;
-          }
-        }
-      } while (hexPendingReload);
+      const snap = snapshotOnly
+        ? await safeInvoke<HexDataSnapshot>("read_hex_data_snapshot")
+        : await safeInvoke<HexDataSnapshot>("get_hex_data", { forceRefresh });
+      if (!snap || request < hexApplied) return;
+      hexApplied = request;
+      for (const aug of Object.values(snap.catalog)) {
+        if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
+        if (aug.smallIconUrl) aug.smallIconUrl = cachedIconUrl(aug.smallIconUrl);
+      }
+      for (const aug of snap.augments) {
+        if (aug.iconUrl) aug.iconUrl = cachedIconUrl(aug.iconUrl);
+      }
+      hexData.value = markRaw(snap);
+      hexLoaded.value = snap.augments.length > 0 || Object.keys(snap.catalog).length > 0;
     } catch (e) {
       console.warn("[matches] fetchHexData failed:", e);
-    } finally {
-      hexLoading.value = false;
     }
   }
 
-  async function loadMatchTimeline(gameId: number, platformMatchId?: string) {
-    if (timelines.value[gameId] || timelineLoading.value[gameId]) return;
-    timelineLoading.value[gameId] = true;
-    timelineErrors.value[gameId] = null;
+  async function loadMatchTimeline(gameId: number, platformMatchId?: string, gameCreationMs?: number) {
+    const key = matchKey({ gameId, platformMatchId, gameCreationMs });
+    if (timelines.value[key] || timelineLoading.value[key]) return;
+    timelineLoading.value[key] = true;
+    timelineErrors.value[key] = null;
     try {
       const res = await safeInvoke<MatchTimelinePayload>("get_match_timeline", {
         gameId,
-        platformMatchId: platformMatchId || null,
+        platformMatchId: platformMatchId?.trim().toUpperCase() || null,
+        gameCreationMs: gameCreationMs ?? null,
       });
       if (res) {
         const keys = Object.keys(timelines.value);
         if (keys.length >= 30) {
-          delete timelines.value[Number(keys[0])];
+          delete timelines.value[keys[0]];
+          delete timelineLoading.value[keys[0]];
+          delete timelineErrors.value[keys[0]];
         }
-        timelines.value[gameId] = markRaw(res);
+        timelines.value[key] = markRaw(res);
         triggerRef(timelines);
       }
     } catch (err) {
-      timelineErrors.value[gameId] = err instanceof Error ? err.message : String(err);
+      timelineErrors.value[key] = err instanceof Error ? err.message : String(err);
     } finally {
-      timelineLoading.value[gameId] = false;
+      timelineLoading.value[key] = false;
     }
   }
 
@@ -460,30 +492,22 @@ export const useMatchesStore = defineStore("matches", () => {
     if (idx === -1 || tabs.value[idx].isSelf) return;
     tabs.value.splice(idx, 1);
     delete tabUiState.value[puuid];
+    const summary = summaries.get(puuid);
+    if (summary) clearExpiry(summary);
+    summaries.delete(puuid);
     delete detailSubTabs.value[puuid];
-    const prefix = puuid + ":";
-    for (const k of Object.keys(overviews.value)) {
-      if (k.startsWith(prefix)) delete overviews.value[k];
+    for (const queue of ALL_QUEUE_FILTERS) {
+      const key = puuid + ":" + queue;
+      delete overviews.value[key];
+      delete displayLimits.value[key];
+      delete errorKeys.value[key];
+      delete loadingKeys.value[key];
+      delete loadingMoreKeys.value[key];
+      pendingReloads.delete(key);
+      cacheReads.delete(key);
+      reqSeq[key] = (reqSeq[key] ?? 0) + 1;
     }
     triggerRef(overviews);
-    for (const k of Object.keys(displayLimits.value)) {
-      if (k.startsWith(prefix)) delete displayLimits.value[k];
-    }
-    for (const k of Object.keys(errorKeys.value)) {
-      if (k.startsWith(prefix)) delete errorKeys.value[k];
-    }
-    for (const k of Object.keys(loadingKeys.value)) {
-      if (k.startsWith(prefix)) {
-        delete loadingKeys.value[k];
-        reqSeq[k] = (reqSeq[k] ?? 0) + 1;
-      }
-    }
-    for (const k of Object.keys(loadingMoreKeys.value)) {
-      if (k.startsWith(prefix)) {
-        delete loadingMoreKeys.value[k];
-        reqSeq[k] = (reqSeq[k] ?? 0) + 1;
-      }
-    }
     if (activePuuid.value === puuid) {
       const next = tabs.value[Math.max(0, idx - 1)] ?? tabs.value[0] ?? null;
       activePuuid.value = next ? next.puuid : null;
@@ -529,15 +553,165 @@ export const useMatchesStore = defineStore("matches", () => {
   }
 
   const reqSeq: Record<string, number> = {};
+  type MatchChannel = PlayerMatchOverview["channelUsed"];
+  type ReloadOptions = {
+    channelHint?: MatchChannel;
+    refreshSummary?: boolean;
+    skip?: QueueFilter;
+    directOnly?: boolean;
+    lobbyRevision?: number;
+  };
+  const pendingReloads = new Map<string, ReloadOptions>();
+  const cacheReads = new Map<string, { seq: number; options: ReloadOptions }>();
+
+  // The KIWI window and personal LP each belong to a player, across all queues.
+  type Lobby = PlayerMatchOverview["haidouMmr"];
+  type SummaryStamp = { lobbyRevision: number; rankRevision: number; historyRevision: number };
+  type PlayerSummary = SummaryStamp & {
+    lobby?: Lobby;
+    rank?: PlayerMatchOverview["rankedSummary"];
+    rankInvalidated: boolean;
+    queued: boolean;
+    reading: boolean;
+    oldestRankMs?: number | null;
+    cancelLobbyExpiry?: () => void;
+    rankExpiry?: ReturnType<typeof setTimeout>;
+  };
+  const summaries = new Map<string, PlayerSummary>();
+  let nextHistory = 0;
+
+  function summaryStamp(puuid: string, cacheOnly = false): SummaryStamp {
+    let state = summaries.get(puuid);
+    if (!state) {
+      state = { lobbyRevision: 0, rankRevision: 0, historyRevision: 0, rankInvalidated: false, queued: false, reading: false };
+      summaries.set(puuid, state);
+    }
+    const { lobbyRevision, rankRevision, historyRevision } = state;
+    // A cache read belongs to the latest *completed* history load. It must
+    // never supersede a writer that was still in flight when the read began.
+    return { lobbyRevision, rankRevision, historyRevision: cacheOnly ? historyRevision : ++nextHistory };
+  }
+
+  function clearExpiry(state: PlayerSummary) {
+    state.cancelLobbyExpiry?.();
+    clearTimeout(state.rankExpiry);
+  }
+
+  function publishSummary(puuid: string, state: PlayerSummary) {
+    const oldest = state.lobby?.oldestRankMs;
+    if (oldest !== state.oldestRankMs) {
+      state.cancelLobbyExpiry?.();
+      state.oldestRankMs = oldest;
+      state.cancelLobbyExpiry = oldest == null ? undefined
+        : scheduleLobbyExpiry(oldest, () => requestLobby(puuid));
+    }
+    for (const queue of ALL_QUEUE_FILTERS) {
+      const key = puuid + ":" + queue;
+      const current = overviews.value[key];
+      if (!current) continue;
+      const haidouMmr = state.lobby === undefined ? current.haidouMmr : state.lobby;
+      const rankedSummary = state.rank === undefined ? current.rankedSummary : state.rank;
+      if (current.haidouMmr !== haidouMmr || current.rankedSummary !== rankedSummary) {
+        overviews.value[key] = markRaw({ ...current, haidouMmr, rankedSummary });
+      }
+    }
+    triggerRef(overviews);
+  }
+
+  function publishOverview(
+    puuid: string, key: string, stamp: SummaryStamp, res: PlayerMatchOverview,
+    { cacheOnly = false, refreshSummary = false } = {},
+  ) {
+    const state = summaries.get(puuid);
+    if (!state || disposed) return;
+    const currentHistory = stamp.historyRevision >= state.historyRevision;
+    if (stamp.lobbyRevision !== state.lobbyRevision) {
+      // The sync may have written *after* an overlapping read took its snapshot.
+      // Same-source corrections do not count towards syncedNewMatches.
+      if (!cacheOnly) requestLobby(puuid);
+    } else if (currentHistory) {
+      state.lobby = res.haidouMmr;
+    }
+    if (currentHistory) state.historyRevision = stamp.historyRevision;
+    // Pagination can supersede the event's cache-only request. Any overview
+    // started after the invalidation can confirm the new rank, including null.
+    const confirmRank = refreshSummary || state.rankInvalidated;
+    if (stamp.rankRevision === state.rankRevision
+        && (confirmRank || (currentHistory && (!cacheOnly || res.rankedSummary != null)))) {
+      clearTimeout(state.rankExpiry);
+      const remaining = (res.rankedSummary?.expiresAtMs ?? Infinity) - Date.now();
+      state.rank = remaining <= 0 ? null : res.rankedSummary;
+      if (remaining > 0 && Number.isFinite(remaining)) {
+        state.rankExpiry = setTimeout(() => {
+          if (disposed || summaries.get(puuid) !== state) return;
+          state.rank = null;
+          publishSummary(puuid, state);
+        }, remaining);
+      }
+      if (confirmRank) {
+        state.rankInvalidated = false;
+        state.rankRevision++;
+      }
+    }
+    overviews.value[key] = markRaw(res);
+    publishSummary(puuid, state);
+  }
+
+  function requestLobby(puuid: string) {
+    const state = summaries.get(puuid);
+    if (!state || disposed) return;
+    // Invalidate immediately, even if an earlier read is still in flight.
+    state.lobbyRevision++;
+    state.queued = true;
+    if (state.reading) return;
+    state.reading = true;
+    queueMicrotask(async () => {
+      while (state.queued && !disposed && summaries.get(puuid) === state) {
+        state.queued = false;
+        const { lobbyRevision, historyRevision } = state;
+        try {
+          const estimate = await safeInvoke<Lobby>("read_player_lobby", { puuid });
+          if (disposed || summaries.get(puuid) !== state || lobbyRevision !== state.lobbyRevision
+              || historyRevision !== state.historyRevision) continue;
+          state.lobbyRevision++;
+          state.lobby = estimate; // null clears the last game after a roster correction.
+          publishSummary(puuid, state);
+        } catch {
+          // Keep the last successful estimate when a local read fails.
+        }
+      }
+      state.reading = false;
+    });
+  }
+
+  function recordHistoryError(
+    puuid: string, key: string, stamp: SummaryStamp, err: unknown, interrupted?: ReloadOptions,
+  ) {
+    errorKeys.value[key] = err instanceof Error ? err.message : String(err);
+    // A failed request cannot replace an interrupted match or rank read.
+    // Restore a single local read, preferring a newer queued channel hint.
+    const state = summaries.get(puuid);
+    const needsRank = state?.rankInvalidated && state.rankRevision === stamp.rankRevision;
+    if (interrupted || needsRank) {
+      const newer = pendingReloads.get(key);
+      pendingReloads.set(key, {
+        channelHint: newer?.channelHint ?? interrupted?.channelHint,
+        refreshSummary: needsRank || newer?.refreshSummary || interrupted?.refreshSummary,
+        lobbyRevision: newer?.lobbyRevision ?? interrupted?.lobbyRevision,
+      });
+    }
+  }
 
   async function syncPlayer(puuid: string, queue: QueueFilter, forceRefresh: boolean) {
     const key = puuid + ":" + queue;
     if (loadingKeys.value[key] || loadingMoreKeys.value[key]) return;
+    const interrupted = cacheReads.get(key)?.options;
     const seq = (reqSeq[key] = (reqSeq[key] ?? 0) + 1);
+    const stamp = summaryStamp(puuid);
     loadingKeys.value[key] = true;
     errorKeys.value[key] = null;
     try {
-      await Promise.all([ensureDDragon(), ensureHexData(false)]);
+      void ensureHexData();
       const limit = displayLimits.value[key] ?? 200;
       const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
         puuid,
@@ -548,8 +722,8 @@ export const useMatchesStore = defineStore("matches", () => {
       });
       if (seq !== reqSeq[key]) return;
       if (res) {
-        overviews.value[key] = markRaw(res);
-        triggerRef(overviews);
+        publishOverview(puuid, key, stamp, res, { refreshSummary: forceRefresh });
+        if (queue === "kiwi" && res.syncedNewMatches > 0) requestReload(puuid, "kiwi", { skip: queue });
         const firstMe = res.matches[0]?.me;
         const tab = tabs.value.find((t) => t.puuid === puuid);
         if (tab && firstMe) {
@@ -558,12 +732,11 @@ export const useMatchesStore = defineStore("matches", () => {
         }
       }
     } catch (err) {
-      if (seq === reqSeq[key]) {
-        errorKeys.value[key] = err instanceof Error ? err.message : String(err);
-      }
+      if (seq === reqSeq[key]) recordHistoryError(puuid, key, stamp, err, interrupted);
     } finally {
       if (seq === reqSeq[key]) {
         loadingKeys.value[key] = false;
+        void reloadCachedOverview(puuid, queue);
       }
     }
   }
@@ -574,7 +747,9 @@ export const useMatchesStore = defineStore("matches", () => {
     const queue = queueFilter.value;
     const key = puuid + ":" + queue;
     if (loadingMoreKeys.value[key] || loadingKeys.value[key]) return;
+    const interrupted = cacheReads.get(key)?.options;
     const seq = (reqSeq[key] = (reqSeq[key] ?? 0) + 1);
+    const stamp = summaryStamp(puuid);
     const cur = overviews.value[key];
     const batchSize = pages * 40;
     const currentStored = cur ? cur.totalStoredInQueue : 0;
@@ -593,16 +768,15 @@ export const useMatchesStore = defineStore("matches", () => {
       if (seq !== reqSeq[key]) return;
       if (res) {
         displayLimits.value[key] = nextLimit;
-        overviews.value[key] = markRaw(res);
-        triggerRef(overviews);
+        publishOverview(puuid, key, stamp, res);
+        if (queue === "kiwi" && res.syncedNewMatches > 0) requestReload(puuid, "kiwi", { skip: queue });
       }
     } catch (err) {
-      if (seq === reqSeq[key]) {
-        errorKeys.value[key] = err instanceof Error ? err.message : String(err);
-      }
+      if (seq === reqSeq[key]) recordHistoryError(puuid, key, stamp, err, interrupted);
     } finally {
       if (seq === reqSeq[key]) {
         loadingMoreKeys.value[key] = false;
+        void reloadCachedOverview(puuid, queue);
       }
     }
   }
@@ -612,30 +786,37 @@ export const useMatchesStore = defineStore("matches", () => {
     await syncPlayer(activePuuid.value, queueFilter.value, forceRefresh);
   }
 
-  async function reloadCachedOverview(
-    puuid: string,
-    queue: QueueFilter,
-    channelHint?: string
-  ) {
+  async function reloadCachedOverview(puuid: string, queue: QueueFilter) {
     const key = puuid + ":" + queue;
+    const pending = pendingReloads.get(key);
+    if (!pending || cacheReads.has(key)) return;
     if (loadingKeys.value[key] || loadingMoreKeys.value[key]) return;
+    const { channelHint, refreshSummary } = pending;
+    pendingReloads.delete(key);
     const seq = (reqSeq[key] = (reqSeq[key] ?? 0) + 1);
+    const stamp = summaryStamp(puuid, true);
+    // A lightweight read may have already applied the same event while the
+    // queue was busy. The list must still refresh without rolling back its score.
+    stamp.lobbyRevision = pending.lobbyRevision ?? stamp.lobbyRevision;
+    cacheReads.set(key, { seq, options: pending });
     try {
-      await Promise.all([ensureDDragon(), ensureHexData(false)]);
       const limit = displayLimits.value[key] ?? 200;
+      const previous = overviews.value[key];
       const res = await safeInvoke<PlayerMatchOverview>("sync_player_matches", {
         puuid,
         queueFilter: queue,
         forceRefresh: false,
         cacheOnly: true,
-        channelHint: channelHint || null,
+        channelHint: channelHint ?? previous?.channelUsed ?? null,
         displayLimit: limit,
       });
       if (seq !== reqSeq[key]) return;
       if (!tabs.value.some((t) => t.puuid === puuid)) return;
       if (res) {
-        overviews.value[key] = markRaw(res);
-        triggerRef(overviews);
+        if (res.puuid === puuid && previous?.puuid === puuid) {
+          if (!channelHint) res.channelNotice ??= previous.channelNotice;
+        }
+        publishOverview(puuid, key, stamp, res, { cacheOnly: true, refreshSummary });
         const firstMe = res.matches[0]?.me;
         const tab = tabs.value.find((t) => t.puuid === puuid);
         if (tab && firstMe) {
@@ -645,48 +826,63 @@ export const useMatchesStore = defineStore("matches", () => {
       }
     } catch {
       // Pure silent auto-refresh: preserve existing overview without surfacing transient errors
+    } finally {
+      if (cacheReads.get(key)?.seq === seq) {
+        cacheReads.delete(key);
+        void reloadCachedOverview(puuid, queue);
+      }
     }
   }
 
-  function handleAutoSynced(ev: MatchesAutoSyncedEvent) {
-    if (!ev || !ev.puuid || ev.syncedNewMatches <= 0) return;
-    const hasTab = tabs.value.some((t) => t.puuid === ev.puuid);
-    if (!hasTab && activePuuid.value !== ev.puuid) return;
-
-    const queuesToReload = new Set<QueueFilter>();
-    if (ev.queueFilter === "all") {
-      for (const q of ALL_QUEUE_FILTERS) {
-        if (overviews.value[ev.puuid + ":" + q]) {
-          queuesToReload.add(q);
-        }
-      }
-      if (activePuuid.value === ev.puuid) {
-        queuesToReload.add(queueFilter.value);
-      }
-    } else if (
-      ev.queueFilter === "kiwi" ||
-      ev.queueFilter === "ranked" ||
-      ev.queueFilter === "aram"
-    ) {
-      if (
-        overviews.value[ev.puuid + ":" + ev.queueFilter] ||
-        (activePuuid.value === ev.puuid && queueFilter.value === ev.queueFilter)
-      ) {
-        queuesToReload.add(ev.queueFilter);
-      }
-    }
-
-    for (const q of queuesToReload) {
-      void reloadCachedOverview(ev.puuid, q, ev.channelUsed);
+  function requestReload(puuid: string, filter: QueueFilter | "all", options: ReloadOptions = {}) {
+    const { channelHint, refreshSummary, skip } = options;
+    if (!tabs.value.some((t) => t.puuid === puuid)) return;
+    for (const queue of ALL_QUEUE_FILTERS) {
+      if (queue === skip) continue;
+      // All queue pages share this player's KIWI summary. Keep each other queue's own channel.
+      const direct = filter === "all" || filter === queue;
+      if (!direct && (filter !== "kiwi" || options.directOnly)) continue;
+      const key = puuid + ":" + queue;
+      const active = activePuuid.value === puuid && queueFilter.value === queue;
+      if (!active && !overviews.value[key] && !loadingKeys.value[key] && !loadingMoreKeys.value[key]) continue;
+      // Merge bursts in the same turn. A busy queue drains this flag in its finally block.
+      const pending = pendingReloads.get(key);
+      if (!pending) queueMicrotask(() => { void reloadCachedOverview(puuid, queue); });
+      pendingReloads.set(key, {
+        channelHint: (direct ? channelHint : undefined) ?? pending?.channelHint,
+        refreshSummary: refreshSummary || pending?.refreshSummary,
+        lobbyRevision: summaries.get(puuid)?.lobbyRevision,
+      });
     }
   }
 
   async function ensureAutoSyncListener() {
-    if (autoSyncListenerBound) return;
-    autoSyncListenerBound = true;
-    await safeListen<MatchesAutoSyncedEvent>("matches:auto-synced", (ev) => {
-      handleAutoSynced(ev);
-    });
+    await Promise.all([
+      listenOnce<MatchesAutoSyncedEvent>("matches:auto-synced", (ev) => {
+        // The completed match may already have been saved by a concurrent sync.
+        if (ev?.puuid) requestReload(ev.puuid, ev.queueFilter, { channelHint: ev.channelUsed });
+      }),
+      listenOnce<LobbyInvalidatedEvent>("matches:lobby-invalidated", (players) => {
+        for (const puuid of players) {
+          if (!summaries.has(puuid)) continue;
+          requestLobby(puuid);
+          requestReload(puuid, "kiwi", { directOnly: true });
+        }
+      }),
+      listenOnce<RanksReadyEvent>("matches:ranks-ready", (ev) => {
+        if (!ev?.puuid) return;
+        if (ev.shared) {
+          for (const tab of tabs.value) requestLobby(tab.puuid);
+        } else {
+          const state = summaries.get(ev.puuid);
+          if (state) {
+            state.rankRevision++;
+            state.rankInvalidated = true;
+          }
+          requestReload(ev.puuid, "all", { refreshSummary: true });
+        }
+      }),
+    ]);
   }
 
   async function searchAndOpen(query: string): Promise<boolean> {

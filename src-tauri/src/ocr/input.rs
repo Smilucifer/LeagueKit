@@ -8,6 +8,8 @@ const REROLL_BUTTON_Y_MAX: f64 = 0.86;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardClickEvent {
+    /// A reroll invalidates this slot before a later pick can be attributed.
+    Reroll { slot: usize },
     /// Left click observed inside a concrete augment card body slot (`0.20..=0.73`).
     OnSlot { slot: usize, is_realtime_down: bool },
     /// Latched (`0x0001`) edge click observed after cursor already flicked outside the card body
@@ -74,8 +76,10 @@ pub fn classify_card_click_point(
     }
     // Exclude the bottom Reroll button strip right below the cards so clicking Reroll is never
     // misclassified as a card-pick flick.
-    if ny > AUGMENT_CARD_BODY_Y_MAX && ny <= REROLL_BUTTON_Y_MAX && map_nx_to_card_slot(nx, card_count).is_some() {
-        return None;
+    if ny > AUGMENT_CARD_BODY_Y_MAX && ny <= REROLL_BUTTON_Y_MAX {
+        if let Some(slot) = map_nx_to_card_slot(nx, card_count) {
+            return Some(CardClickEvent::Reroll { slot });
+        }
     }
     if !is_realtime_down {
         return Some(CardClickEvent::FlickedAway);
@@ -119,20 +123,31 @@ pub fn is_riot_game_foreground() -> bool {
     false
 }
 
-/// Detect left mouse clicks on an augment card body (supports both 3-card & 4-card layouts,
-/// strictly excluding the bottom Reroll button strip at `ny > 0.73`).
-/// Returns `(slot_idx, is_realtime_down)` only when the Riot game window is foreground:
-/// - `is_realtime_down == true` (`0x8000`): cursor position is sampled live during the press, safe to attribute picked slot.
-/// - `is_realtime_down == false` (`0x0001` latch only): click happened during OCR inference; safe to accelerate overlay dismissal,
-///   but caller should avoid blindly attributing moved cursor position to `picked_augments`.
-#[cfg(windows)]
+/// A continuous drag from the reroll strip onto a card (or vice versa)
+/// is one press. Also accept a new edge between polls, including a complete
+/// click that started and ended while the inference worker was running.
+#[cfg(any(windows, test))]
+fn new_press(held: &mut bool, state: u16) -> bool {
+    let was_down = std::mem::replace(held, state & 0x8000 != 0);
+    state & 1 != 0 || (*held && !was_down)
+}
+
 pub fn detect_card_click_event(game_rect: ScreenRect, card_count: usize) -> Option<CardClickEvent> {
+    poll_card_press(game_rect, card_count, &mut false)
+}
+
+#[cfg(windows)]
+pub(crate) fn poll_card_press(
+    game_rect: ScreenRect,
+    card_count: usize,
+    held: &mut bool,
+) -> Option<CardClickEvent> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     let state = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) as u16 };
-    if (state & 0x8001) == 0 {
+    if !new_press(held, state) {
         return None;
     }
     if !is_riot_game_foreground() {
@@ -147,11 +162,18 @@ pub fn detect_card_click_event(game_rect: ScreenRect, card_count: usize) -> Opti
 }
 
 #[cfg(not(windows))]
-pub fn detect_card_click_event(_game_rect: ScreenRect, _card_count: usize) -> Option<CardClickEvent> {
+pub(crate) fn poll_card_press(
+    _game_rect: ScreenRect,
+    _card_count: usize,
+    _held: &mut bool,
+) -> Option<CardClickEvent> {
     None
 }
 
-pub fn detect_card_body_click_detail(game_rect: ScreenRect, card_count: usize) -> Option<(usize, bool)> {
+pub fn detect_card_body_click_detail(
+    game_rect: ScreenRect,
+    card_count: usize,
+) -> Option<(usize, bool)> {
     match detect_card_click_event(game_rect, card_count) {
         Some(CardClickEvent::OnSlot {
             slot,
@@ -194,6 +216,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_drag_is_one_press_but_a_second_edge_survives_a_busy_scan() {
+        let mut held = false;
+        assert!(new_press(&mut held, 0x8001));
+        assert!(!new_press(&mut held, 0x8000));
+        assert!(new_press(&mut held, 0x8001));
+        assert!(!new_press(&mut held, 0));
+        assert!(new_press(&mut held, 1));
+        assert!(new_press(&mut held, 0x8000));
+    }
+
+    #[test]
     fn card_click_excludes_reroll_strip_and_detects_flick_away() {
         let rect = ScreenRect {
             x: 0,
@@ -209,9 +242,17 @@ mod tests {
                 is_realtime_down: true
             })
         );
-        // Reroll button below center card (ny=0.78 > 0.73) must be ignored for both realtime & latched
-        assert_eq!(classify_card_click_point(rect, 3, 960, 842, true), None);
-        assert_eq!(classify_card_click_point(rect, 3, 960, 842, false), None);
+        // Reroll events must never be reported as a pick, including latched clicks.
+        for down in [true, false] {
+            assert_eq!(
+                classify_card_click_point(rect, 3, 960, 842, down),
+                Some(CardClickEvent::Reroll { slot: 1 })
+            );
+            assert_eq!(
+                classify_card_click_point(rect, 4, 1440, 842, down),
+                Some(CardClickEvent::Reroll { slot: 3 })
+            );
+        }
         // Fast flick to bottom-right / outside card strip with latched click (0x0001)
         assert_eq!(
             classify_card_click_point(rect, 3, 1800, 950, false),

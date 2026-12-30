@@ -94,6 +94,7 @@ export interface QueueRankBrief {
 }
 
 export interface PlayerRankedSummary {
+  expiresAtMs: number;
   solo: QueueRankBrief | null;
   flex: QueueRankBrief | null;
 }
@@ -186,20 +187,24 @@ export interface ScoredMatchItem {
 export interface HaidouMmrEstimate {
   available: boolean;
   estimatedScore: number | null;
-  confidenceHalfWidth: number | null;
   tierLabel: string | null;
+  tierStepIndex: number | null;
   validKiwiGames: number;
-  totalCoplayers: number;
+  coveredGames: number;
+  totalOpponents: number;
   rankedAnchors: number;
   coveragePct: number;
   pendingLookups: number;
   reason: string;
-  lobbyBaselineScore?: number | null;
-  performanceDelta?: number;
-  soloAnchors?: number;
-  prevSeasonAnchors?: number;
-  partyGamePct?: number;
-  confidenceLevel?: "high" | "medium" | "low" | "insufficient" | string;
+  soloAnchors: number;
+  flexAnchors: number;
+  prevSeasonAnchors: number;
+  partyGamePct: number;
+  sampleQuality: "high" | "medium" | "low" | "insufficient" | "";
+  lowerQuartile: number | null;
+  upperQuartile: number | null;
+  oldestRankMs: number | null;
+  newestRankMs: number | null;
 }
 
 export interface ChampionUsageStat {
@@ -272,6 +277,14 @@ export interface PlayerMatchOverview {
   playerNote: string | null;
   matches: ScoredMatchItem[];
 }
+
+export interface RanksReadyEvent {
+  puuid: string;
+  shared: boolean;
+}
+
+/** Players from the old and new KIWI rosters of one committed batch. */
+export type LobbyInvalidatedEvent = string[];
 
 export interface MatchesAutoSyncedEvent {
   puuid: string;

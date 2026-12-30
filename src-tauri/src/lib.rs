@@ -18,20 +18,62 @@ use std::time::Duration;
 use tauri::{Emitter, Manager, WindowEvent};
 use tokio::sync::mpsc;
 
+fn open_persistent_storage(
+    mut open: impl FnMut() -> Result<storage::MatchStorage, String>,
+    mut retry: impl FnMut(&str) -> bool,
+) -> Option<storage::MatchStorage> {
+    loop {
+        match open() {
+            Ok(db) => return Some(db),
+            Err(error) => {
+                tracing::error!("Unable to initialize persistent storage: {error}");
+                if !retry(&error) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn prompt_storage_retry(error: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDRETRY, MB_ICONERROR, MB_RETRYCANCEL,
+    };
+    let title: Vec<_> = "LeagueKit 数据库打开失败\0".encode_utf16().collect();
+    let message: Vec<_> = format!(
+        "无法安全打开战绩库，已暂停启动。\n\n{error}\n\n请检查磁盘空间和文件权限，并关闭其他占用数据库的程序。请保留原库及备份文件。\n选择“重试”重新打开数据库，或选择“取消”退出。\0"
+    ).encode_utf16().collect();
+    // Both UTF-16 buffers are NUL-terminated and live until the dialog closes.
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_RETRYCANCEL | MB_ICONERROR)
+            == IDRETRY
+    }
+}
+
+#[cfg(not(windows))]
+fn prompt_storage_retry(error: &str) -> bool {
+    eprintln!("无法打开战绩数据库，已停止启动。{error}");
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
+    let Some(storage) = open_persistent_storage(storage::MatchStorage::open_default, prompt_storage_retry) else {
+        return;
+    };
     let (hotkey_tx, hotkey_rx) = mpsc::unbounded_channel();
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
-    let runtime = Arc::new(AppRuntimeState::new(hotkey_tx, refresh_tx));
+    let runtime = Arc::new(AppRuntimeState::new(hotkey_tx, refresh_tx, storage));
     let runtime_for_setup = Arc::clone(&runtime);
     let mut hotkey_rx_opt = Some(hotkey_rx);
     let mut refresh_rx_opt = Some(refresh_rx);
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("lkicon", |_ctx, req, responder| {
             let uri = req.uri().to_string();
             tauri::async_runtime::spawn(async move {
@@ -266,6 +308,7 @@ pub fn run() {
             commands::system::get_overlay_preview_active,
             commands::catalog::get_ddragon_meta,
             commands::catalog::get_hex_data,
+            commands::catalog::read_hex_data_snapshot,
             commands::catalog::get_personal_augment_audit,
             commands::catalog::get_duo_chemistry_report,
             commands::catalog::get_patch_notes,
@@ -275,6 +318,8 @@ pub fn run() {
             commands::matches::save_player_note,
             commands::matches::get_annual_report_status,
             commands::matches::sync_and_build_annual_report,
+            commands::matches::read_player_lobby,
+            commands::matches::read_annual_lobby,
             commands::matches::cancel_annual_report_sync,
             commands::matches::resolve_report_images_data_uri,
             commands::matches::export_annual_report_png,
@@ -290,6 +335,47 @@ pub fn run() {
             commands::live::trigger_augment_ocr,
             commands::system::frontend_ready,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error while running LeagueKit tauri application");
+
+    // Register before the setup tasks start. Keep the handle on the run stack:
+    // storing a strong AppHandle in the database would retain its own ManagedState.
+    let handle = Arc::new(app.handle().clone());
+    let weak = Arc::downgrade(&handle);
+    app.state::<ManagedState>()
+        .0
+        .storage
+        .set_lobby_invalidator(move |players| {
+            if let Some(app) = weak.upgrade() {
+                if let Err(error) = app.emit_to("main", "matches:lobby-invalidated", players) {
+                    tracing::warn!(%error, "Could not invalidate KIWI summaries");
+                }
+            }
+        });
+    app.run(|_, _| {});
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn storage_failure_requires_explicit_retry_and_never_starts_a_blank_session() {
+        assert!(open_persistent_storage(|| Err("disk full".into()), |_| false).is_none());
+        let mut tries = 0;
+        let db = open_persistent_storage(
+            || {
+                tries += 1;
+                if tries == 1 {
+                    return Err("busy".into());
+                }
+                let db = storage::MatchStorage::open_in_memory()?;
+                db.set_player_note("owner", "existing", 1)?;
+                Ok(db)
+            },
+            |e| e == "busy",
+        ).unwrap();
+        assert_eq!(tries, 2);
+        assert_eq!(db.get_player_note("owner").as_deref(), Some("existing"));
+    }
 }

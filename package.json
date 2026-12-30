@@ -1,11 +1,12 @@
 {
   "name": "leaguekit",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test tests/frontend.test.cjs",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

@@ -7,7 +7,7 @@ pub enum AugmentWatchAction {
     EmitAndKeepWatching,
     /// Cards unchanged (still visible); no redundant IPC emit needed.
     KeepWatchingSilent,
-    /// Card modal confirmed closed (2 consecutive scans < 2 matches); hide overlay and stop watching.
+    /// The modal stayed unreadable past the appropriate click/idle threshold.
     DismissOverlay,
 }
 
@@ -17,11 +17,120 @@ pub enum AugmentWatchAction {
 #[derive(Debug, Default)]
 pub struct AugmentWatchTracker {
     pub has_seen_modal: bool,
+    /// Displayed IDs, including one frame of tolerance for a transient hover.
     pub last_ids: Vec<Option<u32>>,
+    /// Only IDs actually read from the most recent visible card frame are clickable.
+    confirmed: Vec<Option<u32>>,
+    // While the card flips, the old title may remain readable. Wait for a
+    // different ID or three independent reads (e.g. a disabled reroll button).
+    rerolled: [Option<(u32, u8)>; 4],
     pub consecutive_misses: u8,
+    pub clean_zero_match_streak: u8,
+    unreadable_frames: u8,
 }
 
 impl AugmentWatchTracker {
+    pub fn confirmed_ids(&self) -> &[Option<u32>] {
+        &self.confirmed
+    }
+
+    fn interrupt_scans(&mut self) {
+        self.clean_zero_match_streak = 0;
+        self.consecutive_misses = 0;
+    }
+
+    pub fn scan_failed(&mut self) {
+        self.interrupt_scans();
+        self.unreadable_frames = self.unreadable_frames.saturating_add(1);
+    }
+
+    /// Alternating errors and empty frames must not keep a stale modal open
+    /// indefinitely. This limit exits unconfirmed, never as a successful pick.
+    pub fn lost_tracking(&self) -> bool {
+        self.unreadable_frames >= 12
+    }
+
+    pub fn pause_for_scoreboard(&mut self, already_clicked: bool) {
+        self.interrupt_scans();
+        self.unreadable_frames = 0;
+        if !already_clicked {
+            // Input is obscured. Require a new visible frame before attributing
+            // a pick, since a reroll may happen while Tab is held.
+            self.confirmed.fill(None);
+        }
+    }
+
+    pub fn reroll(&mut self, index: usize) {
+        if let Some(id) = self.confirmed.get_mut(index) {
+            if let Some(old) = id.take().or(self.last_ids[index]) {
+                self.rerolled[index] = Some((old, 0));
+            }
+        }
+    }
+
+    /// Reject frames captured while the old card is still flipping out.
+    pub fn mask_pending_rerolls(&mut self, slots: &mut [OcrAugmentSlot]) -> bool {
+        let mut masked = false;
+        for (index, slot) in slots.iter_mut().take(4).enumerate() {
+            let Some((old, repeats)) = self.rerolled[index] else {
+                continue;
+            };
+            if !slot.matched {
+                continue;
+            }
+            if slot.augment_id != Some(old) || repeats >= 2 {
+                self.rerolled[index] = None;
+                continue;
+            }
+            self.rerolled[index] = Some((old, repeats + 1));
+            *slot = super::matcher::empty_ocr_slots(&[String::new()]).remove(0);
+            slot.slot_index = index;
+            masked = true;
+        }
+        masked
+    }
+
+    pub fn observe_frame(
+        &mut self,
+        slots: &[OcrAugmentSlot],
+        clicked: bool,
+        foreground: bool,
+    ) -> AugmentWatchAction {
+        let matched = slots.iter().filter(|s| s.matched).count();
+        self.unreadable_frames = if matched >= 2 {
+            0
+        } else {
+            self.unreadable_frames.saturating_add(1)
+        };
+        self.clean_zero_match_streak = if foreground && matched == 0 {
+            self.clean_zero_match_streak.saturating_add(1)
+        } else {
+            0
+        };
+        let action = self.step_with_context(slots, false, clicked);
+        if self.lost_tracking() {
+            return AugmentWatchAction::DismissOverlay;
+        }
+        // A weak single-slot hit must not shorten the clean disappearance
+        // required to advance a round without an observed click.
+        if self.has_seen_modal
+            && !clicked
+            && foreground
+            && matched == 0
+            && self.clean_zero_match_streak < CLEAN_DISMISS_ADVANCE_STREAK
+        {
+            return AugmentWatchAction::KeepWatchingSilent;
+        }
+        action
+    }
+
+    pub fn can_skip_titles(&self) -> bool {
+        self.has_seen_modal
+            && self.consecutive_misses == 0
+            && self.confirmed.len() >= 3
+            && self.confirmed.iter().all(Option::is_some)
+    }
+
     #[cfg(test)]
     pub fn step(&mut self, slots: &[OcrAugmentSlot]) -> AugmentWatchAction {
         self.step_with_context(slots, false, false)
@@ -33,6 +142,9 @@ impl AugmentWatchTracker {
         tab_held: bool,
         clicked_card_recently: bool,
     ) -> AugmentWatchAction {
+        if tab_held {
+            return AugmentWatchAction::KeepWatchingSilent;
+        }
         let n = slots.len().clamp(3, 4);
         let mut ids = vec![None; n];
         let mut matched_count = 0usize;
@@ -47,6 +159,7 @@ impl AugmentWatchTracker {
             if matched_count >= 2 {
                 self.consecutive_misses = 0;
                 self.has_seen_modal = true;
+                self.confirmed.clone_from(&ids);
                 self.last_ids = ids;
                 return AugmentWatchAction::EmitAndKeepWatching;
             }
@@ -64,6 +177,7 @@ impl AugmentWatchTracker {
             self.consecutive_misses = 0;
             let layout_changed = self.last_ids.len() != n;
             if layout_changed {
+                self.confirmed.clone_from(&ids);
                 self.last_ids = ids;
                 return AugmentWatchAction::EmitAndKeepWatching;
             }
@@ -71,7 +185,7 @@ impl AugmentWatchTracker {
             let mut merged = self.last_ids.clone();
             for i in 0..n {
                 match (self.last_ids[i], ids[i]) {
-                    (Some(prev), Some(curr)) if prev != curr => {
+                    (Some(prev), Some(curr)) if prev != curr || self.confirmed[i].is_none() => {
                         merged[i] = Some(curr);
                         real_change = true;
                     }
@@ -79,12 +193,16 @@ impl AugmentWatchTracker {
                         merged[i] = Some(curr);
                         real_change = true;
                     }
-                    (Some(_prev), None) => {
-                        // Transient hover/reroll occlusion on 1 of 3/4 slots: preserve prev ID
+                    (Some(_), None) if self.confirmed[i].is_none() => {
+                        // Second consecutive miss. Remove the old recommendation even if
+                        // the replacement title remains unreadable after a reroll.
+                        merged[i] = None;
+                        real_change = true;
                     }
                     _ => {}
                 }
             }
+            self.confirmed = ids;
             self.last_ids = merged;
             if real_change {
                 AugmentWatchAction::EmitAndKeepWatching
@@ -92,9 +210,16 @@ impl AugmentWatchTracker {
                 AugmentWatchAction::KeepWatchingSilent
             }
         } else {
-            // <= 1 slot matched on raw frame: pause miss counting while Tab scoreboard is held
-            if tab_held {
-                return AugmentWatchAction::KeepWatchingSilent;
+            // A disappearing modal after a click is expected. Before a click,
+            // keep only corroborated IDs. One background match is insufficient
+            // evidence to confirm a replacement or change the layout.
+            if !clicked_card_recently {
+                let same_layout = self.confirmed.len() == n;
+                for (i, confirmed) in self.confirmed.iter_mut().enumerate() {
+                    if !same_layout || *confirmed != ids[i] {
+                        *confirmed = None;
+                    }
+                }
             }
             self.consecutive_misses = self.consecutive_misses.saturating_add(1);
             let dismiss_threshold = if clicked_card_recently {
@@ -135,7 +260,9 @@ pub fn heal_augment_event_with_prev(
         .slots
         .iter()
         .zip(next.slots.iter())
-        .filter(|(p, c)| p.matched && c.matched && p.augment_id.is_some() && p.augment_id == c.augment_id)
+        .filter(|(p, c)| {
+            p.matched && c.matched && p.augment_id.is_some() && p.augment_id == c.augment_id
+        })
         .count();
     if shared_matches == 0 {
         return false;
@@ -317,8 +444,8 @@ pub fn resolve_watcher_dismiss(ctx: &WatcherDismissContext<'_>) -> WatcherDismis
     }
     if ctx.confirmed_click {
         let chosen_slot = ctx.clicked_slot.or(ctx.recent_hovered_slot);
-        let picked_augment_id = chosen_slot
-            .and_then(|slot_idx| ctx.last_ids.get(slot_idx).copied().flatten());
+        let picked_augment_id =
+            chosen_slot.and_then(|slot_idx| ctx.last_ids.get(slot_idx).copied().flatten());
         return WatcherDismissDecision {
             advance_round: true,
             picked_augment_id,

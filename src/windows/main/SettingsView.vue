@@ -2,7 +2,6 @@
 import { computed, onUnmounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
 import { LOL_HIGH_FREQ_KEYS, mapKeyboardCodeToToken } from "@/lib/hotkeyCodes";
-import type { OverlayLayoutConfig } from "@/types/ipc";
 import {
   Keyboard,
   Eye,
@@ -71,10 +70,6 @@ function cancelRecorder(target: RecorderTarget) {
   }
 }
 
-function cloneCurrentLayout(): OverlayLayoutConfig {
-  return JSON.parse(JSON.stringify(store.layout)) as OverlayLayoutConfig;
-}
-
 async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
   if (recordingTarget.value !== target) return;
   e.preventDefault();
@@ -93,9 +88,7 @@ async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
 
   if (e.key === "Backspace" && target === "ocr") {
     recordingTarget.value = null;
-    const next = cloneCurrentLayout();
-    next.ocrHotkey = "";
-    const ok = await store.saveLayout(next, "已解除手动 OCR 热键（零热键占用）");
+    const ok = await store.saveLayout({ ocrHotkey: "" }, "已解除手动 OCR 热键（零热键占用）");
     if (ok) {
       setHint("已解除绑定（默认仅自动检测，不占系统热键）", "muted");
     }
@@ -128,14 +121,8 @@ async function onRecorderKeydown(target: RecorderTarget, e: KeyboardEvent) {
   }
 
   recordingTarget.value = null;
-  const next = cloneCurrentLayout();
-  if (target === "side") {
-    next.toggleSideHotkey = combo;
-  } else {
-    next.ocrHotkey = combo;
-  }
-
-  const ok = await store.saveLayout(next, `已绑定 ${combo}`);
+  const hotkey = target === "side" ? "toggleSideHotkey" : "ocrHotkey";
+  const ok = await store.saveLayout({ [hotkey]: combo }, `已绑定 ${combo}`);
   if (!ok) return;
 
   const st = store.inTauri ? await store.refreshHotkeyStatus() : null;
@@ -176,32 +163,25 @@ async function runHealthCheck() {
 }
 
 async function toggleSurface(key: SurfaceKey) {
-  const next = cloneCurrentLayout();
-  next[key].enabled = !next[key].enabled;
-  await store.saveLayout(next);
+  const box = store.layout[key];
+  await store.saveLayout({ [key]: { ...box, enabled: !box.enabled } });
 }
 
 async function toggleAutoDetect() {
-  const next = cloneCurrentLayout();
-  next.autoDetectAugments = !next.autoDetectAugments;
-  await store.saveLayout(next);
+  await store.saveLayout({ autoDetectAugments: !store.layout.autoDetectAugments });
 }
 
 async function setBuildDock(dock: "right" | "left") {
   if ((store.layout.buildDock ?? "right") === dock) return;
-  const next = cloneCurrentLayout();
-  next.buildDock = dock;
   await store.saveLayout(
-    next,
+    { buildDock: dock },
     dock === "left" ? "实时流派已切至左侧停靠" : "实时流派已切至右侧停靠"
   );
 }
 
 async function setDraftRatingSource(source: "highElo" | "hex101") {
   if ((store.layout.draftRatingSource ?? "highElo") === source) return;
-  const next = cloneCurrentLayout();
-  next.draftRatingSource = source;
-  await store.saveLayout(next);
+  await store.saveLayout({ draftRatingSource: source });
 }
 
 let opacityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -252,17 +232,15 @@ const totalBuiltinRuleCount = computed(() =>
 );
 
 async function toggleRuleGroup(groupId: string) {
-  const next = cloneCurrentLayout();
-  const current = new Set(next.disabledTacticalRuleGroups ?? []);
+  const current = new Set(store.layout.disabledTacticalRuleGroups ?? []);
   const willEnable = current.has(groupId);
   if (willEnable) {
     current.delete(groupId);
   } else {
     current.add(groupId);
   }
-  next.disabledTacticalRuleGroups = Array.from(current);
   await store.saveLayout(
-    next,
+    { disabledTacticalRuleGroups: Array.from(current) },
     willEnable ? "已启用该组海斗联动规则" : "已屏蔽该组海斗联动规则"
   );
 }

@@ -20,11 +20,19 @@ pub fn merge_hex_snapshot(
     mut loaded: HexDataSnapshot,
     he_ranks: sources::aramkit::HighEloChampionRankings,
 ) -> HexDataSnapshot {
-    // Preserve valid 101 side when only 101 failed transiently
-    if loaded.catalog.is_empty() && loaded.augments.is_empty() && !existing.catalog.is_empty() {
-        let notice = loaded.notice.clone();
-        loaded = existing.clone();
-        loaded.notice = notice;
+    // The three 101 requests can fail independently.
+    if loaded.catalog.is_empty() && loaded.augments.is_empty() && loaded.heroes.is_empty() {
+        loaded.fetched_at_ms = existing.fetched_at_ms;
+    }
+    if loaded.catalog.is_empty() {
+        loaded.catalog.clone_from(&existing.catalog);
+    }
+    if loaded.augments.is_empty() {
+        loaded.augments.clone_from(&existing.augments);
+        loaded.dtstatdate.clone_from(&existing.dtstatdate);
+    }
+    if loaded.heroes.is_empty() {
+        loaded.heroes.clone_from(&existing.heroes);
     }
     // Preserve valid high-Elo champion rankings when only aramkit failed transiently
     if !he_ranks.heroes.is_empty() {
@@ -37,6 +45,14 @@ pub fn merge_hex_snapshot(
         loaded.high_elo_version = existing.high_elo_version.clone();
     }
     loaded
+}
+
+#[tauri::command]
+pub async fn read_hex_data_snapshot(
+    state: State<'_, ManagedState>,
+) -> Result<HexDataSnapshot, String> {
+    let snapshot = Arc::clone(&*state.0.hex_data.read().await);
+    Ok((*snapshot).clone())
 }
 
 #[tauri::command]
@@ -260,4 +276,38 @@ pub async fn get_patch_notes(
     let force = force_refresh.unwrap_or(false);
     let snap = state.0.ensure_patch_notes_loaded(force, Some(&app)).await;
     Ok((*snap).clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::hex101::HexHeroRankRow;
+
+    #[test]
+    fn partial_hex_refresh_keeps_the_other_rankings() {
+        let hero = HexHeroRankRow {
+            champion_id: 1,
+            rank: 1,
+            rank_change: String::new(),
+            tier_label: String::new(),
+            grade: String::new(),
+            win_rate: 0.5,
+            pick_rate: 0.1,
+            partners: Vec::new(),
+        };
+        let existing = HexDataSnapshot {
+            heroes: vec![hero.clone()],
+            ..Default::default()
+        };
+        let merged = merge_hex_snapshot(
+            &existing,
+            HexDataSnapshot::default(),
+            sources::aramkit::HighEloChampionRankings {
+                heroes: vec![hero],
+                ..Default::default()
+            },
+        );
+        assert_eq!(merged.high_elo_heroes.len(), 1);
+        assert_eq!(merged.heroes.len(), 1);
+    }
 }

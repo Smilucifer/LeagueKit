@@ -167,7 +167,8 @@ pub fn resolve_ocr_slots_with_overrides(
     big_data: &BigDataStageSnapshot,
     ddragon: &DDragonCatalog,
 ) -> Vec<OcrAugmentSlot> {
-    let prematched = super::pipeline::match_augment_texts(&raw_texts, &hex_data.catalog);
+    let ranked = super::pipeline::match_augment_texts(&raw_texts, &hex_data.catalog);
+    let prematched = super::pipeline::text_matches_for_merge(&ranked, icon_overrides);
     resolve_ocr_slots_with_prematched(
         raw_texts,
         &prematched,
@@ -230,7 +231,7 @@ pub(super) fn merge_text_and_icon_matches<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_ocr_slots_with_prematched(
+pub(crate) fn resolve_ocr_slots_with_prematched(
     raw_texts: Vec<String>,
     prematched: &[Option<(&AugmentCatalogItem, f64)>],
     icon_overrides: &[Option<(u32, f64)>],

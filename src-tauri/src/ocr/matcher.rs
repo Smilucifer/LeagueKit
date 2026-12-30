@@ -298,11 +298,60 @@ pub(super) fn strip_trailing_category_pills(norm: &str) -> Option<String> {
     }
 }
 
+fn is_label_only(mut text: &str) -> bool {
+    while !text.is_empty() {
+        let Some(rest) = AUGMENT_CATEGORY_TAG_PILLS
+            .iter()
+            .chain(["龙魂"].iter())
+            .find_map(|tag| text.strip_prefix(*tag))
+        else {
+            return false;
+        };
+        text = rest;
+    }
+    true
+}
+
+// Preserve punctuation for resolving collisions between otherwise identical names.
+// Chinese OCR can emit both full-width and ASCII punctuation, with spaces in either.
+fn title_with_punctuation(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AugmentMatch<'a> {
+    pub item: &'a AugmentCatalogItem,
+    pub score: f64,
+    // An icon can break a tie only in favor of a plausible alternative.
+    alternatives: Vec<u32>,
+}
+
+impl<'a> AugmentMatch<'a> {
+    pub fn needs_icon(&self) -> bool {
+        self.score < 0.85 || !self.alternatives.is_empty()
+    }
+
+    pub fn text_before_icon_merge(&self, icon: Option<(u32, f64)>) -> Option<(&'a AugmentCatalogItem, f64)> {
+        // Let the existing slot merger use the verified icon even if the normalized
+        // text scored 1.0. Unrelated icons still obey the normal confidence checks.
+        if icon.is_some_and(|(id, score)| score >= 0.65 && self.alternatives.contains(&id)) {
+            return None;
+        }
+        Some((self.item, self.score))
+    }
+}
+
 /// Match raw OCR text against the 101/gtimg KIWI augment catalog.
 /// Supports multi-line OCR output (prioritizing the title line while still handling
 /// wrapped 2-line titles) and strips leaked category tag pills (e.g. "速度 复原力") cleanly.
 /// Returns `None` if similarity falls below threshold (0.56) so noise never fabricates a card.
-/// Deterministic tie-breaking on equal scores (smallest length diff, then ascending augment ID).
+/// Exact punctuation disambiguates normalized titles. An unresolved tie needs visual evidence.
 pub fn match_augment_from_text<'a>(
     raw_text: &str,
     catalog: &'a HashMap<u32, AugmentCatalogItem>,
@@ -318,10 +367,19 @@ pub fn match_augment_from_text_in_subset<'a>(
     allowed_ids: Option<&[u32]>,
     min_score: f64,
 ) -> Option<(&'a AugmentCatalogItem, f64)> {
+    rank_augment_text(raw_text, catalog, allowed_ids, min_score).map(|m| (m.item, m.score))
+}
+
+pub(super) fn rank_augment_text<'a>(
+    raw_text: &str,
+    catalog: &'a HashMap<u32, AugmentCatalogItem>,
+    allowed_ids: Option<&[u32]>,
+    min_score: f64,
+) -> Option<AugmentMatch<'a>> {
     // Build weighted normalized candidates: (normalized_text, candidate_weight)
     let mut candidates: Vec<(String, f64)> = Vec::new();
     let mut push_cand = |norm: String, weight: f64| {
-        if norm.is_empty() {
+        if is_label_only(&norm) {
             return;
         }
         if !candidates.iter().any(|(c, _)| c == &norm) {
@@ -330,7 +388,7 @@ pub fn match_augment_from_text_in_subset<'a>(
     };
 
     let full_norm = normalize_augment_text(raw_text);
-    if full_norm.is_empty() {
+    if is_label_only(&full_norm) {
         return None;
     }
     push_cand(full_norm.clone(), 1.0);
@@ -371,7 +429,9 @@ pub fn match_augment_from_text_in_subset<'a>(
         }
     }
 
-    let mut best: Option<(&AugmentCatalogItem, f64, usize)> = None;
+    let literal = title_with_punctuation(raw_text);
+    let stripped_literal = strip_trailing_category_pills(&literal);
+    let mut hits = Vec::new();
     for item in catalog.values() {
         if let Some(pool) = allowed_ids {
             if !pool.contains(&item.id) {
@@ -418,26 +478,32 @@ pub fn match_augment_from_text_in_subset<'a>(
         let Some((sim, len_diff)) = item_best else {
             continue;
         };
-        let better = match best {
-            None => true,
-            Some((prev_item, prev_sim, prev_diff)) => {
-                (sim - prev_sim) > 1e-9
-                    || ((sim - prev_sim).abs() <= 1e-9
-                        && (len_diff < prev_diff
-                            || (len_diff == prev_diff && item.id < prev_item.id)))
-            }
-        };
-        if better {
-            best = Some((item, sim, len_diff));
+        if sim >= min_score {
+            let name = title_with_punctuation(&item.name);
+            let exact = name == literal || stripped_literal.as_ref() == Some(&name);
+            hits.push((item, sim, exact, len_diff));
         }
     }
 
-    match best {
-        Some((item, score, _)) if score >= min_score => {
-            Some((item, (score * 1000.0).round() / 1000.0))
-        }
-        _ => None,
+    hits.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let &(item, score, exact, diff) = hits.first()?;
+    if hits.get(1).is_some_and(|&(_, s, e, d)| (score - s).abs() < 1e-9 && e == exact && d == diff) {
+        return None;
     }
+    let alternatives = hits[1..]
+        .iter()
+        .take_while(|hit| score - hit.1 <= 0.04)
+        .map(|hit| hit.0.id)
+        .collect();
+    Some(AugmentMatch {
+        item,
+        score: (score * 1000.0).round() / 1000.0,
+        alternatives,
+    })
 }
 
 pub(super) fn empty_ocr_slots(raw_texts: &[String]) -> Vec<OcrAugmentSlot> {
@@ -577,6 +643,58 @@ mod tests {
             icon_url: String::new(),
             small_icon_url: String::new(),
         }
+    }
+
+    #[test]
+    fn punctuation_distinguishes_titles_even_with_category_bleed() {
+        let cat = HashMap::from([
+            (1322, make_aug(1322, "罪恶快感", "GetExcited")),
+            (3004, make_aug(3004, "罪恶快感！", "GetJinxed")),
+        ]);
+        for (raw, expected) in [
+            ("罪恶快感", 1322),
+            ("罪恶快感！", 3004),
+            (" 罪 恶快感 !\n召唤师技能", 3004),
+            ("罪恶快感！ 伤害", 3004),
+        ] {
+            assert_eq!(
+                match_augment_from_text(raw, &cat).map(|(m, _)| m.id),
+                Some(expected),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_plausible_icon_can_override_a_high_scoring_collision() {
+        let cat = HashMap::from([
+            (1322, make_aug(1322, "罪恶快感", "GetExcited")),
+            (3004, make_aug(3004, "罪恶快感！", "GetJinxed")),
+            (1, make_aug(1, "无关强化", "")),
+        ]);
+        let hit = rank_augment_text("罪恶快感", &cat, None, 0.56).unwrap();
+        assert!(hit.needs_icon());
+        assert_eq!(hit.score, 1.0);
+        assert!(hit.text_before_icon_merge(Some((3004, 0.92))).is_none());
+        assert_eq!(hit.text_before_icon_merge(Some((1, 0.99))).unwrap().0.id, 1322);
+        assert!(!rank_augment_text("无关强化", &cat, None, 0.56).unwrap().needs_icon());
+        assert!(match_augment_from_text("罪恶快感?", &cat).is_none());
+        assert_eq!(match_augment_from_text_in_subset("罪恶快感?", &cat, Some(&[3004]), 0.34).unwrap().0.id, 3004);
+    }
+
+    #[test]
+    fn category_labels_alone_are_not_evidence_even_inside_icon_pool() {
+        let cat = ["会心防御", "会心治疗", "强力护盾", "关键暴击", "坦克引擎", "炼狱龙魂"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| (i as u32, make_aug(i as u32, name, "")))
+            .collect();
+        for raw in ["防御", "治疗", "护盾", "暴击", "坦克", "龙魂", "治疗\n护盾", "防御 · 速度"] {
+            assert!(match_augment_from_text(raw, &cat).is_none(), "{raw}");
+            assert!(match_augment_from_text_in_subset(raw, &cat, Some(&[0, 1, 2, 3, 4, 5]), 0.34).is_none());
+        }
+        assert_eq!(match_augment_from_text("会心防御 速度", &cat).unwrap().0.id, 0);
+        assert_eq!(match_augment_from_text("炼狱龙魂", &cat).unwrap().0.id, 5);
     }
 
     #[test]

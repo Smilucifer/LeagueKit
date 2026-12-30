@@ -569,7 +569,7 @@ const teamRows = computed(() => [
 
     <div class="chamfer-sm border border-[#9a7b42]/30 bg-[#13110f] px-4 py-2.5 text-[12px] leading-relaxed text-[#a99e8e]">
       <b class="font-semibold text-[#f0d9a0]">本局十人实时链路口径：</b>
-      进入选人或对局后，优先 0ms 秒读本地 SQLite 缓存，随后以并发 3 限流同步每人近 1 页（~20–30 场）SGP/LCU 战绩并计算 OP.GG 10 分制五档梯队（不触发陌生人海斗隐藏分全量反推，零接口暴击）；「开黑」仅在同队近 30 场共现 ≥3 场时标注，绝不猜测。
+      进入选人或对局后，优先 0ms 秒读本地 SQLite 缓存，随后以并发 3 限流同步每人近 1 页（~20–30 场）SGP/LCU 战绩并计算 OP.GG 10 分制五档梯队（仅使用已缓存的段位数据）；「开黑」仅在同队近 30 场共现 ≥3 场时标注，绝不猜测。
     </div>
   </div>
 </template>

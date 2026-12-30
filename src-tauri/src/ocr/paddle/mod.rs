@@ -9,7 +9,9 @@
 //!   2. Local user cache (`%APPDATA%\LeagueKit\models\`).
 //!   3. Verified multi-mirror download with SHA-256 integrity checks.
 
+mod session;
 mod store;
+use session::{body_batches, PrioritySession};
 pub use store::{
     candidate_model_dirs, models_dir, set_resource_dir, sha256_hex, DICT_V4_FILENAME,
     DICT_V4_SHA256_VALID, DICT_V5_FILENAME, DICT_V5_SHA256_VALID, MODEL_V4_FILENAME,
@@ -26,7 +28,8 @@ use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Fixed input height expected by PP-OCRv4/v5 mobile recognition models.
 pub const REC_IMG_H: usize = 48;
@@ -37,7 +40,7 @@ pub const REC_BONUS_MAX_W: usize = 512;
 
 
 pub struct PaddleRecEngine {
-    session: Mutex<Session>,
+    session: PrioritySession<Session>,
     dict: Vec<String>,
     tag: &'static str,
 }
@@ -69,38 +72,28 @@ impl DualPaddleEngine {
         }
     }
 
-    pub fn recognize_primary_batch(&self, imgs: &[BgraImage], max_w: usize) -> Vec<(String, f32)> {
-        let Some(eng) = self.primary() else {
-            return vec![(String::new(), 0.0); imgs.len()];
-        };
-        eng.recognize_bgra_batch(imgs, max_w)
-    }
-
-    pub fn recognize_primary_single(&self, img: &BgraImage, max_w: usize) -> Result<(String, f32), String> {
-        let Some(eng) = self.primary() else {
-            return Err("PaddleOCR 引擎尚未就绪".to_string());
-        };
-        eng.recognize_bgra(img, max_w)
-    }
-
-    pub fn recognize_secondary_single(&self, img: &BgraImage, max_w: usize) -> Option<(String, f32)> {
-        let eng = self.secondary()?;
-        match eng.recognize_bgra(img, max_w) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::warn!("PaddleOCR secondary single inference error: {e}");
-                None
-            }
-        }
-    }
-
-    pub fn recognize_secondary_batch(
+    pub fn recognize_primary_batch(
         &self,
         imgs: &[BgraImage],
         max_w: usize,
-    ) -> Option<Vec<(String, f32)>> {
-        let eng = self.secondary()?;
-        Some(eng.recognize_bgra_batch(imgs, max_w))
+    ) -> Result<Vec<(String, f32)>, String> {
+        self.primary()
+            .ok_or_else(|| "PaddleOCR 引擎尚未就绪".to_string())?
+            .recognize_bgra_batch(imgs, max_w)
+    }
+
+    pub(super) fn recognize_bonus_batch(
+        &self,
+        imgs: &[BgraImage],
+        max_w: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<(String, f32)>, String> {
+        let engine = self.primary().ok_or("PaddleOCR 引擎尚未就绪")?;
+        // Bound one uninterrupted body run to at most 512 scaled columns.
+        let limit = if max_w <= 256 { 2 } else { 1 };
+        body_batches(imgs, limit, cancelled, |batch| {
+            engine.run_batch(batch, max_w, Some(cancelled))
+        })
     }
 }
 
@@ -400,7 +393,7 @@ impl PaddleRecEngine {
             .map_err(|e| format!("加载 ONNX 模型失败 ({}): {e}", model_path.display()))?;
 
         Ok(Self {
-            session: Mutex::new(session),
+            session: PrioritySession::new(session),
             dict,
             tag,
         })
@@ -414,24 +407,23 @@ impl PaddleRecEngine {
         if img.width == 0 || img.height == 0 {
             return Ok((String::new(), 0.0));
         }
-        let mut batch = self.recognize_bgra_batch_result(std::slice::from_ref(img), max_w)?;
-        Ok(batch.pop().unwrap_or_default())
+        let mut batch = self.recognize_bgra_batch(std::slice::from_ref(img), max_w)?;
+        batch.pop().ok_or_else(|| "PaddleOCR 未返回识别结果".to_string())
     }
 
-    pub fn recognize_bgra_batch(&self, imgs: &[BgraImage], max_w: usize) -> Vec<(String, f32)> {
-        match self.recognize_bgra_batch_result(imgs, max_w) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("PaddleOCR batch inference error ({}): {e}", self.tag);
-                vec![(String::new(), 0.0); imgs.len()]
-            }
-        }
-    }
-
-    fn recognize_bgra_batch_result(
+    pub fn recognize_bgra_batch(
         &self,
         imgs: &[BgraImage],
         max_w: usize,
+    ) -> Result<Vec<(String, f32)>, String> {
+        self.run_batch(imgs, max_w, None)
+    }
+
+    fn run_batch(
+        &self,
+        imgs: &[BgraImage],
+        max_w: usize,
+        body_cancelled: Option<&AtomicBool>,
     ) -> Result<Vec<(String, f32)>, String> {
         if imgs.is_empty() {
             return Ok(Vec::new());
@@ -441,13 +433,16 @@ impl PaddleRecEngine {
         let tensor = Tensor::from_array(([n, 3, REC_IMG_H, batch_w], data))
             .map_err(|e| format!("构造 ORT 输入张量失败: {e}"))?;
 
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| "ORT Session 锁异常".to_string())?;
+        let mut session = match body_cancelled {
+            Some(cancelled) => self.session.lock_body(cancelled)?,
+            None => self.session.lock_title()?,
+        };
         let outputs = session
             .run(ort::inputs![tensor])
             .map_err(|e| format!("ORT 推理失败 ({}): {e}", self.tag))?;
+        if outputs.len() == 0 {
+            return Err(format!("ORT 未返回输出张量 ({})", self.tag));
+        }
         let (shape, slice) = outputs[0]
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("读取 ORT 输出张量失败: {e}"))?;
@@ -459,7 +454,7 @@ impl PaddleRecEngine {
         let t_steps = shape[1].max(0) as usize;
         let num_classes = shape[2].max(0) as usize;
         let stride = t_steps.saturating_mul(num_classes);
-        if batch_out < n || stride == 0 || slice.len() < n * stride {
+        if batch_out != n || stride == 0 || slice.len() != n.saturating_mul(stride) {
             return Err(format!(
                 "ORT 输出尺寸不足: shape={shape:?}, len={}",
                 slice.len()
@@ -685,6 +680,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_model_is_an_error_not_a_successful_empty_batch() {
+        let engine = DualPaddleEngine { v5: None, v4: None };
+        let blank = BgraImage { width: 64, height: 24, data: vec![0; 64 * 24 * 4] };
+        assert!(engine.recognize_primary_batch(&[blank], REC_TITLE_MAX_W).is_err());
+    }
+
+    #[test]
     fn ctc_decode_collapses_blanks_and_repeats() {
         let dict = vec![
             "".to_string(),
@@ -806,6 +808,9 @@ mod tests {
     #[ignore = "local real-screenshot accuracy benchmark; run with -- --ignored --nocapture"]
     fn real_screenshots_paddle_v5_v4_accuracy_probe() {
         use crate::ocr::extract_adaptive_title_crop;
+        use crate::ocr::geometry::{CHAMP_CARD_CROP_NORM_2, CHAMP_CARD_CROP_NORM_3};
+        use crate::ocr::pipeline::recognize_champion_layouts;
+        use crate::sources::ddragon::{ChampionMeta, DDragonCatalog};
         use std::time::Instant;
 
         let (v5_m, v5_d, _) = find_local_verified_pair(&SPEC_V5).expect("v5 model present");
@@ -865,16 +870,16 @@ mod tests {
 
         for (label, eng) in [("v5", &eng_v5), ("v4", &eng_v4)] {
             let t1 = Instant::now();
-            let r1 = eng.recognize_bgra_batch(&batch1, REC_TITLE_MAX_W);
+            let r1 = eng.recognize_bgra_batch(&batch1, REC_TITLE_MAX_W).unwrap();
             let d1 = t1.elapsed().as_secs_f64() * 1000.0;
             let t2 = Instant::now();
-            let r2 = eng.recognize_bgra_batch(&batch2, REC_TITLE_MAX_W);
+            let r2 = eng.recognize_bgra_batch(&batch2, REC_TITLE_MAX_W).unwrap();
             let d2 = t2.elapsed().as_secs_f64() * 1000.0;
             let t3 = Instant::now();
-            let r3 = eng.recognize_bgra_batch(&batch3, REC_TITLE_MAX_W);
+            let r3 = eng.recognize_bgra_batch(&batch3, REC_TITLE_MAX_W).unwrap();
             let d3 = t3.elapsed().as_secs_f64() * 1000.0;
             let t4 = Instant::now();
-            let r4 = eng.recognize_bgra_batch(&batch4, REC_TITLE_MAX_W);
+            let r4 = eng.recognize_bgra_batch(&batch4, REC_TITLE_MAX_W).unwrap();
             let d4 = t4.elapsed().as_secs_f64() * 1000.0;
             println!("[{label}] Aug1 ({d1:.1}ms): {r1:?}");
             println!("[{label}] Aug2 ({d2:.1}ms): {r2:?}");
@@ -902,6 +907,41 @@ mod tests {
                 .map(|(t, _)| t)
                 .collect();
             assert_eq!(actual, expected, "{label} screenshot accuracy mismatch");
+        }
+
+        // Exercise the actual layout selector, same adaptive crops and both retry models.
+        // Timings exclude decoding, capture and model loading. This fixture has five names.
+        let _prio = crate::ocr::BgThreadPriorityGuard::enter();
+        let mut dd = DDragonCatalog::default();
+        for (id, title) in [(79, "酒桶"), (99, "光辉女郎"), (27, "炼金术士"), (101, "远古巫灵"), (91, "刀锋之影")] {
+            dd.champions.insert(id, ChampionMeta { id, title: title.into(), ..Default::default() });
+        }
+        let rounds = std::env::var("LEAGUEKIT_OCR_BENCH_ROUNDS")
+            .ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(1).max(1);
+        for (img, expected) in [(&img3, vec![79, 99, 27]), (&img4, vec![101, 91])] {
+            let two = CHAMP_CARD_CROP_NORM_2.map(|(x, y, w, h)| to_bgra(img, x, y, w, h));
+            let three = CHAMP_CARD_CROP_NORM_3.map(|(x, y, w, h)| to_bgra(img, x, y, w, h));
+            let mut samples = Vec::new();
+            for i in 0..rounds + 3 {
+                let mut calls = Vec::new();
+                let start = Instant::now();
+                let ids = recognize_champion_layouts(&two, &three, &dd, true, |crops, secondary| {
+                    calls.push((crops.len(), secondary));
+                    let model = if secondary { &eng_v4 } else { &eng_v5 };
+                    model.recognize_bgra_batch(crops, REC_TITLE_MAX_W)
+                }).expect("champion inference");
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(ids, expected);
+                assert_eq!(calls, [(expected.len(), false)], "expected one correctly sized primary batch");
+                if i >= 3 {
+                    samples.push(ms);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "[layout] ids={expected:?} calls=1 n={rounds} P50={:.1}ms P95={:.1}ms",
+                samples[(rounds - 1) / 2], samples[(rounds * 95).div_ceil(100) - 1]
+            );
         }
     }
 }

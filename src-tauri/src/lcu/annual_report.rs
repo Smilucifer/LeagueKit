@@ -2,7 +2,7 @@
 //! and lossless vertical PNG slice stitcher (avoids WebView2 16,384px texture limits).
 
 use crate::lcu::matches::{
-    fetch_sgp_context, is_tencent_sgp_host, parse_sgp_match_history, probe_tencent_sgp_shard,
+    fetch_sgp_context, is_tencent_sgp_host, lobby, parse_sgp_page, probe_tencent_sgp_shard,
     resolve_known_player_sgp_host_async,
 };
 use crate::lcu::{now_ms, LcuCredentials};
@@ -10,7 +10,8 @@ use crate::scoring::{score_match_participants, SingleMatchScore, REMAKE_DURATION
 use crate::sources::ddragon::{base_item_id, DDragonCatalog};
 use crate::sources::hex101::HexDataSnapshot;
 use crate::storage::{
-    MatchStorage, NormalizedMatch, NormalizedParticipant, ANNUAL_EXTRAS_SCHEMA_VER,
+    MatchStorage, NormalizedMatch, NormalizedParticipant, RankedCacheEntry, UpsertOutcome,
+    ANNUAL_EXTRAS_SCHEMA_VER,
 };
 use base64::Engine;
 use image::{GenericImage, ImageFormat, RgbaImage};
@@ -292,11 +293,8 @@ pub struct AnnualRhythmSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnualMmrSection {
-    pub est_mmr: Option<i32>,
-    pub tier_label: String,
-    pub tier_step_index: usize, // 0..=8
-    pub ranked_pool_size: usize,
-    pub pool_percentile: Option<u32>,
+    #[serde(flatten)]
+    pub estimate: lobby::HaidouMmrEstimate,
     pub best_form_month: Option<u32>,
     pub best_form_score: Option<f64>,
 }
@@ -566,7 +564,7 @@ pub fn inspect_annual_status(storage: &MatchStorage, puuid: &str, year: i32) -> 
     let day_key = today_day_key_cst(now);
     let (start_ms, end_ms) = year_range_cst_ms(year);
     let meta_rows = storage
-        .list_player_year_match_meta(
+        .list_player_match_keys_in_range(
             puuid,
             &[2400, 3270],
             start_ms,
@@ -699,7 +697,7 @@ pub async fn sync_annual_kiwi_matches(
         let st = Arc::clone(&storage);
         let pid = puuid.to_string();
         tokio::task::spawn_blocking(move || {
-            st.list_player_year_match_meta(
+            st.list_player_match_keys_in_range(
                 &pid,
                 &[2400, 3270],
                 start_ms,
@@ -712,10 +710,10 @@ pub async fn sync_annual_kiwi_matches(
         .await
         .unwrap_or_default()
     };
-    let upgraded_ids: HashSet<i64> = existing_meta
+    let upgraded_ids: HashSet<String> = existing_meta
         .iter()
         .filter(|(_, _, upg)| *upg)
-        .map(|(gid, _, _)| *gid)
+        .map(|(gid, _, _)| gid.clone())
         .collect();
 
     // Determine incremental vs deep sync (auto-trigger backfill when cached matches lag behind current schema_ver)
@@ -800,11 +798,12 @@ pub async fn sync_annual_kiwi_matches(
 
     let mut synced_total: usize = 0;
     let mut pages_fetched: usize = 0;
-    let mut in_year_valid_seen: HashSet<i64> = existing_meta.iter().map(|(gid, _, _)| *gid).collect();
+    let mut in_year_valid_seen: HashSet<String> = existing_meta.iter().map(|(gid, _, _)| gid.clone()).collect();
     let mut earliest_ms: Option<i64> = existing_meta.first().map(|(_, cms, _)| *cms);
     let mut cancelled = false;
     let mut hit_cap = false;
     let mut transport_aborted = false;
+    let mut incomplete_content = false;
     let mut rate_limited_notice: Option<String> = None;
 
     // Fetch q_2400 (primary KIWI, up to 25 pages = 1000) and q_3270 (secondary KIWI, up to 5 pages = 200)
@@ -838,7 +837,7 @@ pub async fn sync_annual_kiwi_matches(
                 break 'outer;
             }
 
-            let mut parsed_page: Option<Vec<NormalizedMatch>> = None;
+            let mut parsed_page = None;
             for attempt in 0..3u32 {
                 match sgp_http
                     .get(&url)
@@ -849,11 +848,12 @@ pub async fn sync_annual_kiwi_matches(
                     Ok(resp) if resp.status().is_success() => {
                         match resp.bytes().await {
                             Ok(raw_bytes) => {
+                                let owner = puuid.to_owned();
                                 match tokio::task::spawn_blocking(move || {
                                     let _prio = crate::ocr::BgThreadPriorityGuard::enter();
                                     let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
                                         .map_err(|e| format!("JSON parse error: {e}"))?;
-                                    Ok::<_, String>(parse_sgp_match_history(&val))
+                                    parse_sgp_page(&val, &owner)
                                 })
                                 .await
                                 {
@@ -927,12 +927,15 @@ pub async fn sync_annual_kiwi_matches(
             }
 
             let mut to_upsert = Vec::new();
-            let mut pending_upsert_valid_ids = Vec::new();
+            // Only unresolved rows in this year (or without a reliable date)
+            // prevent completion. Pagination still counts every server row.
+            let missing_in_year = parsed.has_rejections_in(start_ms, end_ms);
+            incomplete_content |= missing_in_year;
             let mut reached_before_year = false;
             let mut saw_in_year_valid = false;
-            let mut all_already_upgraded = true;
+            let mut all_already_upgraded = !missing_in_year;
 
-            for m in parsed {
+            for m in parsed.games {
                 if m.game_creation_ms < start_ms {
                     reached_before_year = true;
                     continue;
@@ -947,37 +950,37 @@ pub async fn sync_annual_kiwi_matches(
                 if is_valid_duration {
                     saw_in_year_valid = true;
                 }
-                if !upgraded_ids.contains(&m.game_id) {
+                let key = m.match_key();
+                if !upgraded_ids.contains(&key) || (want_deep && force_deep_rescan) {
                     if is_valid_duration {
                         all_already_upgraded = false;
-                        pending_upsert_valid_ids.push(m.game_id);
-                    }
-                    to_upsert.push(m);
-                } else if want_deep && force_deep_rescan {
-                    // Explicit deep rescan refreshes records too
-                    if is_valid_duration {
-                        pending_upsert_valid_ids.push(m.game_id);
                     }
                     to_upsert.push(m);
                 } else if is_valid_duration {
-                    in_year_valid_seen.insert(m.game_id);
+                    in_year_valid_seen.insert(key);
                 }
             }
 
             if !to_upsert.is_empty() {
-                let batch_len = to_upsert.len();
                 let fetched_ts = now_ms() as i64;
                 let st = Arc::clone(&storage);
                 let res = tokio::task::spawn_blocking(move || {
                     let _prio = crate::ocr::BgThreadPriorityGuard::enter();
-                    st.upsert_matches_batch(&to_upsert, fetched_ts)
+                    let outcomes = st.upsert_matches_batch_outcomes(&to_upsert, fetched_ts)?;
+                    Ok::<_, String>((to_upsert, outcomes))
                 })
                 .await;
                 match res {
-                    Ok(Ok(_)) => {
-                        synced_total += batch_len;
-                        for gid in pending_upsert_valid_ids {
-                            in_year_valid_seen.insert(gid);
+                    Ok(Ok((games, outcomes))) => {
+                        for (game, outcome) in games.iter().zip(outcomes) {
+                            if matches!(outcome, UpsertOutcome::Inserted | UpsertOutcome::Updated | UpsertOutcome::Upgraded) {
+                                synced_total += 1;
+                                if game.game_duration_sec >= REMAKE_DURATION_SEC {
+                                    in_year_valid_seen.insert(game.match_key());
+                                }
+                            } else {
+                                incomplete_content = true;
+                            }
                         }
                     }
                     Ok(Err(e)) => {
@@ -1098,7 +1101,8 @@ pub async fn sync_annual_kiwi_matches(
         && has_any_valid_matches
         && !cancelled
         && rate_limited_notice.is_none()
-        && !transport_aborted;
+        && !transport_aborted
+        && !incomplete_content;
     if !cancelled && pages_fetched > 0 && has_any_valid_matches {
         let st = Arc::clone(&storage);
         let dk = day_key.clone();
@@ -1128,6 +1132,8 @@ pub async fn sync_annual_kiwi_matches(
         Some(rl)
     } else if transport_aborted {
         Some("部分 SGP 分页读取或写入本地缓存失败，已用已同步战绩生成报告，稍后可重试补齐".to_string())
+    } else if incomplete_content {
+        Some("部分 SGP 对局资料不完整，已保留通过校验的战绩，稍后可重试补齐".to_string())
     } else if hit_cap {
         Some(format!(
             "已达到年度拉取上限（最近 {ANNUAL_MAX_MATCHES} 场海斗对局）"
@@ -1329,20 +1335,6 @@ fn select_playstyle_spotlight(s: &SpotlightInput<'_>) -> AnnualPlaystyleSpotligh
     }
 }
 
-fn mmr_to_tier_label_and_step(score: i32) -> (&'static str, usize) {
-    // 7-step ruler aligned 1:1 with labels: 青铜(0) / 白银(1) / 黄金(2) / 铂金(3) / 翡翠(4) / 钻石(5) / 大师+(6)
-    match score {
-        ..=1249 => ("青铜", 0),
-        1250..=1499 => ("白银", 1),
-        1500..=1749 => ("黄金", 2),
-        1750..=1949 => ("铂金", 3),
-        1950..=2149 => ("翡翠 IV", 4),
-        2150..=2349 => ("翡翠 I", 4),
-        2350..=2599 => ("钻石", 5),
-        _ => ("大师+", 6),
-    }
-}
-
 fn has_item_base(items: &[u32; 7], target_bases: &[u32]) -> bool {
     items
         .iter()
@@ -1410,7 +1402,7 @@ pub fn build_annual_report(
         ANNUAL_MAX_MATCHES,
     )?;
 
-    let ranked_map = storage.list_ranked_scores_map();
+    let ranked_map = lobby::fresh_ranks(storage, now_ms() as i64);
     Ok(aggregate_annual_report_from_matches(
         &matches,
         &ranked_map,
@@ -1427,7 +1419,7 @@ pub fn build_annual_report(
 #[allow(clippy::too_many_arguments)]
 pub fn aggregate_annual_report_from_matches(
     matches: &[NormalizedMatch],
-    ranked_map: &HashMap<String, f64>,
+    ranked_map: &HashMap<String, RankedCacheEntry>,
     catalog: &DDragonCatalog,
     hex_data: &HexDataSnapshot,
     puuid: &str,
@@ -1521,8 +1513,6 @@ pub fn aggregate_annual_report_from_matches(
     let mut all_kp_sum = 0.0f64;
     let mut all_kp_cnt = 0usize;
 
-    // Lobby MMR anchors
-    let mut lobby_scores: Vec<f64> = Vec::new();
 
     // Champions, Augments, Items
     let mut champ_map: HashMap<i64, ChampAgg> = HashMap::new();
@@ -1705,15 +1695,6 @@ pub fn aggregate_annual_report_from_matches(
         quadra += me.quadra_kills;
         triple += me.triple_kills;
         double += me.double_kills;
-
-        // Lobby MMR anchors
-        for p in &m.participants {
-            if p.puuid != puuid {
-                if let Some(&rs) = ranked_map.get(&p.puuid) {
-                    lobby_scores.push(rs);
-                }
-            }
-        }
 
         // Champion aggregation
         let ca = champ_map.entry(me.champion_id).or_default();
@@ -2191,25 +2172,7 @@ pub fn aggregate_annual_report_from_matches(
         });
     }
 
-    // MMR estimate & pool percentile
-    let est_mmr = if !lobby_scores.is_empty() {
-        Some((lobby_scores.iter().sum::<f64>() / lobby_scores.len() as f64).round() as i32)
-    } else {
-        None
-    };
-    let (tier_label, tier_step_index) = est_mmr
-        .map(mmr_to_tier_label_and_step)
-        .unwrap_or(("待估测", 3));
-    let pool_percentile = est_mmr.and_then(|my_m| {
-        if ranked_map.len() < 30 {
-            return None;
-        }
-        let below = ranked_map
-            .values()
-            .filter(|&&s| (s.round() as i32) <= my_m)
-            .count();
-        Some(((below as f64 / ranked_map.len() as f64) * 100.0).round().clamp(1.0, 99.0) as u32)
-    });
+    let estimate = lobby::estimate(matches, puuid, ranked_map, now_ms() as i64);
 
     // Schedule peak hour & best weekday
     let (peak_hour, peak_hour_games) = hourly
@@ -2756,11 +2719,7 @@ pub fn aggregate_annual_report_from_matches(
             monthly,
         },
         mmr: AnnualMmrSection {
-            est_mmr,
-            tier_label: tier_label.to_string(),
-            tier_step_index,
-            ranked_pool_size: ranked_map.len(),
-            pool_percentile,
+            estimate,
             best_form_month: best_form.map(|(m, _)| m),
             best_form_score: best_form.map(|(_, s)| s),
         },
@@ -3526,11 +3485,7 @@ fn empty_annual_report(
                 .collect(),
         },
         mmr: AnnualMmrSection {
-            est_mmr: None,
-            tier_label: "待估测".to_string(),
-            tier_step_index: 4,
-            ranked_pool_size: 0,
-            pool_percentile: None,
+            estimate: lobby::HaidouMmrEstimate::default(),
             best_form_month: None,
             best_form_score: None,
         },
@@ -4072,7 +4027,7 @@ mod tests {
                 }
             }]
         });
-        let parsed = parse_sgp_match_history(&raw);
+        let parsed = crate::lcu::matches::parse_sgp_match_history(&raw);
         assert_eq!(parsed.len(), 1);
         let p = &parsed[0].participants[0];
         assert_eq!(p.solo_kills, 4);

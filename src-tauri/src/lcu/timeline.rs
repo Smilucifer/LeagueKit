@@ -69,10 +69,17 @@ fn val_u32(v: &Value, key: &str) -> u32 {
 }
 
 fn val_str(v: &Value, key: &str) -> String {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
-pub fn parse_timeline_json(game_id: i64, source: &str, root: &Value) -> Option<MatchTimelinePayload> {
+pub fn parse_timeline_json(
+    game_id: i64,
+    source: &str,
+    root: &Value,
+) -> Option<MatchTimelinePayload> {
     // SGP DETAILS wraps frames under json.frames; LCU timeline has frames at top level
     let frames_arr = root
         .get("json")
@@ -123,7 +130,11 @@ pub fn parse_timeline_json(game_id: i64, source: &str, root: &Value) -> Option<M
                         let assists = ev
                             .get("assistingParticipantIds")
                             .and_then(|a| a.as_array())
-                            .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         events.push(TimelineEventItem {
                             timestamp_ms: ets,
@@ -178,7 +189,11 @@ pub fn parse_timeline_json(game_id: i64, source: &str, root: &Value) -> Option<M
                     "ELITE_MONSTER_KILL" => {
                         let mtype = val_str(ev, "monsterType");
                         let sub = val_str(ev, "monsterSubType");
-                        let detail = if sub.is_empty() { mtype } else { format!("{mtype} · {sub}") };
+                        let detail = if sub.is_empty() {
+                            mtype
+                        } else {
+                            format!("{mtype} · {sub}")
+                        };
                         events.push(TimelineEventItem {
                             timestamp_ms: ets,
                             event_type: etype,
@@ -211,7 +226,8 @@ pub fn parse_timeline_json(game_id: i64, source: &str, root: &Value) -> Option<M
                         let before_id = val_u32(ev, "beforeId");
                         if pid > 0 && before_id > 0 {
                             if let Some(list) = item_raw_map.get_mut(&pid) {
-                                if let Some(pos) = list.iter().rposition(|(_, id)| *id == before_id) {
+                                if let Some(pos) = list.iter().rposition(|(_, id)| *id == before_id)
+                                {
                                     list.remove(pos);
                                 }
                             }
@@ -258,6 +274,65 @@ pub fn parse_timeline_json(game_id: i64, source: &str, root: &Value) -> Option<M
     })
 }
 
+fn same_platform(key: &str, platform: &str) -> bool {
+    fn canonical(s: &str) -> String {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "EUW" => "EUW1".into(),
+            "JP" => "JP1".into(),
+            "PBE" => "PBE1".into(),
+            other => other.into(),
+        }
+    }
+    key.split_once('_')
+        .is_some_and(|(prefix, _)| canonical(prefix) == canonical(platform))
+}
+
+fn identity_agrees(game: &Value, id: i64, key: Option<&str>, creation: Option<i64>) -> bool {
+    if game.get("gameId").and_then(Value::as_i64) != Some(id) {
+        return false;
+    }
+    if let Some(ts) = creation {
+        if game.get("gameCreation").and_then(Value::as_i64) != Some(ts) {
+            return false;
+        }
+    }
+    match key {
+        Some(key) => game
+            .get("platformId")
+            .and_then(Value::as_str)
+            .is_some_and(|platform| same_platform(key, platform)),
+        None => creation.is_some(),
+    }
+}
+
+async fn verify_local_game(
+    client: &Client,
+    creds: &LcuCredentials,
+    id: i64,
+    key: Option<&str>,
+    creation: Option<i64>,
+) -> Result<(), String> {
+    let url = format!(
+        "https://127.0.0.1:{}/lol-match-history/v1/games/{id}",
+        creds.port
+    );
+    let game = client
+        .get(url)
+        .header("Authorization", auth_header(&creds.token))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| "无法核实本区对局")?
+        .json::<Value>()
+        .await
+        .map_err(|_| "无法解析本区对局")?;
+    if identity_agrees(&game, id, key, creation) {
+        Ok(())
+    } else {
+        Err("无法确认同号对局的大区或开局时间，暂不显示时间线".into())
+    }
+}
+
 /// Fetch match timeline on demand: SGP DETAILS primary, LCU timeline fallback.
 pub async fn fetch_match_timeline(
     lcu_http: &Client,
@@ -265,14 +340,24 @@ pub async fn fetch_match_timeline(
     creds: &LcuCredentials,
     game_id: i64,
     platform_match_id: Option<&str>,
+    game_creation_ms: Option<i64>,
 ) -> Result<MatchTimelinePayload, String> {
+    let platform_match_id = platform_match_id
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    let creation = game_creation_ms.filter(|ts| *ts > 0);
+    if platform_match_id.is_none() && creation.is_some() {
+        verify_local_game(lcu_http, creds, game_id, None, creation).await?;
+    }
+    let mut allow_local = platform_match_id.is_none();
     if let Some((sgp_host, sgp_token, platform_id)) = fetch_sgp_context(lcu_http, creds).await {
+        allow_local = platform_match_id.is_none_or(|key| same_platform(key, &platform_id));
         let match_key = platform_match_id
-            .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{platform_id}_{game_id}"));
         let effective_host = resolve_sgp_host_from_match_key(&match_key, sgp_host);
-        let url = format!("{effective_host}/match-history-query/v1/products/lol/{match_key}/DETAILS");
+        let url =
+            format!("{effective_host}/match-history-query/v1/products/lol/{match_key}/DETAILS");
         if let Ok(resp) = sgp_http
             .get(&url)
             .header("Authorization", format!("Bearer {sgp_token}"))
@@ -289,6 +374,11 @@ pub async fn fetch_match_timeline(
         }
     }
 
+    // The local timeline endpoint accepts only a numeric game id.
+    if !allow_local {
+        verify_local_game(lcu_http, creds, game_id, platform_match_id, creation).await?;
+    }
+
     // LCU timeline fallback
     let base = format!("https://127.0.0.1:{}", creds.port);
     let auth = auth_header(&creds.token);
@@ -302,7 +392,10 @@ pub async fn fetch_match_timeline(
     if !resp.status().is_success() {
         return Err(format!("时间线接口返回 HTTP {}", resp.status()));
     }
-    let val: Value = resp.json().await.map_err(|e| format!("时间线解析失败: {e}"))?;
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("时间线解析失败: {e}"))?;
     parse_timeline_json(game_id, "lcu", &val).ok_or_else(|| "时间线数据为空".to_string())
 }
 
@@ -310,6 +403,18 @@ pub async fn fetch_match_timeline(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn timeline_fallback_requires_the_same_platform() {
+        assert!(!same_platform("HN10_123", "HN1"));
+        assert!(same_platform("hn10_123", "HN10"));
+        assert!(same_platform("EUW1_456", "EUW"));
+        assert!(!same_platform("EUW1_456", "EUN1"));
+        let game = json!({"gameId": 123, "platformId": "HN1", "gameCreation": 70000});
+        assert!(identity_agrees(&game, 123, None, Some(70000)));
+        assert!(!identity_agrees(&game, 123, None, Some(70001)));
+        assert!(!identity_agrees(&game, 123, Some("HN10_123"), Some(70000)));
+    }
 
     #[test]
     fn parses_sgp_details_frames_events_and_builds() {

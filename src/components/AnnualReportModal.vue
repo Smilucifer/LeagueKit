@@ -13,6 +13,7 @@ import {
   Square,
 } from "lucide-vue-next";
 import { safeInvoke, safeListen } from "@/lib/tauri";
+import { scheduleLobbyExpiry } from "@/stores/matches";
 import { cachedIconUrl } from "@/lib/iconCache";
 import {
   exportAnnualReportSlices,
@@ -20,6 +21,9 @@ import {
 } from "@/lib/annualReportExport";
 import type {
   AnnualReportPayload,
+  HaidouMmrEstimate,
+  LobbyInvalidatedEvent,
+  RanksReadyEvent,
   AnnualSyncProgressEvent,
 } from "@/types/ipc";
 import "@/styles/annualReport.css";
@@ -38,6 +42,7 @@ const emit = defineEmits<{
 const targetYear = computed(() => props.year ?? new Date().getFullYear());
 
 const loading = ref(false);
+const networkSync = ref(false);
 const cancelling = ref(false);
 const errorMsg = ref<string | null>(null);
 const report = ref<AnnualReportPayload | null>(null);
@@ -65,7 +70,97 @@ const posterRef = ref<HTMLElement | null>(null);
 const spiralCanvasRef = ref<HTMLCanvasElement | null>(null);
 const scrollBodyRef = ref<HTMLElement | null>(null);
 
-let unlistenProgress: (() => void) | null = null;
+const subscriptions: Array<() => void> = [];
+let lobbySeq = 0;
+let lobbyPending = false;
+let snapshotDirty = false;
+let readingReport: AnnualReportPayload | null = null;
+
+function onRanksReady(event: RanksReadyEvent) {
+  if (event.shared) requestLobby();
+}
+
+function onLobbyInvalidated(players: LobbyInvalidatedEvent) {
+  if (!players.includes(props.puuid)) return;
+  // Even an unchanged count can hide roster or game corrections. Keep the
+  // complete report together until a fresh local snapshot is ready.
+  snapshotDirty = true;
+  requestLobby();
+}
+
+// Collapse bursts into one read per report. A regenerated report can start
+// immediately even if a read of the previous report has not returned.
+function requestLobby() {
+  lobbySeq++;
+  lobbyPending = true;
+  queueMicrotask(async () => {
+    const current = report.value;
+    if (isUnmounted || !lobbyPending || !current || loading.value || exporting.value
+        || readingReport === current) return;
+    readingReport = current;
+    try {
+      await updateLobby();
+    } finally {
+      if (readingReport === current) {
+        readingReport = null;
+        if (lobbyPending) requestLobby();
+      }
+    }
+  });
+}
+
+async function updateLobby() {
+  if (isUnmounted) return;
+  if (exporting.value || loading.value) {
+    lobbyPending = true;
+    return;
+  }
+  const current = report.value;
+  if (!current) return;
+  lobbyPending = false;
+  const seq = ++lobbySeq;
+  const puuid = props.puuid;
+  const year = targetYear.value;
+  if (snapshotDirty) {
+    const snapshot = await safeInvoke<AnnualReportPayload>("sync_and_build_annual_report", {
+      puuid, year, gameName: props.gameName, tagLine: props.tagLine,
+      cacheOnly: true, snapshotMeta: current.syncMeta,
+    }).catch(() => null);
+    if (isUnmounted || current !== report.value || seq !== lobbySeq || !snapshot
+        || puuid !== props.puuid || year !== targetYear.value) return;
+    if (exporting.value || loading.value) {
+      lobbyPending = true;
+      return;
+    }
+    snapshotDirty = false;
+    report.value = snapshot;
+    return;
+  }
+  const estimate = await safeInvoke<HaidouMmrEstimate>("read_annual_lobby", { puuid, year }).catch(() => null);
+  if (isUnmounted || current !== report.value || seq !== lobbySeq || !estimate
+      || puuid !== props.puuid || year !== targetYear.value) return;
+  if (exporting.value || loading.value) {
+    lobbyPending = true;
+    return;
+  }
+  if (estimate.validKiwiGames !== current.mmr.validKiwiGames) {
+    // A commit event can arrive after the rank event or be missed while the
+    // window is starting up. Do not splice a different window into this report.
+    snapshotDirty = true;
+    requestLobby();
+    return;
+  }
+  Object.assign(current.mmr, estimate);
+}
+
+watch([loading, exporting], () => {
+  if (lobbyPending && !loading.value && !exporting.value) requestLobby();
+});
+
+watch(() => report.value?.mmr.oldestRankMs, (oldest, _, cleanup) => {
+  if (oldest != null) cleanup(scheduleLobbyExpiry(oldest, requestLobby));
+});
+
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let scrollRafId: number | null = null;
 let isUnmounted = false;
@@ -79,7 +174,7 @@ function showToast(tone: "ok" | "err", text: string) {
   }, 5000);
 }
 
-const rulerTiers = ["青铜", "白银", "黄金", "铂金", "翡翠", "钻石", "大师+"];
+const rulerTiers = ["黑铁", "黄铜", "白银", "黄金", "铂金", "翡翠", "钻石", "大师+"];
 
 const chapters = computed(() => {
   const r = report.value;
@@ -365,9 +460,12 @@ watch(
 );
 
 watch(
-  () => props.puuid,
-  (next, prev) => {
-    if (next && next !== prev) {
+  [() => props.puuid, targetYear],
+  ([next]) => {
+    if (next) {
+      lobbySeq++;
+      lobbyPending = false;
+      snapshotDirty = false;
       report.value = null;
       void runGenerate();
     }
@@ -376,6 +474,7 @@ watch(
 
 async function runGenerate(options: { forceDeepRescan?: boolean; cacheOnly?: boolean } = {}) {
   const seq = ++generateSeq;
+  networkSync.value = !options.cacheOnly;
   loading.value = true;
   cancelling.value = false;
   errorMsg.value = null;
@@ -412,13 +511,14 @@ async function runGenerate(options: { forceDeepRescan?: boolean; cacheOnly?: boo
   } finally {
     if (!isUnmounted && seq === generateSeq) {
       loading.value = false;
+      networkSync.value = false;
       cancelling.value = false;
     }
   }
 }
 
 async function cancelSyncAndPreview() {
-  if (cancelling.value) return;
+  if (cancelling.value || !networkSync.value) return;
   cancelling.value = true;
   await safeInvoke("cancel_annual_report_sync");
 }
@@ -482,37 +582,40 @@ function onWindowKeydown(e: KeyboardEvent) {
   }
 }
 
+async function subscribe<T>(event: string, handler: (payload: T) => void) {
+  try {
+    const stop = await safeListen(event, handler);
+    if (isUnmounted) stop();
+    else subscriptions.push(stop);
+  } catch (error) {
+    console.warn("[annual-report] event subscription failed", event, error);
+  }
+}
+
 onMounted(async () => {
   window.addEventListener("keydown", onWindowKeydown);
-  const unlisten = await safeListen<AnnualSyncProgressEvent>(
-    "annual-report:progress",
-    (ev) => {
-      if (ev.puuid === props.puuid) {
+  await Promise.all([
+    subscribe<AnnualSyncProgressEvent>("annual-report:progress", (ev) => {
+      if (ev.puuid === props.puuid && ev.year === targetYear.value) {
         progress.value = ev;
       }
-    }
-  );
-  if (isUnmounted) {
-    unlisten();
-    return;
-  }
-  unlistenProgress = unlisten;
-  void runGenerate();
+    }),
+    subscribe("matches:ranks-ready", onRanksReady),
+    subscribe("matches:lobby-invalidated", onLobbyInvalidated),
+  ]);
+  if (!isUnmounted) void runGenerate();
 });
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  for (const stop of subscriptions) stop();
   window.removeEventListener("keydown", onWindowKeydown);
   if (scrollRafId !== null) {
     cancelAnimationFrame(scrollRafId);
     scrollRafId = null;
   }
-  if (loading.value) {
+  if (networkSync.value) {
     void safeInvoke("cancel_annual_report_sync");
-  }
-  if (unlistenProgress) {
-    unlistenProgress();
-    unlistenProgress = null;
   }
   if (toastTimer) clearTimeout(toastTimer);
 });
@@ -560,6 +663,7 @@ onBeforeUnmount(() => {
       <div class="flex flex-wrap items-center gap-2">
         <button
           v-if="report && !loading"
+          :disabled="exporting"
           type="button"
           class="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors"
           :class="
@@ -577,6 +681,7 @@ onBeforeUnmount(() => {
 
         <button
           v-if="!loading"
+          :disabled="exporting"
           type="button"
           class="inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-[#1b1b22] px-2.5 py-1.5 text-[11.5px] font-medium text-white/80 hover:bg-[#252530]"
           title="快速增量同步最新海斗对局"
@@ -688,7 +793,7 @@ onBeforeUnmount(() => {
           <span class="truncate">{{ progress.stage }}</span>
           <span v-if="progress.earliestDate" class="shrink-0">最早至 {{ progress.earliestDate }}</span>
         </div>
-        <div class="mt-5 flex items-center justify-end gap-2">
+        <div v-if="networkSync" class="mt-5 flex items-center justify-end gap-2">
           <button
             type="button"
             :disabled="cancelling"
@@ -838,9 +943,9 @@ onBeforeUnmount(() => {
 
             <div class="ar-kpi-3">
               <div class="ar-kpi-box">
-                <div class="ar-kpi-lbl">估测海斗分</div>
+                <div class="ar-kpi-lbl">海斗环境分 · 非官方</div>
                 <div class="ar-kpi-val ar-gold ar-num">
-                  {{ report.mmr.estMmr !== null ? report.mmr.estMmr.toLocaleString() : "—" }}
+                  {{ report.mmr.estimatedScore !== null ? report.mmr.estimatedScore.toLocaleString() : "—" }}
                 </div>
               </div>
               <div class="ar-kpi-box">
@@ -994,31 +1099,30 @@ onBeforeUnmount(() => {
           <!-- ==================== P03 MMR & MONTHLY FORM (OBSIDIAN FOIL INSERT) ==================== -->
           <section class="ar-screen ar-screen-obsidian" data-ar-screen="ar-p03">
             <div class="ar-meta">
-              <span class="ar-brand-tag">MMR &amp; FORM · 黑曜鎏金插页</span>
+              <span class="ar-brand-tag">LOBBY &amp; FORM · 黑曜鎏金插页</span>
               <span class="ar-num">03 / 13</span>
             </div>
-            <div class="ar-kicker">分段定位与月度状态</div>
+            <div class="ar-kicker">对手段位与月度状态</div>
             <h2 class="ar-h2">
-              <template v-if="report.mmr.estMmr !== null">
-                稳居<span class="ar-gold">{{ report.mmr.tierLabel }}</span>主战场
+              <template v-if="report.mmr.estimatedScore !== null">
+                对手约为<span class="ar-gold">{{ report.mmr.tierLabel }}</span>
               </template>
               <template v-else>
-                年度均分 <span class="ar-gold ar-num">{{ report.overview.avgScore ?? "—" }}</span>
+                对手段位样本不足
               </template>
             </h2>
             <p class="ar-lead">
-              <template v-if="report.mmr.poolPercentile !== null">
-                基于本地 <span class="ar-num">{{ report.mmr.rankedPoolSize }}</span> 名有段位对手锚点估算，你的常态对局质量高于本库约
-                <strong class="ar-gold ar-num">{{ report.mmr.poolPercentile }}%</strong> 同场玩家。
+              {{ report.year }} 年最近 {{ report.mmr.validKiwiGames }} 场有效海斗中，覆盖
+              <strong class="ar-gold ar-num">{{ report.mmr.coveredGames }} 场</strong>，
+              {{ report.mmr.rankedAnchors }}/{{ report.mmr.totalOpponents }} 名不同对手有可用段位。
+              <template v-if="report.mmr.available">
+                中间 50% 的分值为 {{ report.mmr.lowerQuartile }}–{{ report.mmr.upperQuartile }}。
               </template>
-              <template v-else-if="report.mmr.bestFormMonth">
-                你在 <strong class="ar-gold ar-num">{{ report.mmr.bestFormMonth }} 月</strong>状态最火热，单月平均评分高达
-                <strong class="ar-gold ar-num">{{ report.mmr.bestFormScore }}</strong>。
-              </template>
-              <template v-else>纯本地 LeagueKit v3 评分引擎按月追踪你的海斗竞技状态曲线。</template>
+              <template v-else>{{ report.mmr.reason }}。</template>
+              段位采自最近 7 天，含现季单双排 {{ report.mmr.soloAnchors }} 人、灵活排位 {{ report.mmr.flexAnchors }} 人和往季 {{ report.mmr.prevSeasonAnchors }} 人。
             </p>
 
-            <div class="ar-ruler">
+            <div v-if="report.mmr.tierStepIndex !== null" class="ar-ruler">
               <div class="ar-ruler-ticks">
                 <div
                   v-for="(_, idx) in rulerTiers"
@@ -1044,14 +1148,14 @@ onBeforeUnmount(() => {
 
             <div style="display: flex; align-items: baseline; justify-content: space-between; margin: 6px 0 4px">
               <div class="ar-num" style="font-size: 46px; font-weight: 800; color: #fff; line-height: 1">
-                {{ report.mmr.estMmr !== null ? report.mmr.estMmr.toLocaleString() : (report.overview.avgScore ?? "—") }}
+                {{ report.mmr.estimatedScore !== null ? report.mmr.estimatedScore.toLocaleString() : (report.overview.avgScore ?? "—") }}
               </div>
               <div style="text-align: right">
                 <div style="font-size: 11px; color: rgba(255, 255, 255, 0.48)">
-                  {{ report.mmr.estMmr !== null ? "估测海斗分" : "年度场均 v3 评分" }}
+                  {{ report.mmr.estimatedScore !== null ? "海斗环境分 · 非官方" : "年度场均 v3 评分" }}
                 </div>
                 <div style="font-size: 13.5px; font-weight: 700; color: #f5c97a">
-                  {{ report.mmr.tierLabel }} · 均分 {{ report.overview.avgScore ?? "—" }}
+                  {{ report.mmr.tierLabel ?? "样本不足" }} · 均分 {{ report.overview.avgScore ?? "—" }}
                 </div>
               </div>
             </div>
@@ -1111,7 +1215,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="ar-footer">
               <span><strong>LeagueKit</strong> · 100% 本地 v3 评分引擎</span>
-              <span>FORM &amp; MMR</span>
+              <span>FORM &amp; LOBBY</span>
             </div>
           </section>
 
@@ -2015,7 +2119,7 @@ onBeforeUnmount(() => {
               <div class="ar-np-sub">
                 <span class="ar-np-persona">{{ report.playstyle.personaTitle }}</span>
                 <span>·</span>
-                <span>{{ report.mmr.tierLabel }}</span>
+                <span>{{ report.mmr.tierLabel ?? "段位样本不足" }}</span>
                 <template v-if="displayTagLine">
                   <span>·</span>
                   <span class="ar-num">{{ displayTagLine }}</span>
@@ -2032,9 +2136,9 @@ onBeforeUnmount(() => {
                   <div class="ar-np-v ar-num">{{ report.overview.winRate }}%</div>
                 </div>
                 <div>
-                  <div class="ar-np-k">{{ report.mmr.estMmr !== null ? "估测海斗分" : "年度均分" }}</div>
+                  <div class="ar-np-k">{{ report.mmr.estimatedScore !== null ? "海斗环境分 · 非官方" : "年度均分" }}</div>
                   <div class="ar-np-v gold ar-num">
-                    {{ report.mmr.estMmr !== null ? report.mmr.estMmr.toLocaleString() : (report.overview.avgScore ?? "—") }}
+                    {{ report.mmr.estimatedScore !== null ? report.mmr.estimatedScore.toLocaleString() : (report.overview.avgScore ?? "—") }}
                   </div>
                 </div>
                 <div>

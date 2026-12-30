@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { onScopeDispose, ref, watch } from "vue";
 import pkg from "../../package.json";
 import localChangelog from "@/data/changelog.json";
 import { isTauriRuntime, safeInvoke, safeListen } from "@/lib/tauri";
@@ -137,6 +137,11 @@ export const useAppStore = defineStore("app", () => {
   }
 
   const layout = ref<OverlayLayoutConfig>(cloneLayout(DEFAULT_LAYOUT));
+  let confirmedLayout = cloneLayout(DEFAULT_LAYOUT);
+  let layoutRevision = 0;
+  let pendingWrite: Promise<boolean> | null = null;
+  // Include direct edits from the opacity slider, even before its debounce expires.
+  watch(layout, () => { layoutRevision++; }, { deep: true, flush: "sync" });
   const overlayState = ref<OverlayStateEvent>({
     previewActive: false,
     previewRemainingSec: 0,
@@ -239,14 +244,16 @@ export const useAppStore = defineStore("app", () => {
 
   async function loadLayout() {
     const cfg = await safeInvoke<OverlayLayoutConfig>("get_overlay_layout");
-    if (cfg) {
-      if (!cfg.disabledTacticalRuleGroups) cfg.disabledTacticalRuleGroups = [];
-      if (!cfg.buildDock) cfg.buildDock = "right";
-      layout.value = cloneLayout(cfg);
+    if (cfg && layoutRevision === 0) {
+      confirmedLayout = { ...DEFAULT_LAYOUT, ...cfg };
+      layout.value = cloneLayout(confirmedLayout);
     }
   }
 
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  onScopeDispose(() => {
+    if (noticeTimer) clearTimeout(noticeTimer);
+  });
   function flashNotice(msg: string, ms = 2600, kind: "success" | "error" = "success") {
     saveNotice.value = msg;
     saveNoticeKind.value = kind;
@@ -258,38 +265,43 @@ export const useAppStore = defineStore("app", () => {
     }, ms);
   }
 
-  async function saveLayout(
-    overrideConfig?: OverlayLayoutConfig,
+  function saveLayout(
+    changes: Partial<OverlayLayoutConfig> = {},
     noticeText = "已自动保存并同步浮层"
   ): Promise<boolean> {
-    try {
-      const candidate = overrideConfig ?? layout.value;
-      if (!inTauri.value) {
-        layout.value = cloneLayout(candidate);
-        flashNotice(noticeText, 2000, "success");
+    // Show edits immediately and snapshot the complete draft for this write.
+    layout.value = { ...layout.value, ...changes };
+    const config = cloneLayout(layout.value);
+    const revision = layoutRevision;
+    const persist = async () => {
+      try {
+        const saved = inTauri.value
+          ? await safeInvoke<OverlayLayoutConfig>("save_overlay_layout", { config })
+          : config;
+        if (!saved) throw new Error("未能写入本地配置");
+        confirmedLayout = { ...DEFAULT_LAYOUT, ...saved };
+        if (revision === layoutRevision) {
+          layout.value = cloneLayout(confirmedLayout);
+          flashNotice(noticeText, 2200, "success");
+        }
+        if (inTauri.value) void refreshHotkeyStatus().catch(console.warn);
         return true;
+      } catch (e) {
+        if (revision === layoutRevision) {
+          layout.value = cloneLayout(confirmedLayout);
+          flashNotice(`保存失败：${String(e)}`, 4500, "error");
+        }
+        return false;
       }
-      const saved = await safeInvoke<OverlayLayoutConfig>("save_overlay_layout", {
-        config: candidate,
-      });
-      if (saved) {
-        if (!saved.disabledTacticalRuleGroups) saved.disabledTacticalRuleGroups = [];
-        if (!saved.buildDock) saved.buildDock = "right";
-        layout.value = cloneLayout(saved);
-        void refreshHotkeyStatus();
-        flashNotice(noticeText, 2200, "success");
-        return true;
-      }
-      flashNotice("保存失败：未能写入本地配置", 4000, "error");
-      return false;
-    } catch (e) {
-      flashNotice(`保存失败：${String(e)}`, 4500, "error");
-      return false;
-    }
+    };
+    const write = pendingWrite ? pendingWrite.then(persist) : persist();
+    pendingWrite = write;
+    return write.finally(() => {
+      if (pendingWrite === write) pendingWrite = null;
+    });
   }
 
   async function resetLayout(): Promise<boolean> {
-    // Persist defaults first; only overwrite local state after backend confirms write
     return saveLayout(cloneLayout(DEFAULT_LAYOUT));
   }
 

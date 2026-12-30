@@ -1,17 +1,34 @@
 # LeagueKit
 
-**LeagueKit v1.8.0** 是一款面向《英雄联盟》国服（海克斯大乱斗 KIWI / 极地大乱斗 ARAM / 召唤师峡谷排位）的本地只读桌面辅助与复盘工具，基于 **Tauri 2 + Rust + Vue 3 + Tailwind CSS** 构建。
+**LeagueKit v1.9.0** 是面向《英雄联盟》国服的桌面辅助与复盘工具，支持海克斯大乱斗（KIWI）、极地大乱斗（ARAM）和召唤师峡谷排位。应用基于 **Tauri 2 + Rust + Vue 3 + Tailwind CSS** 构建。
 
-> **合规声明**：本工具严格只读，仅通过官方本地 LCU / SGP / Live Client Data (`127.0.0.1:2999`)、DXGI / Win32 GDI 屏幕区域截图、本地静态链接 ONNX Runtime（`ort`）驱动的 PaddleOCR v5 + v4 双模型 ONNX 引擎与官方图标匹配工作；**绝不读取游戏内存、绝不注入进程、绝不修改客户端文件、绝不安装底层键盘钩子**。
+> **只读运行**　通过 LCU、SGP 和 Live Client Data 获取游戏数据，用 DXGI / Win32 GDI 截取指定区域，在本机识别文字与图标。不读取游戏内存、不注入进程、不修改客户端文件、不安装底层键盘钩子。
 
----
+## 下载与更新
+
+前往 [GitHub Releases](https://github.com/Smilucifer/LeagueKit/releases) 下载 Windows x64 版本。已安装的用户可在顶栏检查更新。首次从旧版升级前，请查看[旧战绩库升级与恢复](#旧战绩库升级与恢复)。
+
+| 文件 | 用途 |
+| --- | --- |
+| `LeagueKit_1.9.0_x64-setup.exe` | 推荐安装版，内置 PP-OCRv5 和 v4 模型及词典。 |
+| `LeagueKit_1.9.0_x64-portable.exe` | 免安装单文件。若本机缺少模型，首次启动会联网下载并校验。 |
+| `SHA256SUMS.txt` | 两个程序的 SHA-256 校验值。可在下载目录用 PowerShell 执行 `Get-FileHash .\LeagueKit_1.9.0_x64-*.exe` 核对。 |
+
+## 最新版本 · v1.9.0（2026-12-30）
+
+- **战绩库升级**　用大区和局号区分不同对局，升级前自动备份。名单不完整时保留待核实的关联，局号冲突的记录单独保存。修复了新增战绩导致翻页漏补旧对局的问题。
+- **海斗环境分**　原「隐藏分」更名为「海斗环境分 · 非官方」，根据对手可见的排位段位估算。主窗口取最近 20 场有效海斗，年报取选定年份内最近 20 场。对局和段位快照相同时，两个入口给出相同分数。[查看出分条件与计算规则](docs/LOBBY_SCORE.md)
+- **战绩与段位刷新**　其他玩家补入共同战绩后，已打开的海斗列表和对应年报会从本地刷新。段位缓存过期时重新核对，赛后翻页失败也能补读刚结束的对局。
+- **选人与强化识别**　优先识别卡片标题，再分批补读奖励正文。重掷后单独复核对应槽位，无法确认时不记录旧卡。两卡布局补识失败时继续尝试三卡布局。
+
+查看[完整更新历史](CHANGELOG.md)或[应用内更新日志](src/data/changelog.json)。
 
 ## 核心特性
 
-- **暗曜鎏金桌面工作台与双评分引擎（v3）**：采用全新「暗曜鎏金蓝图（Obsidian Gilded Blueprint）」设计系统（见 [DESIGN.md](DESIGN.md)），零 `backdrop-filter` 实体层级与 45° 鎏金切角覆盖战绩复盘、本局 5×2、海克斯数据 101 与 12 列双栏设置台；海克斯大乱斗（2400/3270）与召唤师峡谷排位（420/440）物理隔离独立建模，涵盖五定位软混合权重、海斗隐藏分半圆弧仪表盘、单局伤害/承伤双条、10 秒复盘错题本、车队化学反应矩阵、个人符文胜率审计与国服跨大区 SGP 自动探测。
-- **海斗年度总结报告（13 屏典藏 & 2x PNG 导出）**：按需一键生成「羊皮鎏金」年度报告，支持五定位真实战绩分布、软辅/前排/输出自适应主高光、8 类怪癖诊断书与全出血黑曜年度典藏名片，提供 8 屏精华 / 13 屏完整 / 年度名片导出与一键隐私打码。
-- **零遮挡局内覆盖层**：100% 点击穿透的选人备战席补位与版本变动角标、海斗强化三/四选一高分胜率与双符文质变联动、动态多流派实时出装切换、送泉/大赏金提醒与阵亡针对出装复盘（默认 `F6` 显隐，支持自定义热键录制）。
-- **低开销本地运行与一键静默更新**：硬件加速 DXGI 捕获、安装包内置 PP-OCRv5 + v4 双模型本地识别（免语言包、支持多比例分辨率）、EcoQoS 后台线程池与本地图标磁盘缓存；顶栏按需检查 GitHub Releases，强制校验 `SHA256SUMS.txt` 后静默覆盖原安装目录并保留全部本地数据。
+- **战绩复盘**　[暗曜鎏金工作台](DESIGN.md)支持国服跨大区查询、伤害与承伤对比、10 秒复盘、组队表现和个人符文胜率分析。v3 表现评分为海斗（2400/3270）与排位（420/440）分别建模，独立于海斗环境分。
+- **海斗年度报告**　按五种定位回顾年度战绩和高光。可导出 8 屏精华、13 屏完整报告或年度名片，支持 2 倍分辨率 PNG 和一键隐私打码。
+- **局内覆盖层**　查看选人补位、版本变动、三选一或四选一强化推荐、符文联动、实时出装和阵亡复盘。默认按 `F6` 显隐，可在设置中更换热键。
+- **本地识别与更新**　PaddleOCR 双模型配合图标识别，支持多种屏幕比例。应用内更新会先对照 `SHA256SUMS.txt` 校验安装包，再执行覆盖安装。
 
 ---
 
@@ -45,39 +62,51 @@
 
 ---
 
-## 最新版本 · v1.8.0（2026-12-29）
-
-- **主窗口「暗曜鎏金蓝图」全新视觉重构与 `DESIGN.md` 落地**：全面重塑主窗口导航壳层、全景召唤师指挥横幅（半圆弧海斗隐藏分仪表盘 + 五维 KPI）、单局伤害/承伤双条与 10 人阵容、本局 5×2、海克斯数据 101、12 列双栏设置控制台与更新弹窗；全线零 `backdrop-filter` 渲染，完整保留所有既有功能、年度报告独立美学与 5 个局内透明覆盖层。
-- **冷启动 LCU / WS 召唤师秒级同步与单写者强制刷新**：新增 `current-summoner` WS 实时订阅与 5s 握手超时，缺失召唤师/SGP 时自动快速探测并将 4 路次级探测并发执行，顶栏「刷新」直连 FSM 单写者通道并绕过断连防抖，彻底消除冷启动等待 30 秒才绑定账号的延迟。
-- **全栈并发与边界可靠性加固**：修复同端口登出/切号导致的旧账号/SGP 残留与前端 `isSelf` 标签错乱，确保 `bootstrap()` 任意非关键 IPC 失败仍可靠触发 `frontend_ready` 唤醒局内浮层，并补齐全局通知 Toast、断连离线缓存态、设置页安全保存/卸载刷盘及多面板异步防竞态与重试。
-
-完整更新历史请查阅 [CHANGELOG.md](CHANGELOG.md)（机器可读版本见 [src/data/changelog.json](src/data/changelog.json)）。
-
----
-
 ## 使用要求
 
-1. **显示模式**：请在英雄联盟客户端内设为 **无边框窗口模式（Borderless）**，独占全屏下 Windows 无法叠加外部覆盖层。
-2. **管理员权限**：国服客户端 / WeGame 常以高完整性权限运行，Release 版本已内嵌 `requireAdministrator` 清单，启动时请允许 UAC 提权以保证覆盖层置顶与全局热键生效。
-3. **系统环境**：Windows 10 / 11（64 位）；OCR 模型与词典已随安装包内置，无需额外安装 Windows 简体中文语言包。
+1. **系统环境**　Windows 10 / 11（64 位），无需额外安装 Windows 简体中文语言包。
+2. **显示模式**　请在游戏内选择**无边框窗口模式（Borderless）**，以免独占全屏遮挡覆盖层。
+3. **管理员权限**　正式版启动时会请求 UAC 提权，以便覆盖层和全局热键配合高权限运行的国服客户端或 WeGame。
 
 ---
+
+## 旧战绩库升级与恢复
+
+首次打开按局号存储的旧库时，LeagueKit 会检查数据库所在磁盘的可用空间。预留量为数据库逻辑大小的 3 倍加 16 MiB，用于备份、事务日志和索引构建。应用会先创建并校验 `%APPDATA%\LeagueKit\leaguekit.db.pre-match-key.bak`，备份包含已提交到 WAL 的数据。之后在一个事务中分批迁移。升级完成后备份留在本机，包含战绩和备注，请妥善保管。
+
+若启动提示失败，请保留原库和备份，检查空间、权限及文件占用后重试。取消会退出程序。升级成功后，旧版无法直接使用新库。需要回退时，先退出所有 LeagueKit 实例，将当前 `leaguekit.db` 与同名的 `-wal`、`-shm`、`-journal` 文件（如有）一起另存到独立目录。确认原位置没有这些文件后，把备份**复制**为 `leaguekit.db`，再用旧版打开。备份只包含升级前的数据，回退时请保留新版写入的记录。
 
 ## 本地开发与构建
 
-```bash
-pnpm install
+请在 Windows 上准备 Node.js 22、pnpm 9、Rust stable（含 Clippy）和 MSVC C++ 构建工具。在仓库根目录用 PowerShell 执行以下命令。前端测试、类型检查与 Rust 检查也会在 [GitHub Actions](.github/workflows/check.yml) 中运行。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm test
 pnpm build
 ./scripts/fetch-ocr-models.ps1
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 pnpm tauri build --bundles nsis
 ```
+
+调试桌面应用可运行 `pnpm tauri dev`。安装包输出到 `src-tauri/target/release/bundle/nsis/`。客户端联动、旧库升级和局内识别的验证步骤见[实机测试清单](docs/REAL_MACHINE_TEST_CHECKLIST.md)。
+
+### 项目结构
+
+| 目录 | 内容 |
+| --- | --- |
+| [src](src) | Vue 窗口、组件、Pinia 状态和 IPC 类型 |
+| [src-tauri/src/lcu](src-tauri/src/lcu) | 客户端通信、战绩同步、环境分与年报 |
+| [src-tauri/src/storage](src-tauri/src/storage) | SQLite 读写、升级前备份和迁移 |
+| [src-tauri/src/ocr](src-tauri/src/ocr) | 屏幕捕获、PaddleOCR、卡片匹配与跟踪 |
+| [src-tauri/src/fsm](src-tauri/src/fsm) | 游戏阶段、覆盖层调度和赛后同步 |
+| [tests](tests) | 前端回归测试。Rust 单元测试放在相应模块中 |
 
 ---
 
 ## 隐私、代码签名与许可证
 
-- **零遥测与本地存储**：本程序不含任何遥测、统计上报或广告，战绩缓存与配置仅保存在本机 `%APPDATA%\LeagueKit`；网络请求仅限本机回环只读接口、公开游戏静态数据/官方公告、Apache-2.0 开源 OCR 模型（SHA-256 校验）与 GitHub Releases 更新检查。
-- **代码签名策略**：详见 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)（通过 [`.github/workflows/release.yml`](.github/workflows/release.yml) 公开源码构建并接入 SignPath Foundation 免费开源签名流水线）。
-- **开源协议**：本项目采用 [MIT License](LICENSE) 发布。
+- **本地存储**　安装版与免安装版共用 `%APPDATA%\LeagueKit` 下的战绩缓存和配置。程序不含遥测、统计上报或广告。联网功能包括战绩与段位查询、游戏数据与公告、OCR 模型下载和版本更新。
+- **代码签名**　[发布工作流](.github/workflows/release.yml)支持可选的 SignPath 签名。签名状态以对应版本的发布说明为准，详见[代码签名策略](CODE_SIGNING_POLICY.md)。
+- **开源协议**　本项目采用 [MIT License](LICENSE) 发布。

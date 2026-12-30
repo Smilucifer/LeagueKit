@@ -144,6 +144,7 @@ pub(super) fn emit_ocr_clear_targeted(app: &AppHandle) {
 ///   `tactics` or `build_advisories`.
 pub(super) fn live_client_should_emit(prev: &LiveClientSnapshot, next: &LiveClientSnapshot) -> bool {
     if prev.connected != next.connected
+        || prev.active_champion_id != next.active_champion_id
         || prev.is_dead != next.is_dead
         || prev.owned_item_ids != next.owned_item_ids
         || prev.active_level != next.active_level

@@ -1,0 +1,68 @@
+name: LeagueKit checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test frontend
+        run: pnpm test
+
+      - name: Typecheck and build frontend
+        run: pnpm build
+
+      - name: Cache bundled PaddleOCR models
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources/models
+          key: ocr-models-${{ hashFiles('scripts/fetch-ocr-models.ps1') }}
+          restore-keys: |
+            ocr-models-
+
+      - name: Fetch & verify bundled PP-OCRv5 + v4 ONNX models
+        shell: pwsh
+        run: ./scripts/fetch-ocr-models.ps1
+
+      - name: Run Rust unit tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Rust Clippy
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

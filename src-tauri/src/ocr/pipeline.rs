@@ -6,13 +6,13 @@ use super::capture::{
     BgThreadPriorityGuard,
 };
 use super::geometry::{
-    augment_bonus_crop_rects, augment_icon_crop_rects, rects_from_norm_raw,
+    augment_icon_crop_rects, rects_from_norm_raw,
     CHAMP_CARD_CROP_NORM_2, CHAMP_CARD_CROP_NORM_3,
 };
 use super::icon_match;
 use super::matcher::{
-    empty_ocr_slots, match_augment_from_text, match_augment_from_text_in_subset,
-    match_champion_from_text,
+    empty_ocr_slots, match_augment_from_text_in_subset, match_champion_from_text,
+    rank_augment_text, AugmentMatch,
 };
 use super::paddle;
 use super::preprocess::{
@@ -77,38 +77,21 @@ pub fn run_champ_select_cards_ocr_with_fp(
     if ddragon.champions.is_empty() {
         return (Vec::new(), prev_fp);
     }
-    let match_texts = |texts: &[String], min_valid: usize| -> Vec<i64> {
-        let mut ids = Vec::with_capacity(texts.len());
-        let mut seen = std::collections::HashSet::new();
-        for t in texts {
-            if let Some((cid, _)) = match_champion_from_text(t, ddragon) {
-                if seen.insert(cid) {
-                    ids.push(cid);
-                } else {
-                    ids.push(0);
-                }
-            } else {
-                ids.push(0);
-            }
-        }
-        let valid_cnt = ids.iter().filter(|&&id| id > 0).count();
-        if valid_cnt >= min_valid {
-            ids
-        } else {
-            Vec::new()
-        }
-    };
-    let resolve_layout = |norms: &[(f64, f64, f64, f64)], min_valid: usize| -> Vec<i64> {
-        let rects = rects_from_norm_raw(lobby_rect, norms);
-        let Ok((texts, _engine)) = recognize_title_rects(&rects, true) else {
-            return Vec::new();
-        };
-        match_texts(&texts, min_valid)
+    let resolve = |two: &[BgraImage], three: &[BgraImage]| -> Result<Vec<i64>, String> {
+        let engine = title_engine()?;
+        recognize_champion_layouts(two, three, ddragon, engine.secondary().is_some(), |imgs, secondary| {
+            let model = if secondary { engine.secondary() } else { engine.primary() };
+            model.ok_or("PaddleOCR 引擎未就绪")?.recognize_bgra_batch(imgs, paddle::REC_TITLE_MAX_W)
+        })
     };
 
-    // Repair path: already locked onto a 3-card layout with a missing slot -> single capture 3-card
+    // Repair a partial three-card layout without probing the two-card positions.
     if existing.len() == 3 && existing.iter().any(|&id| id <= 0) {
-        return (resolve_layout(&CHAMP_CARD_CROP_NORM_3, 1), None);
+        let rects = rects_from_norm_raw(lobby_rect, &CHAMP_CARD_CROP_NORM_3);
+        let ids = capture_bgra_rects_batched_with_sig(&rects)
+            .and_then(|(imgs, _)| resolve(&[], &imgs))
+            .unwrap_or_default();
+        return (ids, None);
     }
 
     // Delayed 3rd-card expansion watch: 2 complete cards already shown -> single-BitBlt probe 3-card strip,
@@ -122,22 +105,15 @@ pub fn run_champ_select_cards_ocr_with_fp(
         if prev_fp.is_some_and(|pf| pf.is_similar_to(&cur_fp)) {
             return (Vec::new(), prev_fp);
         }
-        let Ok((texts, _engine)) = recognize_captured_title_imgs(&raw_imgs, true, true) else {
+        let Ok(three) = resolve(&[], &raw_imgs) else {
             return (Vec::new(), None);
         };
-        let three = match_texts(&texts, 3);
-        if !three.is_empty() {
+        let valid = three.iter().filter(|&&id| id > 0).count();
+        if valid == 3 {
             return (three, Some(cur_fp));
         }
-        // If 2 of 3 positions already matched on the 3-card strip, a 3-card layout is actively
-        // flipping in or partially occluded -> do NOT lock `cur_fp`, retry cleanly on the next tick.
-        let partial_three = match_texts(&texts, 2);
-        let next_fp = if partial_three.is_empty() {
-            Some(cur_fp)
-        } else {
-            None
-        };
-        return (Vec::new(), next_fp);
+        // Two matches may mean an in-progress card flip. Retry next tick.
+        return (Vec::new(), (valid < 2).then_some(cur_fp));
     }
 
     // Initial reveal: capture the union strip of 2-card & 3-card title boxes in a SINGLE DXGI/GDI capture!
@@ -179,132 +155,80 @@ pub fn run_champ_select_cards_ocr_with_fp(
             .collect()
     };
 
-    // Fast path: 2-card layout (standard ARAM/KIWI reveal)
-    let imgs_2 = slice_rects(&rects_2);
-    let two = recognize_captured_title_imgs(&imgs_2, true, true)
-        .map(|(texts, _)| match_texts(&texts, 2))
-        .unwrap_or_default();
-    if two.iter().filter(|&&id| id > 0).count() == 2 {
-        return (two, None);
-    }
-    // Fallback: 3-card blessed layout sliced from the SAME already-captured frame (zero extra capture!)
-    let imgs_3 = slice_rects(&rects_3);
-    let three = recognize_captured_title_imgs(&imgs_3, true, true)
-        .map(|(texts, _)| match_texts(&texts, 2))
-        .unwrap_or_default();
-    if three.iter().filter(|&&id| id > 0).count() >= 2 {
-        return (three, None);
-    }
-    (two, None)
+    let ids = resolve(&slice_rects(&rects_2), &slice_rects(&rects_3)).unwrap_or_default();
+    (ids, None)
 }
 
-/// Batched catalog-aware PP-OCRv4 cross-verification for weak (`score < 0.85`) augment slots.
-/// Runs at most 1 batched call on adaptive crops + 1 batched raw-crop retry (0ms when all slots >= 0.85).
-fn refine_augment_slots_with_v4<'a>(
-    raw_crops: &[BgraImage],
-    prepared_crops: &[BgraImage],
-    found_bands: &[bool],
-    texts: &mut [String],
-    matches: &mut [Option<(&'a AugmentCatalogItem, f64)>],
+type AugmentTitles<'a> = (Vec<String>, Vec<Option<AugmentMatch<'a>>>, &'static str);
+
+/// Keep catalog confidence separate from the recognizer's per-character confidence.
+fn recognize_augment_titles<'a>(
+    raw: &[BgraImage],
+    prepared: &[BgraImage],
+    found: &[bool],
     catalog: &'a HashMap<u32, AugmentCatalogItem>,
-) {
-    let Some(engine) = paddle::global_engine() else {
-        return;
-    };
-    if engine.secondary().is_none() {
-        return;
-    }
-    let weak_indices: Vec<usize> = (0..texts.len())
-        .filter(|&i| {
-            matches
-                .get(i)
-                .and_then(|m| *m)
-                .map(|(_, sc)| sc < 0.85)
-                .unwrap_or(true)
-        })
-        .collect();
-    if weak_indices.is_empty() {
-        return;
-    }
-
-    let prep_pairs: Vec<(usize, BgraImage)> = weak_indices
-        .iter()
-        .filter_map(|&i| prepared_crops.get(i).cloned().map(|img| (i, img)))
-        .collect();
-    let prep_batch: Vec<BgraImage> = prep_pairs.iter().map(|(_, img)| img.clone()).collect();
-    let mut retry_raw_indices: Vec<usize> = Vec::new();
-    if let Some(v4_out) = engine.recognize_secondary_batch(&prep_batch, paddle::REC_TITLE_MAX_W) {
-        for (&(slot_idx, _), (cand, _)) in prep_pairs.iter().zip(v4_out) {
-            let mut strong = false;
-            if !cand.trim().is_empty() {
-                if let Some((meta, sc)) = match_augment_from_text(&cand, catalog) {
-                    let cur_sc = matches[slot_idx].map(|(_, s)| s).unwrap_or(0.0);
-                    if sc > cur_sc + 1e-6 {
-                        texts[slot_idx] = cand;
-                        matches[slot_idx] = Some((meta, sc));
-                    }
-                    strong = matches[slot_idx].is_some_and(|(_, s)| s >= 0.85);
-                } else if texts[slot_idx].trim().is_empty() {
-                    texts[slot_idx] = cand;
-                }
+) -> Result<AugmentTitles<'a>, String> {
+    let engine = title_engine()?;
+    let mut batch = engine.recognize_primary_batch(prepared, paddle::REC_TITLE_MAX_W)?;
+    retry_weak_titles(&mut batch, raw, prepared, found, false, |imgs, _| {
+        engine.recognize_primary_batch(imgs, paddle::REC_TITLE_MAX_W)
+    })?;
+    let mut texts: Vec<_> = batch.into_iter().map(|(t, _)| t).collect();
+    let mut matches = match_augment_texts(&texts, catalog);
+    if let Some(secondary) = engine.secondary() {
+        // At most two v4 calls: one adaptive batch, then only still-weak, actually cropped slots.
+        for (imgs, raw_pass) in [(prepared, false), (raw, true)] {
+            let slots: Vec<_> = (0..matches.len())
+                .filter(|&i| matches[i].as_ref().is_none_or(|m| m.score < 0.85))
+                .filter(|&i| !raw_pass || found[i])
+                .collect();
+            if slots.is_empty() {
+                break;
             }
-            if !strong && found_bands.get(slot_idx).copied().unwrap_or(false) {
-                retry_raw_indices.push(slot_idx);
-            }
-        }
-    }
-
-    if !retry_raw_indices.is_empty() {
-        let raw_pairs: Vec<(usize, BgraImage)> = retry_raw_indices
-            .iter()
-            .filter_map(|&i| raw_crops.get(i).cloned().map(|img| (i, img)))
-            .collect();
-        let raw_batch: Vec<BgraImage> = raw_pairs.iter().map(|(_, img)| img.clone()).collect();
-        if let Some(v4_raw_out) = engine.recognize_secondary_batch(&raw_batch, paddle::REC_TITLE_MAX_W) {
-            for (&(slot_idx, _), (cand, _)) in raw_pairs.iter().zip(v4_raw_out) {
-                if cand.trim().is_empty() {
-                    continue;
-                }
-                if let Some((meta, sc)) = match_augment_from_text(&cand, catalog) {
-                    let cur_sc = matches[slot_idx].map(|(_, s)| s).unwrap_or(0.0);
-                    if sc > cur_sc + 1e-6 {
-                        texts[slot_idx] = cand;
-                        matches[slot_idx] = Some((meta, sc));
-                    }
-                } else if texts[slot_idx].trim().is_empty() {
-                    texts[slot_idx] = cand;
+            let crops: Vec<_> = slots.iter().map(|&i| imgs[i].clone()).collect();
+            let results = secondary.recognize_bgra_batch(&crops, paddle::REC_TITLE_MAX_W)?;
+            for (i, (candidate, _)) in slots.into_iter().zip(results) {
+                let next = rank_augment_text(&candidate, catalog, None, 0.56);
+                let current_score = matches[i].as_ref().map_or(0.0, |m| m.score);
+                if next.as_ref().is_some_and(|m| m.score > current_score) {
+                    matches[i] = next;
+                    texts[i] = candidate;
+                } else if texts[i].trim().is_empty() {
+                    texts[i] = candidate;
                 }
             }
         }
     }
+    Ok((texts, matches, engine.source_label()))
 }
 
 pub(super) fn match_augment_texts<'a>(
     texts: &[String],
     catalog: &'a HashMap<u32, AugmentCatalogItem>,
-) -> Vec<Option<(&'a AugmentCatalogItem, f64)>> {
-    texts
-        .iter()
-        .map(|t| match_augment_from_text(t, catalog))
-        .collect()
+) -> Vec<Option<AugmentMatch<'a>>> {
+    texts.iter().map(|t| rank_augment_text(t, catalog, None, 0.56)).collect()
 }
 
-fn count_unique_matches(matches: &[Option<(&AugmentCatalogItem, f64)>]) -> usize {
-    let mut ids = std::collections::HashSet::new();
-    for (meta, _) in matches.iter().flatten() {
-        ids.insert(meta.id);
-    }
-    ids.len()
+pub(super) fn text_matches_for_merge<'a>(
+    ranked: &[Option<AugmentMatch<'a>>],
+    icons: &[Option<(u32, f64)>],
+) -> Vec<Option<(&'a AugmentCatalogItem, f64)>> {
+    ranked.iter().enumerate().map(|(i, entry)| {
+        entry.as_ref()?.text_before_icon_merge(icons.get(i).copied().flatten())
+    }).collect()
+}
+
+fn count_unique_matches(matches: &[Option<AugmentMatch<'_>>]) -> usize {
+    matches.iter().flatten().map(|m| m.item.id).collect::<std::collections::HashSet<_>>().len()
 }
 
 /// Channel 2 official icon template recovery:
-/// Only captures icon boxes for slots where primary text OCR missed or returned `< 0.85` confidence,
-/// keeping zero-card idle probes and clean 3/3 PaddleOCR hits at 0ms extra overhead.
+/// Capture missed, weak and ambiguous slots together. Distinct clean hits need no extra capture.
 fn recover_weak_slots_with_icons(
     game_rect: ScreenRect,
     card_count: usize,
     chosen_texts: &[String],
-    text_matches: &[Option<(&AugmentCatalogItem, f64)>],
+    text_matches: &[Option<AugmentMatch<'_>>],
     catalog: &HashMap<u32, AugmentCatalogItem>,
     allow_zero_text_recovery: bool,
 ) -> Vec<Option<(u32, f64)>> {
@@ -323,10 +247,7 @@ fn recover_weak_slots_with_icons(
     let mut weak_indices: Vec<usize> = Vec::new();
     let mut weak_rects: Vec<ScreenRect> = Vec::new();
     for (i, _) in chosen_texts.iter().enumerate() {
-        let needs_check = match text_matches[i] {
-            Some((_, conf)) => conf < 0.85,
-            None => true,
-        };
+        let needs_check = text_matches[i].as_ref().is_none_or(AugmentMatch::needs_icon);
         if !needs_check {
             continue;
         }
@@ -372,10 +293,6 @@ fn recover_weak_slots_with_icons(
     overrides
 }
 
-/// Per-watcher cache of card-body bonus PaddleOCR text keyed by `(slot_index, matched_augment_id)`.
-/// Eliminates redundant bonus-zone captures & ONNX passes while cards stay unchanged.
-pub type BonusOcrCache = HashMap<(usize, u32), String>;
-
 /// Controls how `run_native_augment_ocr_ex` handles frames with no visible augment title bands:
 /// - `FullScan`: manual hotkey or initial scan before modal is seen; always runs full OCR and returns `Some(event)`.
 /// - `SilentNone`: background silent auto-probe; skips OCR on non-card frames and returns `None` (invisible).
@@ -393,7 +310,7 @@ pub enum EmptyFrameMode {
 /// 1) Single GPU/GDI unified capture for BOTH 3-card and 4-card title layouts,
 /// 2) Perceptual inner-crop `StripFingerprint` static-frame skip (immune to 3D fountain/shimmer background),
 /// 3) Zero-duplicate adaptive title pre-filter when `silent_probe == true`,
-/// 4) Per-`(slot, augment_id)` bonus PaddleOCR cache so card bodies are OCR'd ONCE per unique card!
+/// 4) Return title results immediately. The watcher fills in bonus text asynchronously.
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_augment_ocr_ex(
     game_rect: Option<ScreenRect>,
@@ -410,7 +327,6 @@ pub fn run_native_augment_ocr_ex(
     prev_strip_sig: Option<u64>,
     allow_skip_if_unchanged: bool,
     empty_mode: EmptyFrameMode,
-    mut bonus_cache: Option<&mut BonusOcrCache>,
 ) -> (Option<OcrAugmentResultEvent>, Option<StripFingerprint>, Option<u64>) {
     let _prio_guard = BgThreadPriorityGuard::enter();
     let started = Instant::now();
@@ -542,17 +458,8 @@ pub fn run_native_augment_ocr_ex(
                     found_bands.push(found);
                 }
             }
-            match recognize_prepared_title_imgs(&raw_3, &prepared_imgs, &found_bands, false) {
-                Ok((mut t, e)) => {
-                    let mut m = match_augment_texts(&t, &hex_data.catalog);
-                    refine_augment_slots_with_v4(
-                        &raw_3,
-                        &prepared_imgs,
-                        &found_bands,
-                        &mut t,
-                        &mut m,
-                        &hex_data.catalog,
-                    );
+            match recognize_augment_titles(&raw_3, &prepared_imgs, &found_bands, &hex_data.catalog) {
+                Ok((t, m, e)) => {
                     let h = count_unique_matches(&m);
                     (t, m, e, h)
                 }
@@ -592,7 +499,7 @@ pub fn run_native_augment_ocr_ex(
     } else {
         let (prepared_3, found_3): (Vec<BgraImage>, Vec<bool>) =
             raw_3.iter().map(extract_adaptive_title_crop_ex).unzip();
-        let (mut t3, eng) = match recognize_prepared_title_imgs(&raw_3, &prepared_3, &found_3, false) {
+        let (t3, m3, eng) = match recognize_augment_titles(&raw_3, &prepared_3, &found_3, &hex_data.catalog) {
             Ok(v) => v,
             Err(err) => {
                 let empty = [String::new(), String::new(), String::new()];
@@ -616,15 +523,6 @@ pub fn run_native_augment_ocr_ex(
                 );
             }
         };
-        let mut m3 = match_augment_texts(&t3, &hex_data.catalog);
-        refine_augment_slots_with_v4(
-            &raw_3,
-            &prepared_3,
-            &found_3,
-            &mut t3,
-            &mut m3,
-            &hex_data.catalog,
-        );
         let h3 = count_unique_matches(&m3);
         // Gate 4-card probe strictly: only probe 4-card when 3-card matched < 2 cards!
         (t3, m3, eng, h3, h3 < 2, None)
@@ -649,17 +547,8 @@ pub fn run_native_augment_ocr_ex(
         } else {
             raw_4.iter().map(extract_adaptive_title_crop_ex).unzip()
         };
-        match recognize_prepared_title_imgs(&raw_4, &prepared_4, &found_4, false) {
-            Ok((mut texts_4, _)) => {
-                let mut matches_4 = match_augment_texts(&texts_4, &hex_data.catalog);
-                refine_augment_slots_with_v4(
-                    &raw_4,
-                    &prepared_4,
-                    &found_4,
-                    &mut texts_4,
-                    &mut matches_4,
-                    &hex_data.catalog,
-                );
+        match recognize_augment_titles(&raw_4, &prepared_4, &found_4, &hex_data.catalog) {
+            Ok((texts_4, matches_4, _)) => {
                 let hits_4 = count_unique_matches(&matches_4);
                 // Switch to 4-card when it strictly beats 3-card with >= 3 hits OR gets >= 2 hits
                 // while 3-card hit nothing (so a partially occluded 4-card encounter never collapses
@@ -670,7 +559,8 @@ pub fn run_native_augment_ocr_ex(
                     (texts_3, matches_3, 3usize)
                 }
             }
-            Err(err) if hits_3 == 0 && !silent_probe => {
+            Err(_) if silent_probe => return (None, None, None),
+            Err(err) => {
                 let empty = [String::new(), String::new(), String::new(), String::new()];
                 return (
                     Some(OcrAugmentResultEvent {
@@ -691,7 +581,6 @@ pub fn run_native_augment_ocr_ex(
                     None,
                 );
             }
-            Err(_) => (texts_3, matches_3, 3usize),
         }
     } else {
         (texts_3, matches_3, 3usize)
@@ -712,6 +601,7 @@ pub fn run_native_augment_ocr_ex(
         true,
     );
     let icon_recovered_any = icon_overrides.iter().any(|o| o.is_some());
+    let chosen_matches = text_matches_for_merge(&chosen_matches, &icon_overrides);
 
     let merged_matches = merge_text_and_icon_matches(
         &chosen_matches,
@@ -731,50 +621,6 @@ pub fn run_native_augment_ocr_ex(
         // otherwise subsequent silent probes would skip OCR for the entire round.
         return (None, None, None);
     }
-
-    // Secondary bonus-zone PaddleOCR (pure-Rust horizontal projection line split + single batched ORT call):
-    // ONLY capture & OCR slots whose `(slot_idx, augment_id)` is NOT already cached in `bonus_cache`.
-    let bonus_texts = if effective_hits >= 2 {
-        let bonus_rects = augment_bonus_crop_rects(rect, card_count);
-        let mut texts = vec![String::new(); bonus_rects.len()];
-        let mut uncached_slots: Vec<usize> = Vec::new();
-        let mut uncached_rects: Vec<ScreenRect> = Vec::new();
-
-        for (i, &brect) in bonus_rects.iter().enumerate() {
-            if let (Some(cache), Some(aug_id)) = (
-                bonus_cache.as_deref(),
-                slot_matched_ids.get(i).copied().flatten(),
-            ) {
-                if let Some(cached_txt) = cache.get(&(i, aug_id)) {
-                    texts[i] = cached_txt.clone();
-                    continue;
-                }
-            }
-            uncached_slots.push(i);
-            uncached_rects.push(brect);
-        }
-
-        if !uncached_rects.is_empty() {
-            if let Ok(ocr_out) = recognize_bonus_rects_paddle(&uncached_rects) {
-                for (pos, &slot_idx) in uncached_slots.iter().enumerate() {
-                    if let Some(txt) = ocr_out.get(pos) {
-                        texts[slot_idx] = txt.clone();
-                        if let (Some(cache), Some(aug_id)) = (
-                            bonus_cache.as_deref_mut(),
-                            slot_matched_ids.get(slot_idx).copied().flatten(),
-                        ) {
-                            if !txt.trim().is_empty() {
-                                cache.insert((slot_idx, aug_id), txt.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        texts
-    } else {
-        Vec::new()
-    };
 
     let source_label = if icon_recovered_any {
         format!("{engine_source}+icon")
@@ -799,7 +645,7 @@ pub fn run_native_augment_ocr_ex(
                 chosen_texts,
                 &chosen_matches,
                 &icon_overrides,
-                &bonus_texts,
+                &[],
                 hex_data,
                 hero_build,
                 owned_item_ids,
@@ -815,103 +661,149 @@ pub fn run_native_augment_ocr_ex(
     )
 }
 
-/// raw-crop retry and v4 fallback whenever any single card returns empty or low confidence.
-fn recognize_title_rects(
-    rects: &[ScreenRect],
-    adaptive_crop: bool,
-) -> Result<(Vec<String>, &'static str), String> {
-    let (raw_imgs, _) = capture_bgra_rects_batched_with_sig(rects)?;
-    recognize_captured_title_imgs(&raw_imgs, adaptive_crop, true)
-}
+type TitleBatch = Vec<(String, f32)>;
 
-fn recognize_captured_title_imgs(
-    raw_imgs: &[BgraImage],
-    adaptive_crop: bool,
-    allow_secondary: bool,
-) -> Result<(Vec<String>, &'static str), String> {
-    let _prio_guard = BgThreadPriorityGuard::enter();
-
-    let (prepared, found_bands): (Vec<BgraImage>, Vec<bool>) = if adaptive_crop {
-        raw_imgs
-            .iter()
-            .map(extract_adaptive_title_crop_ex)
-            .unzip()
-    } else {
-        (raw_imgs.to_vec(), vec![false; raw_imgs.len()])
-    };
-
-    recognize_prepared_title_imgs(raw_imgs, &prepared, &found_bands, allow_secondary)
-}
-
-fn recognize_prepared_title_imgs(
-    raw_imgs: &[BgraImage],
-    prepared: &[BgraImage],
-    found_bands: &[bool],
-    allow_secondary: bool,
-) -> Result<(Vec<String>, &'static str), String> {
-    let _prio_guard = BgThreadPriorityGuard::enter();
-
-    let Some(engine) = paddle::global_engine() else {
+fn title_engine() -> Result<std::sync::Arc<paddle::DualPaddleEngine>, String> {
+    paddle::global_engine().ok_or_else(|| {
         let st = paddle::status_snapshot(0);
         if st.downloading {
-            return Err("PaddleOCR 模型正在初始化，请稍候…".to_string());
+            return "PaddleOCR 模型正在初始化，请稍候…".to_string();
         }
-        return Err(
-            st.last_error
-                .map(|e| format!("PaddleOCR 未就绪（{e}）"))
-                .unwrap_or_else(|| "PaddleOCR 引擎尚未就绪，请在设置页点击「重新体检」重试".to_string()),
-        );
-    };
-
-    let batch = engine.recognize_primary_batch(prepared, paddle::REC_TITLE_MAX_W);
-    let mut texts = Vec::with_capacity(batch.len());
-    for (i, (mut txt, mut conf)) in batch.into_iter().enumerate() {
-        // Only retry on raw_imgs[i] when adaptive_crop actually cropped a sub-band;
-        // if no bright title band existed, prepared[i] is already the full-height crop.
-        if found_bands.get(i).copied().unwrap_or(false) && (txt.is_empty() || conf < 0.72) {
-            if let Ok((retry_txt, retry_conf)) =
-                engine.recognize_primary_single(&raw_imgs[i], paddle::REC_TITLE_MAX_W)
-            {
-                if !retry_txt.is_empty() && (txt.is_empty() || retry_conf > conf) {
-                    txt = retry_txt;
-                    conf = retry_conf;
-                }
-            }
-        }
-        // Secondary v4 cross-check when primary returned empty or weak confidence (e.g. ChampSelect cards)
-        if allow_secondary && (txt.is_empty() || conf < 0.72) && engine.secondary().is_some() {
-            if let Some((v4_txt, v4_conf)) =
-                engine.recognize_secondary_single(&prepared[i], paddle::REC_TITLE_MAX_W)
-            {
-                if !v4_txt.is_empty() && (txt.is_empty() || v4_conf > conf + 0.05) {
-                    txt = v4_txt;
-                    conf = v4_conf;
-                }
-            }
-            if found_bands.get(i).copied().unwrap_or(false) && (txt.is_empty() || conf < 0.72) {
-                if let Some((v4_txt, v4_conf)) =
-                    engine.recognize_secondary_single(&raw_imgs[i], paddle::REC_TITLE_MAX_W)
-                {
-                    if !v4_txt.is_empty() && (txt.is_empty() || v4_conf > conf + 0.05) {
-                        txt = v4_txt;
-                    }
-                }
-            }
-        }
-        texts.push(txt);
-    }
-    Ok((texts, engine.source_label()))
+        st.last_error
+            .map(|e| format!("PaddleOCR 未就绪（{e}）"))
+            .unwrap_or_else(|| "PaddleOCR 引擎尚未就绪，请在设置页点击「重新体检」重试".to_string())
+    })
 }
 
-/// Multi-line bonus body text recognizer powered purely by PaddleOCR:
-/// Splits each card's dark body box into bright/colored text lines via horizontal brightness
-/// projection and runs ONE batched ONNX Runtime inference across all lines.
-fn recognize_bonus_rects_paddle(rects: &[ScreenRect]) -> Result<Vec<String>, String> {
-    let _prio_guard = BgThreadPriorityGuard::enter();
-    let Some(engine) = paddle::global_engine() else {
-        return Ok(vec![String::new(); rects.len()]);
+/// Each pass retries only the remaining weak slots. Preserve the slot order when scattering
+/// sparse results and keep the previous text if the retry is less certain.
+fn retry_weak_titles(
+    results: &mut [(String, f32)],
+    raw: &[BgraImage],
+    prepared: &[BgraImage],
+    found: &[bool],
+    has_secondary: bool,
+    mut infer: impl FnMut(&[BgraImage], bool) -> Result<TitleBatch, String>,
+) -> Result<(), String> {
+    for (secondary, use_raw) in [(false, true), (true, false), (true, true)] {
+        if secondary && !has_secondary {
+            break;
+        }
+        let slots: Vec<_> = results.iter().enumerate()
+            .filter(|(i, (txt, conf))| (!use_raw || found[*i]) && (txt.is_empty() || *conf < 0.72))
+            .map(|(i, _)| i)
+            .collect();
+        if slots.is_empty() {
+            continue;
+        }
+        let source = if use_raw { raw } else { prepared };
+        let crops: Vec<_> = slots.iter().map(|&i| source[i].clone()).collect();
+        let batch = infer(&crops, secondary)?;
+        if batch.len() != slots.len() {
+            return Err("PaddleOCR 重试结果数量异常".into());
+        }
+        let margin = if secondary { 0.05 } else { 0.0 };
+        for (i, (txt, conf)) in slots.into_iter().zip(batch) {
+            if !txt.is_empty() && (results[i].0.is_empty() || conf > results[i].1 + margin) {
+                results[i] = (txt, conf);
+            }
+        }
+    }
+    Ok(())
+}
+
+// The two layouts are offset by half a card. Their outer edges overlap, but a centered
+// title occupies the middle half only in its own layout. This orders probes, never rejects one.
+fn centered_title_count(crops: &[BgraImage]) -> usize {
+    crops.iter().filter(|img| {
+        let (w, h) = (img.width, img.height);
+        if w < 4 || h < 4 || img.data.len() < w * h * 4 {
+            return false;
+        }
+        let mut rows = 0;
+        for y in h / 6..h * 5 / 6 {
+            let center = &img.data[(y * w + w / 4) * 4..(y * w + w * 3 / 4) * 4];
+            let bright = center.as_chunks::<4>().0.iter().filter(|p| {
+                let min = p[0].min(p[1]).min(p[2]);
+                min >= 150 && p[0].max(p[1]).max(p[2]) - min <= 68
+            }).count();
+            if bright >= 3 && bright < w / 3 {
+                rows += 1;
+            }
+        }
+        rows >= (h / 8).max(3)
+    }).count()
+}
+
+fn champion_ids(batch: &[(String, f32)], catalog: &DDragonCatalog) -> Vec<i64> {
+    let mut seen = std::collections::HashSet::new();
+    batch.iter().map(|(text, _)| {
+        match_champion_from_text(text, catalog)
+            .map(|(id, _)| id)
+            .filter(|id| seen.insert(*id))
+            .unwrap_or(0)
+    }).collect()
+}
+
+/// Pure crop-to-IDs entry point shared by live capture and offline screenshot replay.
+/// An empty two-card slice requests the existing three-card repair / expansion probe.
+pub(super) fn recognize_champion_layouts(
+    two: &[BgraImage],
+    three: &[BgraImage],
+    catalog: &DDragonCatalog,
+    has_secondary: bool,
+    mut infer: impl FnMut(&[BgraImage], bool) -> Result<TitleBatch, String>,
+) -> Result<Vec<i64>, String> {
+    let layouts = if two.is_empty() || centered_title_count(three) > centered_title_count(two) {
+        [three, two]
+    } else {
+        [two, three]
     };
-    let (imgs, _) = capture_bgra_rects_batched_with_sig(rects)?;
+    let min_valid = if two.is_empty() { 1 } else { 2 };
+    let mut probes = Vec::new();
+    for raw in layouts.into_iter().filter(|imgs| !imgs.is_empty()) {
+        let (prepared, found): (Vec<_>, Vec<_>) = raw.iter().map(extract_adaptive_title_crop_ex).unzip();
+        let mut batch = infer(&prepared, false)?;
+        if batch.len() != raw.len() {
+            return Err("PaddleOCR 标题结果数量异常".into());
+        }
+        let ids = champion_ids(&batch, catalog);
+        let hits = ids.iter().filter(|&&id| id > 0).count();
+        if hits == raw.len() && batch.iter().all(|(_, conf)| *conf >= 0.72) {
+            return Ok(ids);
+        }
+        if hits < min_valid {
+            probes.push((hits, raw, prepared, found, batch));
+            continue;
+        }
+        // Weak fragments can match a hero before a clearer retry disproves the match.
+        // Only commit to this layout if it still meets the threshold after retrying.
+        retry_weak_titles(&mut batch, raw, &prepared, &found, has_secondary, &mut infer)?;
+        let ids = champion_ids(&batch, catalog);
+        if ids.iter().filter(|&&id| id > 0).count() >= min_valid {
+            return Ok(ids);
+        }
+    }
+    // Never retry a speculative layout slot by slot. If both primary passes are weak, start
+    // with the layout that matched more names, breaking ties by centered-title evidence.
+    probes.sort_by_key(|probe| std::cmp::Reverse(probe.0));
+    for (_, raw, prepared, found, mut batch) in probes {
+        retry_weak_titles(&mut batch, raw, &prepared, &found, has_secondary, &mut infer)?;
+        let ids = champion_ids(&batch, catalog);
+        if ids.iter().filter(|&&id| id > 0).count() >= min_valid {
+            return Ok(ids);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Recognize only the verified, uncached card bodies for this watcher frame.
+pub(super) fn recognize_bonus_rects_paddle(
+    imgs: &[BgraImage],
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<String>, String> {
+    let _prio_guard = BgThreadPriorityGuard::enter();
+    let engine = paddle::global_engine().ok_or("PaddleOCR 引擎未就绪")?;
     let mut all_lines: Vec<BgraImage> = Vec::new();
     let mut line_owners: Vec<usize> = Vec::new();
     for (slot_idx, img) in imgs.iter().enumerate() {
@@ -945,7 +837,7 @@ fn recognize_bonus_rects_paddle(rects: &[ScreenRect]) -> Result<Vec<String>, Str
         if !short_imgs.is_empty() {
             for (pos, res) in short_pos
                 .into_iter()
-                .zip(engine.recognize_primary_batch(&short_imgs, 256))
+                .zip(engine.recognize_bonus_batch(&short_imgs, 256, cancelled)?)
             {
                 recognized[pos] = res;
             }
@@ -953,7 +845,7 @@ fn recognize_bonus_rects_paddle(rects: &[ScreenRect]) -> Result<Vec<String>, Str
         if !long_imgs.is_empty() {
             for (pos, res) in long_pos
                 .into_iter()
-                .zip(engine.recognize_primary_batch(&long_imgs, paddle::REC_BONUS_MAX_W))
+                .zip(engine.recognize_bonus_batch(&long_imgs, paddle::REC_BONUS_MAX_W, cancelled)?)
             {
                 recognized[pos] = res;
             }
@@ -966,4 +858,104 @@ fn recognize_bonus_rects_paddle(rects: &[ScreenRect]) -> Result<Vec<String>, Str
         }
     }
     Ok(slot_lines.into_iter().map(|lines| lines.join("\n")).collect())
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+    use crate::sources::ddragon::ChampionMeta;
+
+    fn crop(centered: bool) -> BgraImage {
+        let mut img = BgraImage { width: 80, height: 24, data: vec![0; 80 * 24 * 4] };
+        let x = if centered { 34 } else { 2 };
+        for y in 6..18 {
+            img.data[(80 * y + x) * 4..(80 * y + x + 12) * 4].fill(240);
+        }
+        img
+    }
+
+    #[test]
+    fn visual_evidence_reaches_final_slot_even_when_text_was_exact() {
+        let cat = [(1322, "罪恶快感"), (3004, "罪恶快感！"), (1, "会心防御")]
+            .into_iter()
+            .map(|(id, name)| (id, AugmentCatalogItem {
+                id, name: name.into(), name_en: String::new(), level: String::new(),
+                level_zh: String::new(), tooltip: String::new(),
+                icon_url: String::new(), small_icon_url: String::new(),
+            }))
+            .collect();
+        let ranked = match_augment_texts(&["罪恶快感".into(), "会心防御".into()], &cat);
+        let icons = [Some((3004, 0.91)), Some((1322, 0.99))];
+        let text = text_matches_for_merge(&ranked, &icons);
+        let slots = merge_text_and_icon_matches(&text, &icons, &cat, 2);
+        assert_eq!(slots[0].unwrap().0.id, 3004);
+        assert_eq!(slots[1].unwrap().0.id, 1);
+    }
+
+    #[test]
+    fn first_pass_only_runs_the_layout_with_centered_titles() {
+        let mut dd = DDragonCatalog::default();
+        for (id, title) in [(1, "酒桶"), (2, "光辉女郎"), (3, "炼金术士")] {
+            dd.champions.insert(id, ChampionMeta {
+                id, title: title.into(), name: String::new(), key: String::new(),
+                icon_url: String::new(), tags: vec![], attack_rating: 0, magic_rating: 0,
+            });
+        }
+        for count in [2, 3] {
+            let mut calls = Vec::new();
+            let ids = recognize_champion_layouts(
+                &vec![crop(count == 2); 2], &vec![crop(count == 3); 3], &dd, true,
+                |imgs, secondary| {
+                    calls.push((imgs.len(), secondary));
+                    Ok(["酒桶", "光辉女郎", "炼金术士"].iter().take(imgs.len()).map(|&t| (t.into(), 0.99)).collect())
+                },
+            ).unwrap();
+            assert_eq!(ids, &([1, 2, 3])[..count]);
+            assert_eq!(calls, [(count, false)]);
+        }
+    }
+
+    #[test]
+    fn failed_two_card_retry_still_probes_three_card_titles() {
+        let mut dd = DDragonCatalog::default();
+        for (id, title) in [(1, "酒桶"), (2, "光辉女郎"), (3, "炼金术士"), (4, "远古巫灵"), (5, "无极剑圣")] {
+            dd.champions.insert(id, ChampionMeta { id, title: title.into(), ..Default::default() });
+        }
+        let mut calls = Vec::new();
+        let ids = recognize_champion_layouts(
+            &[crop(true), crop(true)],
+            &[crop(true), crop(true), crop(false)],
+            &dd,
+            true,
+            |imgs, secondary| {
+                calls.push((imgs.len(), secondary));
+                Ok(match (calls.len(), imgs.len()) {
+                    (1, 2) => vec![("远古".into(), 0.54), ("剑圣".into(), 0.49)],
+                    (_, 2) => vec![("无关".into(), 0.98), ("无关".into(), 0.94)],
+                    (_, 3) => vec![("酒桶".into(), 0.99), ("光辉女郎".into(), 0.99), ("炼金术士".into(), 0.99)],
+                    _ => panic!("unexpected calls: {calls:?}"),
+                })
+            },
+        ).unwrap();
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(calls, [(2, false), (2, false), (3, false)]);
+    }
+
+    #[test]
+    fn retries_are_batched_scattered_and_fallible() {
+        let raw = vec![crop(true); 3];
+        let mut results = vec![(String::new(), 0.0), ("留".into(), 0.97), ("错".into(), 0.33)];
+        let mut calls = Vec::new();
+        retry_weak_titles(&mut results, &raw, &raw, &[true; 3], true, |imgs, secondary| {
+            calls.push((imgs.len(), secondary));
+            Ok(if secondary { vec![("丙".into(), 0.89)] } else { vec![("甲".into(), 0.98), ("乙".into(), 0.54)] })
+        }).unwrap();
+        assert_eq!(calls, [(2, false), (1, true)]);
+        assert_eq!(results, [("甲".into(), 0.98), ("留".into(), 0.97), ("丙".into(), 0.89)]);
+        results[0] = (String::new(), 0.0);
+        for cropped in [true, false] {
+            assert!(retry_weak_titles(&mut results, &raw, &raw, &[cropped; 3], true,
+                |_, _| Err("injected inference failure".into())).is_err());
+        }
+    }
 }

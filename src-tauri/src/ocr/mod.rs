@@ -10,6 +10,9 @@
 
 pub mod bonus;
 mod capture;
+mod deferred;
+pub(crate) use deferred::BonusReader;
+pub(crate) use scoring::resolve_ocr_slots_with_prematched;
 pub mod dxgi_capture;
 mod geometry;
 pub mod icon_match;
@@ -35,7 +38,7 @@ pub use matcher::{
 };
 pub use pipeline::{
     merge_champ_select_cards, run_champ_select_cards_ocr_with_fp, run_native_augment_ocr_ex,
-    BonusOcrCache, EmptyFrameMode,
+    EmptyFrameMode,
 };
 #[cfg(test)]
 pub use preprocess::extract_adaptive_title_crop;

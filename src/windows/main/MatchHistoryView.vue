@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onUnmounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
-import { useMatchesStore } from "@/stores/matches";
+import { matchKey, useMatchesStore } from "@/stores/matches";
 import MatchRowCard from "@/components/MatchRowCard.vue";
 import DuoChemistryPanel from "@/components/DuoChemistryPanel.vue";
 
@@ -117,6 +117,21 @@ const hasDiagnosticContent = computed(() => {
 
 const MMR_ARC_LENGTH = Math.PI * 72;
 
+const lobbyDetails = computed(() => {
+  const m = overview.value?.haidouMmr;
+  if (!m) return "请先同步海斗战绩";
+  const date = (ts: number) => new Date(ts).toLocaleDateString("zh-CN");
+  return [
+    "近 20 场有效海斗的对手段位估计，非官方匹配分",
+    `覆盖 ${m.coveredGames}/${m.validKiwiGames} 场 · ${m.rankedAnchors}/${m.totalOpponents} 名不同对手（${m.coveragePct}%）`,
+    `现季单双排 ${m.soloAnchors} 人 · 灵活排位 ${m.flexAnchors} 人 · 往季 ${m.prevSeasonAnchors} 人`,
+    m.available && `中间 50% 的对手分值为 ${m.lowerQuartile}–${m.upperQuartile}`,
+    m.oldestRankMs && m.newestRankMs && `段位采集于 ${date(m.oldestRankMs)} 至 ${date(m.newestRankMs)}`,
+    m.partyGamePct > 0 && `有高频队友的场次占 ${m.partyGamePct}%（近 60 场同队至少 3 次）`,
+    m.reason,
+  ].filter(Boolean).join("\n");
+});
+
 const mmrGauge = computed(() => {
   const mmr = overview.value?.haidouMmr;
   if (!mmr?.available || typeof mmr.estimatedScore !== "number" || !Number.isFinite(mmr.estimatedScore)) {
@@ -125,25 +140,25 @@ const mmrGauge = computed(() => {
       dashArray: `0 ${MMR_ARC_LENGTH.toFixed(1)}`,
       knobX: 18,
       knobY: 90,
-      confidenceLabel: "非官方",
-      confidenceCls: "border-[#9a7b42]/35 bg-[#191613] text-[#a99e8e]",
+      qualityLabel: "待补齐",
+      qualityCls: "border-[#9a7b42]/35 bg-[#191613] text-[#a99e8e]",
     };
   }
-  // 与后端 src-tauri/src/lcu/matches.rs numeric_to_tier_label 真实量程 [400, 3800] 同源
-  const progress = Math.min(0.96, Math.max(0.06, (mmr.estimatedScore - 400) / 3400));
+  // 与后端 src-tauri/src/lcu/matches.rs numeric_to_tier_label 真实量程 [400, 4100] 同源
+  const progress = Math.min(0.96, Math.max(0.06, (mmr.estimatedScore - 400) / 3700));
   const filled = progress * MMR_ARC_LENGTH;
   const angle = Math.PI * (1 - progress);
   const knobX = 90 + 72 * Math.cos(angle);
   const knobY = 90 - 72 * Math.sin(angle);
 
-  let confidenceLabel = "低置信";
-  let confidenceCls = "border-[#fdba74]/45 bg-[#fdba74]/12 text-[#fdba74]";
-  if (mmr.confidenceLevel === "high") {
-    confidenceLabel = "高置信";
-    confidenceCls = "border-[#52e0a8]/45 bg-[#52e0a8]/12 text-[#52e0a8]";
-  } else if (mmr.confidenceLevel === "medium") {
-    confidenceLabel = "中置信";
-    confidenceCls = "border-[#7aa2f7]/45 bg-[#7aa2f7]/12 text-[#93c5fd]";
+  let qualityLabel = "样本有限";
+  let qualityCls = "border-[#fdba74]/45 bg-[#fdba74]/12 text-[#fdba74]";
+  if (mmr.sampleQuality === "high") {
+    qualityLabel = "样本充足";
+    qualityCls = "border-[#52e0a8]/45 bg-[#52e0a8]/12 text-[#52e0a8]";
+  } else if (mmr.sampleQuality === "medium") {
+    qualityLabel = "样本一般";
+    qualityCls = "border-[#7aa2f7]/45 bg-[#7aa2f7]/12 text-[#93c5fd]";
   }
 
   return {
@@ -151,8 +166,8 @@ const mmrGauge = computed(() => {
     dashArray: `${filled.toFixed(1)} ${MMR_ARC_LENGTH.toFixed(1)}`,
     knobX: Number(knobX.toFixed(1)),
     knobY: Number(knobY.toFixed(1)),
-    confidenceLabel,
-    confidenceCls,
+    qualityLabel,
+    qualityCls,
   };
 });
 
@@ -167,7 +182,7 @@ function rankWinRate(q: QueueRankBrief | null | undefined): string {
   return Math.round((q.wins / (q.wins + q.losses)) * 100) + "%";
 }
 
-function toggleExpand(gameId: number) {
+function toggleExpand(gameId: string) {
   matchesStore.setExpandedGame(uiState.value.expandedGameId === gameId ? null : gameId);
 }
 
@@ -381,11 +396,7 @@ onUnmounted(() => {
           <!-- Semi-Circular Gilded Arc Gauge (Haidou MMR) -->
           <div
             class="flex w-full shrink-0 flex-col items-center sm:w-[154px]"
-            :title="
-              overview?.haidouMmr?.available
-                ? '近' + overview.haidouMmr.validKiwiGames + '局 · ' + overview.haidouMmr.rankedAnchors + '锚点' + (overview.haidouMmr.prevSeasonAnchors ? '(含' + overview.haidouMmr.prevSeasonAnchors + '往季)' : '') + ((overview.haidouMmr.partyGamePct ?? 0) >= 40 ? ' · 组排' + Math.round(overview.haidouMmr.partyGamePct ?? 0) + '%' : '') + (overview.haidouMmr.reason ? '\n' + overview.haidouMmr.reason : '')
-                : (overview?.haidouMmr?.reason || '需同步海克斯大乱斗对局后反推')
-            "
+            :title="lobbyDetails"
           >
             <div class="relative flex h-[92px] w-[154px] flex-col items-center justify-end">
               <svg viewBox="0 0 180 105" class="h-[90px] w-[154px] overflow-visible">
@@ -436,17 +447,11 @@ onUnmounted(() => {
               </svg>
 
               <div class="pointer-events-none absolute inset-0 flex flex-col items-center justify-end pb-0.5">
-                <span class="text-[10px] font-medium tracking-wider text-[#d8b46a]">预估海斗隐藏分</span>
+                <span class="text-[10px] font-medium tracking-wider text-[#d8b46a]">海斗环境分 · 非官方</span>
                 <div class="mt-0.5 flex items-baseline gap-1">
                   <template v-if="mmrGauge.available && overview?.haidouMmr">
                     <span class="font-display num text-[25px] leading-none font-bold text-[#f5efe6]">
                       {{ overview.haidouMmr.estimatedScore }}
-                    </span>
-                    <span
-                      v-if="overview.haidouMmr.confidenceHalfWidth != null"
-                      class="font-tech text-[11px] font-semibold text-[#d8b46a]"
-                    >
-                      ±{{ overview.haidouMmr.confidenceHalfWidth }}
                     </span>
                   </template>
                   <span v-else class="font-display text-[22px] leading-none font-bold text-[#a99e8e]">—</span>
@@ -454,7 +459,7 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <!-- MMR Tier Capsule + Confidence + Sample Details -->
+            <!-- Lobby Tier + Sample Quality + Sample Details -->
             <div class="mt-1 flex flex-wrap items-center justify-center gap-1 text-[10px]">
               <span
                 v-if="mmrGauge.available && overview?.haidouMmr?.tierLabel"
@@ -466,20 +471,20 @@ onUnmounted(() => {
                 v-else-if="!mmrGauge.available"
                 class="whitespace-nowrap border border-dashed border-[#9a7b42]/45 bg-[#191613] px-1.5 py-0.5 font-semibold text-[#a99e8e]"
               >
-                锚点不足
+                样本不足
               </span>
               <span
                 class="whitespace-nowrap border px-1.5 py-0.5 font-semibold"
-                :class="mmrGauge.confidenceCls"
+                :class="mmrGauge.qualityCls"
               >
-                {{ mmrGauge.confidenceLabel }}
+                {{ mmrGauge.qualityLabel }}
               </span>
             </div>
             <div class="num mt-1 max-w-[154px] truncate text-center text-[10px] text-[#a99e8e]">
-              <template v-if="mmrGauge.available && overview?.haidouMmr">
-                近{{ overview.haidouMmr.validKiwiGames }}局 · {{ overview.haidouMmr.rankedAnchors }}锚点<template v-if="overview.haidouMmr.prevSeasonAnchors">(含{{ overview.haidouMmr.prevSeasonAnchors }}往季)</template><template v-if="(overview.haidouMmr.partyGamePct ?? 0) >= 40"> · 组排{{ Math.round(overview.haidouMmr.partyGamePct ?? 0) }}%</template>
+              <template v-if="overview?.haidouMmr">
+                覆盖 {{ overview.haidouMmr.coveredGames }}/{{ overview.haidouMmr.validKiwiGames }} 局 · {{ overview.haidouMmr.rankedAnchors }} 名对手
               </template>
-              <template v-else>{{ overview?.haidouMmr?.reason || "锚点不足 · 暂无海斗样本" }}</template>
+              <template v-else>暂无海斗样本</template>
             </div>
           </div>
 
@@ -507,17 +512,6 @@ onUnmounted(() => {
               </div>
 
               <div class="font-tech flex flex-wrap items-center gap-1.5 text-[10px]">
-                <span
-                  v-if="mmrGauge.available && overview?.haidouMmr?.performanceDelta && overview.haidouMmr.performanceDelta !== 0"
-                  class="whitespace-nowrap border px-1.5 py-0.5 font-semibold"
-                  :class="
-                    overview.haidouMmr.performanceDelta > 0
-                      ? 'border-[#d8b46a]/45 bg-[#d8b46a]/15 text-[#f0d9a0]'
-                      : 'border-[#d9778a]/45 bg-[#d9778a]/15 text-[#fda4af]'
-                  "
-                >
-                  {{ overview.haidouMmr.performanceDelta > 0 ? "+" : "" }}{{ overview.haidouMmr.performanceDelta }} 表现修正
-                </span>
                 <span v-if="stats && stats.sampleGames > 0" class="whitespace-nowrap text-[#a99e8e]">
                   有效 {{ stats.sampleGames }} 局
                 </span>
@@ -950,11 +944,11 @@ onUnmounted(() => {
           <div class="flex flex-col gap-2">
             <MatchRowCard
               v-for="m in pagedMatches"
-              :key="m.gameId"
+              :key="matchKey(m)"
               :match="m"
               :active-puuid="overview.puuid"
-              :expanded="uiState.expandedGameId === m.gameId"
-              @toggle="toggleExpand"
+              :expanded="uiState.expandedGameId === matchKey(m)"
+              @toggle="toggleExpand(matchKey(m))"
             />
           </div>
 

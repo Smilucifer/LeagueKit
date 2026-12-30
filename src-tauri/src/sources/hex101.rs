@@ -21,7 +21,7 @@ const UA_CHROME: &str =
 const TTL_CATALOG_MS: u64 = 6 * 3600 * 1000;
 const TTL_RANK_MS: u64 = 3600 * 1000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AugmentCatalogItem {
     pub id: u32,
@@ -34,7 +34,7 @@ pub struct AugmentCatalogItem {
     pub small_icon_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HexAugmentRankRow {
     pub augment_id: u32,
@@ -57,7 +57,7 @@ pub struct HexAugmentRankRow {
     pub covered_hero_count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HexSynergyPartner {
     pub champion_id: i64,
@@ -66,7 +66,7 @@ pub struct HexSynergyPartner {
     pub rank: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HexHeroRankRow {
     pub champion_id: i64,
