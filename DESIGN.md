@@ -394,9 +394,9 @@ motion:
 
 ### 4. 切角战绩卡与展开详情
 - 胜局卡底 `{colors.surface-charcoal}` 配左 `4px` `{colors.victory}` 竖条；败局卡底 `{colors.surface-defeat}` 配左 `4px` `{colors.defeat}` 竖条。
-- 收起时显示胜负、英雄、时长、KDA、参团、装备、技能、海克斯强化、伤害与承伤条、一个高光标签和单局评分。英雄名 `16px`，KDA `18px`，评分 `23px`，次要信息至少 `12px`。
+- 收起时显示胜负、英雄、时长、KDA、参团、装备、技能、海克斯强化（悬停瞬时暗曜浮层查看全名与说明）、伤害与承伤条、`MVP` / `SVP` 荣誉槽（非荣誉局留白）和单局评分。英雄名 `16px`，KDA `18px`，评分 `23px`，次要信息至少 `12px`。
 - 装备和饰品同排展示，技能与至多六个强化在下一排。详情超过四个时使用三列两行，其他列保持对齐。点击整行或按 Enter、空格切换详情，并同步 `aria-expanded`。
-- 展开后显示强化全名、其他高光和复盘。总览按队展示十人，突出本人，点击玩家名可查战绩。其余标签为详尽表格、事件、构建和时间线。
+- 展开后复盘上方仅展示非 `MVP`/`SVP` 的本局高光勋章（五杀采用实心鎏金星标高光，无高光时自动折叠）与 10 秒复盘。总览按队展示十人，突出本人，点击玩家名可查战绩。其余标签为详尽表格、事件、构建和时间线。
 - **单局评分与荣誉**：评分用 `typography.display-score-card`；`MVP` 实心 `{colors.primary}` 底配 `{colors.bg-obsidian}` 字，`SVP` 实心 `{colors.prismatic}` 底配 `{colors.bg-obsidian}` 字。
 
 ### 5. 右侧贯通诊断面板与五档梯队徽标（`diagnostic-panel`, `diagnostic-row`, `squad-card`, `badge-tier-*`）

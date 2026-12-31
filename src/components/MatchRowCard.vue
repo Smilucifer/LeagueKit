@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { ownedAugments } from "@/lib/augmentLoadout";
-import { computed } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import { useMatchesStore } from "@/stores/matches";
 import { computeSingleMatchPills } from "@/lib/matchTags";
 import {
   augmentBorderClass,
-  augmentTooltip,
   formatSingleScore,
   isKiwiQueue,
   singleMatchScoreColor,
@@ -34,7 +33,61 @@ const spellIcons = computed(() => [props.match.me.spell1Id, props.match.me.spell
 const myTeam = computed(() =>
   props.match.participants.filter((p) => p.teamId === props.match.me.teamId)
 );
-const pills = computed(() => computeSingleMatchPills(props.match, props.match.me, 5));
+const allPills = computed(() => computeSingleMatchPills(props.match, props.match.me, 6));
+const mvpPill = computed(() => allPills.value.find((p) => p.key === "mvp" || p.key === "svp") ?? null);
+const detailPills = computed(() =>
+  allPills.value.filter((p) => p.key !== "mvp" && p.key !== "svp").slice(0, 5)
+);
+
+interface HoveredAugmentTip {
+  augId: number;
+  left: number;
+  top: number;
+  placeBelow: boolean;
+}
+
+const hoveredAugTip = ref<HoveredAugmentTip | null>(null);
+const hoveredAugMeta = computed(() =>
+  hoveredAugTip.value ? matchesStore.augmentMeta(hoveredAugTip.value.augId) : null
+);
+
+function hideAugTip(augId?: number) {
+  if (!hoveredAugTip.value) return;
+  if (typeof augId === "number" && hoveredAugTip.value.augId !== augId) return;
+  hoveredAugTip.value = null;
+  if (typeof window !== "undefined") {
+    window.removeEventListener("scroll", onAugTipDismiss, true);
+    window.removeEventListener("blur", onAugTipDismiss);
+  }
+}
+
+function onAugTipDismiss() {
+  hideAugTip();
+}
+
+function showAugTip(augId: number, event: MouseEvent | FocusEvent) {
+  const el = event.currentTarget as HTMLElement | null;
+  if (!el || typeof window === "undefined") return;
+  const wasHidden = hoveredAugTip.value === null;
+  const rect = el.getBoundingClientRect();
+  const halfTooltipWidth = 148;
+  const centerX = rect.left + rect.width / 2;
+  const maxLeft = Math.max(halfTooltipWidth, window.innerWidth - halfTooltipWidth);
+  const clampedLeft = Math.min(Math.max(centerX, halfTooltipWidth), maxLeft);
+  const placeBelow = rect.top < 110;
+  hoveredAugTip.value = {
+    augId,
+    left: clampedLeft,
+    top: placeBelow ? rect.bottom + 8 : rect.top - 8,
+    placeBelow,
+  };
+  if (wasHidden) {
+    window.addEventListener("scroll", onAugTipDismiss, { capture: true, passive: true });
+    window.addEventListener("blur", onAugTipDismiss);
+  }
+}
+
+onBeforeUnmount(() => hideAugTip());
 
 function safeNonNeg(v: number): number {
   return Number.isFinite(v) ? Math.max(0, v) : 0;
@@ -104,8 +157,20 @@ function augBorder(augId: number): string {
   return augmentBorderClass(matchesStore.augmentMeta(augId));
 }
 
-function augTitle(augId: number): string {
-  return augmentTooltip(augId, matchesStore.augmentMeta(augId));
+function augTipBorderCls(augId: number): string {
+  const meta = matchesStore.augmentMeta(augId);
+  if (!meta) return "border-[#9a7b42]/50";
+  if (meta.level === "kPrismatic") return "border-[#c084fc]/85";
+  if (meta.level === "kGold") return "border-[#d8b46a]/85";
+  return "border-[#a99e8e]/70";
+}
+
+function augTipTitleCls(augId: number): string {
+  const meta = matchesStore.augmentMeta(augId);
+  if (!meta) return "text-[#f5efe6]";
+  if (meta.level === "kPrismatic") return "text-[#e9d5ff]";
+  if (meta.level === "kGold") return "text-[#f0d9a0]";
+  return "text-[#f5efe6]";
 }
 
 function augShortName(augId: number): string {
@@ -270,7 +335,9 @@ function hideBrokenImage(event: Event) {
                 :key="id"
                 class="gear-slot relative grid shrink-0 place-items-center overflow-hidden rounded-full border bg-[#1e1926]"
                 :class="[augBorder(id), augRarityTextCls(id)]"
-                :title="augTitle(id)"
+                :aria-label="augShortName(id)"
+                @mouseenter="showAugTip(id, $event)"
+                @mouseleave="hideAugTip(id)"
               >
                 {{ augShortName(id).slice(0, 1) }}
                 <img
@@ -326,11 +393,11 @@ function hideBrokenImage(event: Event) {
         </div>
         <div class="highlight flex min-w-0 justify-center">
           <span
-            v-if="pills[0]"
+            v-if="mvpPill"
             class="truncate px-1.5 py-0.5 font-bold"
-            :class="pills[0].cls"
-            :title="pills[0].title"
-          >{{ pills[0].label }}</span>
+            :class="mvpPill.cls"
+            :title="mvpPill.title"
+          >{{ mvpPill.label }}</span>
         </div>
 
         <div
@@ -365,20 +432,11 @@ function hideBrokenImage(event: Event) {
       </div>
       <div v-if="expanded" class="border-t border-[#9a7b42]/25 bg-[#0e0c0a]/85 text-[13px]">
         <div
-          v-if="(isKiwi && augments.length) || pills.length > 1"
+          v-if="detailPills.length"
           class="flex flex-wrap items-center gap-2 px-4 pt-2 text-[13px]"
         >
-          <template v-if="isKiwi">
-            <span
-              v-for="id in augments"
-              :key="id"
-              class="border px-1.5 py-0.5"
-              :class="[augBorder(id), augRarityTextCls(id)]"
-              :title="augTitle(id)"
-            >{{ augShortName(id) }}</span>
-          </template>
           <span
-            v-for="pill in pills.slice(1)"
+            v-for="pill in detailPills"
             :key="pill.key"
             class="px-1.5 py-0.5 font-semibold"
             :class="pill.cls"
@@ -397,6 +455,34 @@ function hideBrokenImage(event: Event) {
         <MatchDetailPanel class="mt-2" :match="match" :active-puuid="activePuuid" />
       </div>
     </div>
+    <Teleport to="body">
+      <div
+        v-if="hoveredAugTip"
+        role="tooltip"
+        class="pointer-events-none fixed z-[9999] max-w-[280px] border bg-[#0b0a09] px-2.5 py-1.5 text-[12px] shadow-[0_8px_24px_rgba(0,0,0,0.72)]"
+        :class="augTipBorderCls(hoveredAugTip.augId)"
+        :style="{
+          left: hoveredAugTip.left + 'px',
+          top: hoveredAugTip.top + 'px',
+          transform: hoveredAugTip.placeBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+        }"
+      >
+        <div class="flex items-center gap-1.5 whitespace-nowrap">
+          <span class="font-semibold" :class="augTipTitleCls(hoveredAugTip.augId)">
+            {{ hoveredAugMeta?.name || ('海克斯强化 #' + hoveredAugTip.augId) }}
+          </span>
+          <span v-if="hoveredAugMeta?.levelZh" class="text-[#a99e8e]">
+            {{ hoveredAugMeta.levelZh }}
+          </span>
+        </div>
+        <div
+          v-if="hoveredAugMeta?.tooltip"
+          class="mt-1 whitespace-pre-line leading-relaxed text-[#c2b7a7]"
+        >
+          {{ hoveredAugMeta.tooltip }}
+        </div>
+      </div>
+    </Teleport>
   </article>
 </template>
 
@@ -405,7 +491,7 @@ function hideBrokenImage(event: Event) {
   --slot: clamp(23px, 2.65cqw, 28px);
   display: grid;
   grid-template-columns: minmax(198px, 1.3fr) minmax(122px, 0.85fr) minmax(189px, 1.28fr)
-    minmax(120px, 1fr) minmax(65px, 0.55fr) 68px 15px;
+    minmax(120px, 1fr) 48px 68px 15px;
   gap: clamp(9px, 1.25cqw, 22px);
   align-items: center;
   min-height: 90px;

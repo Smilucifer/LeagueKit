@@ -68,9 +68,21 @@ export function computeSingleMatchPills(
   const triple = Math.max(0, rawTriple - rawQuadra);
   const dbl = Math.max(0, rawDouble - rawTriple);
   if (penta > 0) {
-    pills.push({ key: "penta", label: fmtTimes("五杀", penta), cls: "border border-[#d8b46a]/75 bg-[#d8b46a]/20 text-[#f0d9a0]", title: "本局五杀", priority: 20000 });
+    pills.push({
+      key: "penta",
+      label: "★ " + fmtTimes("五杀", penta),
+      cls: "border border-[#f5e2b0]/85 bg-gradient-to-br from-[#f5e2b0] via-[#d8b46a] to-[#b98934] text-[#0b0a09] font-extrabold tracking-wide shadow-[0_0_10px_rgba(216,180,106,0.38)]",
+      title: "本局五杀",
+      priority: 20000,
+    });
   } else if (quadra > 0) {
-    pills.push({ key: "quadra", label: fmtTimes("四杀", quadra), cls: "border border-[#d8b46a]/75 bg-[#d8b46a]/20 text-[#f0d9a0]", title: "本局四杀", priority: 1300 });
+    pills.push({
+      key: "quadra",
+      label: fmtTimes("四杀", quadra),
+      cls: "border border-[#d8b46a]/85 bg-[#d8b46a]/25 text-[#f0d9a0] font-bold",
+      title: "本局四杀",
+      priority: 1300,
+    });
   } else if (triple > 0) {
     pills.push({ key: "triple", label: fmtTimes("三杀", triple), cls: "border border-[#d9778a]/55 bg-[#d9778a]/15 text-[#fda4af]", title: "本局三杀", priority: 400 + triple * 15 });
   } else if (dbl > 0) {

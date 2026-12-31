@@ -1607,3 +1607,90 @@ test("side hints do not request hotkey status in independent overlays", async (t
   assert.equal(calls, 0);
   assert.equal(state.sideHotkey.value, "");
 });
+
+test("match row card reserves main highlight slot for MVP/SVP and elevates pentakill in details", (t) => {
+  const { setup } = fixture(t);
+  const makeParticipant = (overrides = {}) => ({
+    teamId: 100,
+    championId: 235,
+    champLevel: 18,
+    win: true,
+    kills: 10,
+    deaths: 10,
+    assists: 34,
+    damageToChampions: 30400,
+    damageTaken: 30400,
+    damageToTurrets: 1200,
+    goldEarned: 15000,
+    timeCcingOthers: 68,
+    shieldedOnTeammates: 18000,
+    doubleKills: 0,
+    tripleKills: 0,
+    quadraKills: 0,
+    pentaKills: 0,
+    spell1Id: 4,
+    spell2Id: 6,
+    items: [0, 0, 0, 0, 0, 0, 0],
+    augments: [101, 102, 103, 104],
+    score: { finalScore: 7.2, performanceScore: 7.1, matchGrade: "B", dominantRole: "软辅功能", isMvp: false, isSvp: false },
+    ...overrides,
+  });
+
+  const teammate = makeParticipant({
+    championId: 145,
+    kills: 14,
+    damageToChampions: 42000,
+    damageTaken: 21000,
+    timeCcingOthers: 20,
+    shieldedOnTeammates: 0,
+    score: { finalScore: 8.6, performanceScore: 8.5, matchGrade: "S", dominantRole: "持续输出", isMvp: true, isSvp: false },
+  });
+
+  // 1. Non-MVP/SVP with CC + Shield + Pentakill: main slot stays empty, pentakill leads detail pills
+  const mePenta = makeParticipant({ pentaKills: 1, quadraKills: 1, tripleKills: 1, doubleKills: 1 });
+  const cardNonMvp = setup("@/components/MatchRowCard.vue", {
+    activePuuid: "A",
+    expanded: true,
+    match: {
+      gameId: 1,
+      queueId: 2400,
+      gameDurationSec: 1031,
+      gameCreationMs: Date.now() - 60_000,
+      isRemake: false,
+      me: mePenta,
+      participants: [mePenta, teammate],
+    },
+  });
+  assert.equal(cardNonMvp.mvpPill.value, null);
+  assert.equal(cardNonMvp.detailPills.value[0].key, "penta");
+  assert.equal(cardNonMvp.detailPills.value[0].label, "★ 五杀");
+  assert.match(cardNonMvp.detailPills.value[0].cls, /bg-gradient-to-br/);
+  assert.ok(cardNonMvp.detailPills.value.some((p) => p.key === "cc"));
+  assert.ok(cardNonMvp.detailPills.value.some((p) => p.key === "shield"));
+
+  // 2. MVP with Quadrakill: MVP sits in main slot only and is excluded from detail pills
+  const meMvpQuadra = makeParticipant({
+    quadraKills: 1,
+    tripleKills: 1,
+    doubleKills: 1,
+    score: { finalScore: 8.9, performanceScore: 8.8, matchGrade: "S", dominantRole: "持续输出", isMvp: true, isSvp: false },
+  });
+  const cardMvp = setup("@/components/MatchRowCard.vue", {
+    activePuuid: "A",
+    expanded: true,
+    match: {
+      gameId: 2,
+      queueId: 2400,
+      gameDurationSec: 1031,
+      gameCreationMs: Date.now() - 60_000,
+      isRemake: false,
+      me: meMvpQuadra,
+      participants: [meMvpQuadra, teammate],
+    },
+  });
+  assert.equal(cardMvp.mvpPill.value?.key, "mvp");
+  assert.equal(cardMvp.detailPills.value.some((p) => p.key === "mvp"), false);
+  const quadraPill = cardMvp.detailPills.value.find((p) => p.key === "quadra");
+  assert.ok(quadraPill);
+  assert.notEqual(quadraPill.cls, cardNonMvp.detailPills.value[0].cls);
+});
