@@ -1242,9 +1242,10 @@ fn spawn_augment_ocr_watcher_with_sig(
                         prev_fp: Option<ocr::StripFingerprint>,
                         prev_sig: Option<u64>,
                         allow_skip: bool,
-                        empty_mode: ocr::EmptyFrameMode| {
+                        empty_mode: ocr::EmptyFrameMode,
+                        reuse_hint: Option<ocr::SlotReuseHint>| {
             tokio::task::spawn_blocking(move || {
-                ocr::run_native_augment_ocr_ex(
+                ocr::run_native_augment_ocr_incremental(
                     rect,
                     &ctx.hex_data,
                     hero_id,
@@ -1259,6 +1260,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                     prev_sig,
                     allow_skip,
                     empty_mode,
+                    reuse_hint.as_ref(),
                 )
             })
         };
@@ -1268,11 +1270,12 @@ fn spawn_augment_ocr_watcher_with_sig(
         let mut last_emitted_event: Option<OcrAugmentResultEvent> = None;
         let mut last_strip_fp: Option<ocr::StripFingerprint> = precomputed_fp;
         let mut last_strip_sig: Option<u64> = precomputed_sig;
+        let mut last_confirmed_fp: Option<ocr::StripFingerprint> = precomputed_fp;
         let mut last_scored_build = None;
         let mut scan_idx: usize = 0;
         let mut current_card_count: usize = 3;
         let mut clicks = augment::ClickTracker::default();
-        let mut last_title_read = None;
+        let mut last_full_title_read = None;
         let mut scan_errors = 0u8;
         let mut dismissed_by_tracker = false;
 
@@ -1296,6 +1299,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                 precomputed = None;
                 last_strip_fp = None;
                 last_strip_sig = None;
+                last_confirmed_fp = None;
                 watch_tracker.pause_for_scoreboard(clicks.recent_pick());
                 clicks.pause_input();
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1319,8 +1323,38 @@ fn spawn_augment_ocr_watcher_with_sig(
                 .or_else(|| ctx.hero_build.clone());
             // The raw frame alone controls title reuse. A change in scoring
             // inputs can always be handled from confirmed IDs without OCR.
-            let allow_static_skip = watch_tracker.can_skip_titles()
-                && augment::may_reuse(last_title_read, Instant::now());
+            let may_reuse_titles = augment::may_reuse(last_full_title_read, Instant::now());
+            let allow_static_skip = watch_tracker.can_skip_titles() && may_reuse_titles;
+            let reuse_hint = if watch_tracker.has_seen_modal && may_reuse_titles {
+                last_confirmed_fp.and_then(|prev_fp| {
+                    let prev_ev = last_emitted_event.as_ref()?;
+                    let confirmed_ids = watch_tracker.confirmed_ids();
+                    if prev_ev.slots.len() != confirmed_ids.len()
+                        || usize::from(prev_fp.card_count) != confirmed_ids.len()
+                    {
+                        return None;
+                    }
+                    let confirmed: Vec<Option<(u32, String, f64)>> = confirmed_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, opt_id)| {
+                            let id = (*opt_id)?;
+                            let slot = prev_ev.slots.get(i)?;
+                            (slot.augment_id == Some(id)
+                                && slot.match_confidence.is_finite()
+                                && slot.match_confidence >= 0.85)
+                                .then(|| (id, slot.raw_text.clone(), slot.match_confidence))
+                        })
+                        .collect();
+                    (confirmed.iter().flatten().count() >= 2).then_some(ocr::SlotReuseHint {
+                        prev_fp,
+                        card_count: confirmed.len(),
+                        confirmed,
+                    })
+                })
+            } else {
+                None
+            };
             let empty_mode = if watch_tracker.has_seen_modal {
                 ocr::EmptyFrameMode::FastEmptyMiss
             } else {
@@ -1328,24 +1362,26 @@ fn spawn_augment_ocr_watcher_with_sig(
             };
 
             let used_precomputed = precomputed.is_some();
-            let (maybe_event, next_fp, next_sig) = if let Some(event) = precomputed.take() {
-                (Some(event), precomputed_fp, precomputed_sig)
-            } else {
-                let Ok(frame) = run_once(
-                    Arc::clone(&ctx),
-                    rect,
-                    latest_build.clone(),
-                    last_strip_fp,
-                    last_strip_sig,
-                    allow_static_skip,
-                    empty_mode,
-                )
-                .await
-                else {
-                    break;
+            let (maybe_event, next_fp, next_sig, used_incremental) =
+                if let Some(event) = precomputed.take() {
+                    (Some(event), precomputed_fp, precomputed_sig, false)
+                } else {
+                    let Ok(frame) = run_once(
+                        Arc::clone(&ctx),
+                        rect,
+                        latest_build.clone(),
+                        last_strip_fp,
+                        last_strip_sig,
+                        allow_static_skip,
+                        empty_mode,
+                        reuse_hint,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    frame
                 };
-                frame
-            };
             if state.augments_watch_gen.load(Ordering::SeqCst) != my_gen {
                 return;
             }
@@ -1366,6 +1402,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                 clicks.pause_input();
                 last_strip_fp = None;
                 last_strip_sig = None;
+                last_confirmed_fp = None;
                 continue;
             }
             let masked = watch_tracker.mask_pending_rerolls(&mut event.slots);
@@ -1389,6 +1426,7 @@ fn spawn_augment_ocr_watcher_with_sig(
                 watch_tracker.scan_failed();
                 last_strip_fp = None;
                 last_strip_sig = None;
+                last_confirmed_fp = None;
                 scan_errors += 1;
                 if !watch_tracker.has_seen_modal
                     || scan_errors >= 5
@@ -1411,8 +1449,8 @@ fn spawn_augment_ocr_watcher_with_sig(
                 continue;
             }
             scan_errors = 0;
-            if !static_frame {
-                last_title_read = Some(Instant::now());
+            if visible && !static_frame && !used_incremental {
+                last_full_title_read = Some(Instant::now());
             }
             let clicked_recently = clicks.recent_pick();
             let action = watch_tracker.observe_frame(
@@ -1428,6 +1466,9 @@ fn spawn_augment_ocr_watcher_with_sig(
                 break;
             }
 
+            if visible {
+                last_confirmed_fp = next_fp;
+            }
             if watch_tracker.can_skip_titles() && visible {
                 last_strip_fp = next_fp;
                 last_strip_sig = next_sig;
@@ -1494,11 +1535,12 @@ fn spawn_augment_ocr_watcher_with_sig(
             }
 
             scan_idx += 1;
-            let wait_ms = if watch_tracker.can_skip_titles() {
-                850
-            } else {
-                400
-            };
+            let wait_ms = augment::watcher_wait_ms(
+                watch_tracker.can_skip_titles(),
+                watch_tracker.has_pending_reroll(),
+                visible,
+                clicked_recently,
+            );
             clicks
                 .sleep_sampling_clicks(visible.then_some(&bonus), wait_ms, rect, current_card_count)
                 .await;
@@ -2367,7 +2409,7 @@ pub fn spawn_fsm_loop(
 
             if current_live_phase == GameflowPhase::InProgress {
                 let should_poll_live = last_live_client_poll_at
-                    .map(|t| now.duration_since(t) >= Duration::from_secs(1))
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(500))
                     .unwrap_or(true);
                 if should_poll_live
                     && live_client_inflight
@@ -2549,7 +2591,7 @@ pub fn spawn_fsm_loop(
                                     && !ocr::is_scoreboard_tab_held()
                                 {
                                     let due = last_auto_probe_at
-                                        .map(|t| now.duration_since(t) >= Duration::from_millis(1100))
+                                        .map(|t| now.duration_since(t) >= Duration::from_millis(300))
                                         .unwrap_or(true);
                                     if due {
                                         // Copy scalar fields and drop live_client read lock BEFORE locking auto_detect
@@ -2827,8 +2869,9 @@ pub fn spawn_fsm_loop(
                 }
             }
 
-            // Release DXGI Desktop Duplication after 3s outside any active capture/probe window so DWM
-            // can drop forced desktop-duplication composition during normal live combat.
+            // Release DXGI Desktop Duplication after 30s outside any active capture/probe window so DWM
+            // can drop forced desktop-duplication composition during normal live combat without
+            // cold-recreating D3D11/DXGI on every death or reroll window.
             if effective_snap.phase != GameflowPhase::InProgress {
                 in_game_probe_window_open = false;
             }
@@ -2842,7 +2885,7 @@ pub fn spawn_fsm_loop(
                 dxgi_idle_since = None;
             } else {
                 let since = *dxgi_idle_since.get_or_insert(now);
-                if now.duration_since(since) >= Duration::from_secs(3)
+                if now.duration_since(since) >= Duration::from_secs(30)
                     && dxgi_release_inflight
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()

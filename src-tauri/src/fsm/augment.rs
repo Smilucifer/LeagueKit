@@ -95,7 +95,7 @@ impl ClickTracker {
     }
 
     // Sample clicks every 50 ms during idle waits.
-    // Give a fresh pick a brief settling period before the next capture.
+    // Give a fresh pick or reroll a brief 150ms settling window before the next capture.
     pub(super) async fn sleep_sampling_clicks(
         &mut self,
         bonus: Option<&ocr::BonusReader>,
@@ -104,9 +104,12 @@ impl ClickTracker {
         card_count: usize,
     ) {
         let prev_ts = self.last_click.map(|(t, _)| t);
-        let steps = (total_ms / 50).max(1);
+        let mut prev_pending = self.pending;
+        let mut remaining = (total_ms / 50).max(1);
         let mut post_click_steps = 0u32;
-        for _ in 0..steps {
+        let mut post_reroll_steps = 0u32;
+        while remaining > 0 {
+            remaining -= 1;
             if ocr::is_scoreboard_tab_held() {
                 break;
             }
@@ -114,26 +117,55 @@ impl ClickTracker {
                 // Sample click BEFORE updating hover so a fast flick crossing another slot
                 // never overwrites the pre-click hovered slot.
                 self.sample(r, card_count);
+                if self.pending != prev_pending {
+                    prev_pending = self.pending;
+                    if post_reroll_steps < 6 {
+                        // Give each newly rerolled slot ~150ms of flip-animation settle time
+                        // (bounded to 300ms total across rapid consecutive rerolls).
+                        remaining = 2;
+                    }
+                }
                 if self.has_reroll() {
-                    // Wake the watcher before it can reuse the old title strip.
-                    break;
+                    post_reroll_steps += 1;
                 }
                 if let Some(slot) = ocr::detect_cursor_card_slot_n(r, card_count) {
                     self.last_hovered = Some((Instant::now(), slot));
                 }
             }
-            let clicked_now = self.last_click.map(|(t, _)| t) != prev_ts;
+            let clicked_now = self.last_click.is_some_and(|(t, _)| Some(t) != prev_ts);
             if clicked_now {
                 post_click_steps += 1;
                 if post_click_steps >= 3 {
                     break;
                 }
+            } else {
+                post_click_steps = 0;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-            if bonus.is_some_and(ocr::BonusReader::ready) && !clicked_now {
+            if bonus.is_some_and(ocr::BonusReader::ready) && !clicked_now && post_reroll_steps == 0
+            {
                 break;
             }
         }
+    }
+}
+
+/// Adaptive watcher poll cadence:
+/// - 150ms while a reroll/partial slot is settling or immediately after a card pick
+/// - 300ms on static confirmed modals (0 ONNX via StripFingerprint skip)
+/// - 350ms during unclicked disappearance countdown to preserve ~1.75s-2.45s occlusion tolerance
+pub(super) fn watcher_wait_ms(
+    can_skip_titles: bool,
+    has_pending_reroll: bool,
+    visible: bool,
+    clicked_recently: bool,
+) -> u64 {
+    if (visible && (has_pending_reroll || !can_skip_titles)) || clicked_recently {
+        150
+    } else if can_skip_titles {
+        300
+    } else {
+        350
     }
 }
 
@@ -546,5 +578,15 @@ mod tests {
         assert!(!should_publish(KeepWatchingSilent, true, false));
         assert!(!should_publish(DismissOverlay, true, true));
         assert!(should_publish(EmitAndKeepWatching, true, false));
+    }
+
+    #[test]
+    fn watcher_wait_ms_accelerates_reroll_and_preserves_unclicked_dismiss_tolerance() {
+        assert_eq!(watcher_wait_ms(false, true, true, false), 150);
+        assert_eq!(watcher_wait_ms(false, false, true, false), 150);
+        assert_eq!(watcher_wait_ms(false, false, false, true), 150);
+        assert_eq!(watcher_wait_ms(true, false, true, false), 300);
+        assert_eq!(watcher_wait_ms(false, false, false, false), 350);
+        assert_eq!(watcher_wait_ms(false, true, false, false), 350);
     }
 }

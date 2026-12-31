@@ -3,7 +3,7 @@
 
 use super::capture::{
     capture_augment_title_strip, capture_bgra_rect_raw, capture_bgra_rects_batched_with_sig,
-    BgThreadPriorityGuard,
+    OcrThreadPriorityGuard,
 };
 use super::geometry::{
     augment_icon_crop_rects, rects_from_norm_raw,
@@ -73,7 +73,7 @@ pub fn run_champ_select_cards_ocr_with_fp(
     existing: &[i64],
     prev_fp: Option<StripFingerprint>,
 ) -> (Vec<i64>, Option<StripFingerprint>) {
-    let _prio_guard = BgThreadPriorityGuard::enter();
+    let _prio_guard = OcrThreadPriorityGuard::enter();
     if ddragon.champions.is_empty() {
         return (Vec::new(), prev_fp);
     }
@@ -306,6 +306,124 @@ pub enum EmptyFrameMode {
     FastEmptyMiss,
 }
 
+pub type ConfirmedSlot = (u32, String, f64);
+type IncrementalPlan = (Vec<Option<ConfirmedSlot>>, Vec<usize>);
+type IncrementalTitles<'a> = (
+    Vec<String>,
+    Vec<Option<AugmentMatch<'a>>>,
+    &'static str,
+    usize,
+    Vec<usize>,
+);
+
+/// Previously confirmed title slots eligible for zero-OCR reuse when their title crop
+/// fingerprint is unchanged in the current frame (e.g. non-rerolled cards during a reroll).
+#[derive(Debug, Clone)]
+pub struct SlotReuseHint {
+    pub prev_fp: StripFingerprint,
+    pub card_count: usize,
+    /// Confirmed `(augment_id, raw_text, match_confidence)` per slot; `None` forces fresh OCR.
+    pub confirmed: Vec<Option<ConfirmedSlot>>,
+}
+
+/// Pure slot-partition planner for incremental reroll OCR:
+/// returns `Some((reused_slots, dirty_indices))` only when >=2 confirmed slots have matching
+/// fingerprints and >=1 slot still needs fresh OCR.
+pub(super) fn plan_incremental_slots(
+    hint: &SlotReuseHint,
+    active_fp: StripFingerprint,
+    catalog: &HashMap<u32, AugmentCatalogItem>,
+) -> Option<IncrementalPlan> {
+    let n = hint.card_count;
+    if !matches!(n, 3 | 4)
+        || hint.confirmed.len() != n
+        || usize::from(hint.prev_fp.card_count) != n
+        || usize::from(active_fp.card_count) != n
+    {
+        return None;
+    }
+    let mut reused: Vec<Option<ConfirmedSlot>> = vec![None; n];
+    let mut dirty_indices: Vec<usize> = Vec::new();
+    let mut reused_count = 0usize;
+
+    for i in 0..n {
+        if let Some((id, ref prev_text, prev_conf)) = hint.confirmed[i] {
+            if prev_conf.is_finite()
+                && prev_conf >= 0.85
+                && hint.prev_fp.slot_similar(&active_fp, i)
+                && catalog.contains_key(&id)
+            {
+                reused[i] = Some((id, prev_text.clone(), prev_conf));
+                reused_count += 1;
+                continue;
+            }
+        }
+        dirty_indices.push(i);
+    }
+
+    if reused_count < 2 || dirty_indices.is_empty() {
+        return None;
+    }
+    Some((reused, dirty_indices))
+}
+
+fn try_incremental_slot_recognition<'a>(
+    hint: &SlotReuseHint,
+    raw_3: &[BgraImage],
+    raw_4: &[BgraImage],
+    fp_3: StripFingerprint,
+    fp_4: StripFingerprint,
+    catalog: &'a HashMap<u32, AugmentCatalogItem>,
+) -> Option<Result<IncrementalTitles<'a>, String>> {
+    let (active_raw, active_fp) = if hint.card_count == 4 {
+        (raw_4, fp_4)
+    } else {
+        (raw_3, fp_3)
+    };
+    if active_raw.len() != hint.card_count {
+        return None;
+    }
+    let (reused, dirty_indices) = plan_incremental_slots(hint, active_fp, catalog)?;
+    let n = active_raw.len();
+    let mut texts: Vec<String> = vec![String::new(); n];
+    let mut matches: Vec<Option<AugmentMatch<'a>>> = vec![None; n];
+    for (i, entry) in reused.into_iter().enumerate() {
+        if let Some((id, prev_text, prev_conf)) = entry {
+            if let Some(item) = catalog.get(&id) {
+                texts[i] = prev_text;
+                matches[i] = Some(AugmentMatch::confirmed(item, prev_conf));
+            }
+        }
+    }
+
+    let dirty_raw: Vec<BgraImage> = dirty_indices.iter().map(|&i| active_raw[i].clone()).collect();
+    let mut dirty_prepared: Vec<BgraImage> = Vec::with_capacity(dirty_raw.len());
+    let mut dirty_found: Vec<bool> = Vec::with_capacity(dirty_raw.len());
+    for img in &dirty_raw {
+        if let Some(cropped) = extract_if_augment_title_crop(img) {
+            dirty_prepared.push(cropped);
+            dirty_found.push(true);
+        } else {
+            let (cropped, found) = extract_adaptive_title_crop_ex(img);
+            dirty_prepared.push(cropped);
+            dirty_found.push(found);
+        }
+    }
+
+    let res = recognize_augment_titles(&dirty_raw, &dirty_prepared, &dirty_found, catalog).map(
+        |(dirty_texts, dirty_matches, engine_source)| {
+            for ((&slot_i, txt), matched) in
+                dirty_indices.iter().zip(dirty_texts).zip(dirty_matches)
+            {
+                texts[slot_i] = txt;
+                matches[slot_i] = matched;
+            }
+            (texts, matches, engine_source, n, dirty_indices)
+        },
+    );
+    Some(res)
+}
+
 /// Performance-optimized augment OCR supporting:
 /// 1) Single GPU/GDI unified capture for BOTH 3-card and 4-card title layouts,
 /// 2) Perceptual inner-crop `StripFingerprint` static-frame skip (immune to 3D fountain/shimmer background),
@@ -328,7 +446,52 @@ pub fn run_native_augment_ocr_ex(
     allow_skip_if_unchanged: bool,
     empty_mode: EmptyFrameMode,
 ) -> (Option<OcrAugmentResultEvent>, Option<StripFingerprint>, Option<u64>) {
-    let _prio_guard = BgThreadPriorityGuard::enter();
+    let (ev, fp, sig, _) = run_native_augment_ocr_incremental(
+        game_rect,
+        hex_data,
+        hero_champion_id,
+        hero_build,
+        owned_item_ids,
+        tactics,
+        special_rules,
+        current_round,
+        big_data,
+        ddragon,
+        prev_fp,
+        prev_strip_sig,
+        allow_skip_if_unchanged,
+        empty_mode,
+        None,
+    );
+    (ev, fp, sig)
+}
+
+/// Same as `run_native_augment_ocr_ex`, plus optional per-slot incremental reuse so rerolling one
+/// card only runs ONNX inference on the changed/rerolled slot(s) instead of all 3/4 cards.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_augment_ocr_incremental(
+    game_rect: Option<ScreenRect>,
+    hex_data: &HexDataSnapshot,
+    hero_champion_id: i64,
+    hero_build: Option<&HexHeroBuildDetail>,
+    owned_item_ids: &[u32],
+    tactics: Option<&LiveTeamTactics>,
+    special_rules: &[SpecialBuildRule],
+    current_round: u8,
+    big_data: &BigDataStageSnapshot,
+    ddragon: &DDragonCatalog,
+    prev_fp: Option<StripFingerprint>,
+    prev_strip_sig: Option<u64>,
+    allow_skip_if_unchanged: bool,
+    empty_mode: EmptyFrameMode,
+    reuse_hint: Option<&SlotReuseHint>,
+) -> (
+    Option<OcrAugmentResultEvent>,
+    Option<StripFingerprint>,
+    Option<u64>,
+    bool,
+) {
+    let _prio_guard = OcrThreadPriorityGuard::enter();
     let started = Instant::now();
     let enemy_summary = tactics.map(|t| format!("{}（{}）", t.enemy_summary, t.enemy_damage_hint));
     let self_archetype_label = tactics.map(|t| t.self_archetype_label.clone());
@@ -344,7 +507,7 @@ pub fn run_native_augment_ocr_ex(
 
     let Some(rect) = game_rect else {
         if silent_probe {
-            return (None, prev_fp, prev_strip_sig);
+            return (None, prev_fp, prev_strip_sig, false);
         }
         let empty = [String::new(), String::new(), String::new()];
         return (
@@ -364,6 +527,7 @@ pub fn run_native_augment_ocr_ex(
             }),
             prev_fp,
             prev_strip_sig,
+            false,
         );
     };
 
@@ -371,7 +535,7 @@ pub fn run_native_augment_ocr_ex(
         Ok(v) => v,
         Err(err) => {
             if silent_probe {
-                return (None, prev_fp, prev_strip_sig);
+                return (None, prev_fp, prev_strip_sig, false);
             }
             let empty = [String::new(), String::new(), String::new()];
             return (
@@ -391,6 +555,7 @@ pub fn run_native_augment_ocr_ex(
                 }),
                 prev_fp,
                 prev_strip_sig,
+                false,
             );
         }
     };
@@ -403,14 +568,62 @@ pub fn run_native_augment_ocr_ex(
         if let Some(pf) = prev_fp {
             let cur_active = if pf.card_count == 4 { fp_4 } else { fp_3 };
             if pf.is_similar_to(&cur_active) {
-                return (None, Some(pf), Some(pf.to_u64_sig()));
+                return (None, Some(pf), Some(pf.to_u64_sig()), false);
             }
         } else if prev_strip_sig == Some(fp_3.to_u64_sig()) {
-            return (None, Some(fp_3), Some(fp_3.to_u64_sig()));
+            return (None, Some(fp_3), Some(fp_3.to_u64_sig()), false);
         }
     }
 
-    let (texts_3, matches_3, engine_source, hits_3, try_4_card, prepared_4_opt) = if use_prefilter {
+    // Fast incremental reroll path: when >=2 confirmed slots have unchanged fingerprints, run
+    // ONNX inference ONLY on the dirty/rerolled slot(s) and skip probing the alternate layout.
+    let incremental = if empty_mode == EmptyFrameMode::FullScan {
+        None
+    } else {
+        reuse_hint.and_then(|hint| {
+            try_incremental_slot_recognition(hint, &raw_3, &raw_4, fp_3, fp_4, &hex_data.catalog)
+        })
+    };
+
+    let (
+        chosen_texts,
+        chosen_matches,
+        engine_source,
+        card_count,
+        used_incremental,
+        incremental_dirty,
+    ) = match incremental {
+        Some(Ok((texts, matches, eng, count, dirty))) => {
+            (texts, matches, eng, count, true, Some(dirty))
+        }
+        Some(Err(err)) => {
+            if silent_probe {
+                return (None, None, None, false);
+            }
+            let count = reuse_hint.map_or(3, |h| h.card_count);
+            let empty = vec![String::new(); count];
+            return (
+                Some(OcrAugmentResultEvent {
+                    timestamp_ms: now_ms(),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    source: default_source.to_string(),
+                    window_found: true,
+                    hero_champion_id,
+                    current_round,
+                    big_data_matches,
+                    enemy_summary,
+                    self_archetype_label,
+                    error: Some(err),
+                    card_count: count as u8,
+                    slots: empty_ocr_slots(&empty),
+                }),
+                None,
+                None,
+                false,
+            );
+        }
+        None => {
+            let (texts_3, matches_3, engine_source, hits_3, try_4_card, prepared_4_opt) = if use_prefilter {
         let prep_3: Vec<Option<BgraImage>> =
             raw_3.iter().map(extract_if_augment_title_crop).collect();
         let card_like_3 = prep_3.iter().filter(|o| o.is_some()).count();
@@ -419,7 +632,7 @@ pub fn run_native_augment_ocr_ex(
         let card_like_4 = prep_4.iter().filter(|o| o.is_some()).count();
         if card_like_3 < 2 && card_like_4 < 2 {
             if silent_probe {
-                return (None, Some(fp_3), Some(fp_3.to_u64_sig()));
+                return (None, Some(fp_3), Some(fp_3.to_u64_sig()), false);
             }
             // FastEmptyMiss: 0 ONNX inferences on post-pick 3D frames, while explicitly returning
             // an empty event so the active watcher increments consecutive_misses and dismisses!
@@ -441,6 +654,7 @@ pub fn run_native_augment_ocr_ex(
                 }),
                 Some(fp_3),
                 Some(fp_3.to_u64_sig()),
+                false,
             );
         }
         let (t3, m3, eng, h3) = if card_like_3 >= 2 {
@@ -467,7 +681,7 @@ pub fn run_native_augment_ocr_ex(
                     if silent_probe {
                         // Cards were visually detected (`card_like_3 >= 2`) but OCR errored:
                         // never lock `fp_3` onto a failed card frame so the next probe retries.
-                        return (None, None, None);
+                        return (None, None, None, false);
                     }
                     let empty = [String::new(), String::new(), String::new()];
                     return (
@@ -487,6 +701,7 @@ pub fn run_native_augment_ocr_ex(
                         }),
                         None,
                         None,
+                        false,
                     );
                 }
             }
@@ -520,6 +735,7 @@ pub fn run_native_augment_ocr_ex(
                     }),
                     None,
                     None,
+                    false,
                 );
             }
         };
@@ -559,7 +775,7 @@ pub fn run_native_augment_ocr_ex(
                     (texts_3, matches_3, 3usize)
                 }
             }
-            Err(_) if silent_probe => return (None, None, None),
+            Err(_) if silent_probe => return (None, None, None, false),
             Err(err) => {
                 let empty = [String::new(), String::new(), String::new(), String::new()];
                 return (
@@ -579,14 +795,22 @@ pub fn run_native_augment_ocr_ex(
                     }),
                     None,
                     None,
+                    false,
                 );
             }
         }
     } else {
         (texts_3, matches_3, 3usize)
     };
+            (chosen_texts, chosen_matches, engine_source, card_count, false, None)
+        }
+    };
 
-    let active_fp = if card_count == 4 { fp_4 } else { fp_3 };
+    let raw_active_fp = if card_count == 4 { fp_4 } else { fp_3 };
+    let active_fp = match (reuse_hint, incremental_dirty.as_deref()) {
+        (Some(hint), Some(dirty)) => hint.prev_fp.with_updated_slots(&raw_active_fp, dirty),
+        _ => raw_active_fp,
+    };
     let active_sig = active_fp.to_u64_sig();
 
     // Channel 2: Official large_Icon template recovery for any missed or low-confidence slot (batched single capture)
@@ -619,7 +843,7 @@ pub fn run_native_augment_ocr_ex(
         // Card-like bands were present on screen (prefilter passed), yet < 2 cards matched
         // (e.g. flip-in animation, cursor hover, or transient flash): do NOT lock `active_fp`,
         // otherwise subsequent silent probes would skip OCR for the entire round.
-        return (None, None, None);
+        return (None, None, None, false);
     }
 
     let source_label = if icon_recovered_any {
@@ -658,6 +882,7 @@ pub fn run_native_augment_ocr_ex(
         }),
         Some(active_fp),
         Some(active_sig),
+        used_incremental,
     )
 }
 
@@ -797,17 +1022,80 @@ pub(super) fn recognize_champion_layouts(
     Ok(Vec::new())
 }
 
+/// Select only the highest-signal bonus body lines per card to keep ONNX latency tiny:
+/// always keep the bottom-most 5 lines (where encounter gold/anvil/stat rewards live),
+/// plus up to 2 earlier lines containing colored highlight pixels (gold/green/orange/cyan),
+/// preserving top-to-bottom order.
+pub(super) fn select_bonus_line_crops(img: &BgraImage) -> Vec<BgraImage> {
+    const TRAILING_KEEP: usize = 5;
+    const MAX_SELECTED: usize = 7;
+    let lines = extract_multiline_text_crops(img);
+    if lines.len() <= TRAILING_KEEP {
+        return lines;
+    }
+    let tail_start = lines.len() - TRAILING_KEEP;
+    let mut colored_earlier: Vec<usize> = Vec::new();
+    for (idx, crop) in lines[..tail_start].iter().enumerate() {
+        if line_has_colored_bonus_pixels(crop) {
+            colored_earlier.push(idx);
+        }
+    }
+    let extra_budget = MAX_SELECTED - TRAILING_KEEP;
+    let mut keep_indices: Vec<usize> = if colored_earlier.len() > extra_budget {
+        colored_earlier[colored_earlier.len() - extra_budget..].to_vec()
+    } else {
+        colored_earlier
+    };
+    keep_indices.extend(tail_start..lines.len());
+    lines
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, crop)| keep_indices.binary_search(&i).ok().map(|_| crop))
+        .collect()
+}
+
+fn line_has_colored_bonus_pixels(img: &BgraImage) -> bool {
+    if img.width == 0 || img.height == 0 || img.data.len() < img.width * img.height * 4 {
+        return false;
+    }
+    let mx = (img.width * 4 / 100).min(img.width / 6);
+    let x_end = img.width.saturating_sub(mx);
+    if x_end <= mx {
+        return false;
+    }
+    let min_colored = (img.height / 2).clamp(8, 36);
+    let mut colored = 0usize;
+    for y in 0..img.height {
+        let row_start = y * img.width;
+        for x in mx..x_end {
+            let off = (row_start + x) * 4;
+            let b = img.data[off];
+            let g = img.data[off + 1];
+            let r = img.data[off + 2];
+            let max_c = b.max(g).max(r);
+            let min_c = b.min(g).min(r);
+            if max_c >= 145 && max_c - min_c >= 48 {
+                colored += 1;
+                if colored >= min_colored {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Recognize only the verified, uncached card bodies for this watcher frame.
 pub(super) fn recognize_bonus_rects_paddle(
     imgs: &[BgraImage],
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<String>, String> {
-    let _prio_guard = BgThreadPriorityGuard::enter();
+    let _prio_guard = OcrThreadPriorityGuard::enter();
     let engine = paddle::global_engine().ok_or("PaddleOCR 引擎未就绪")?;
     let mut all_lines: Vec<BgraImage> = Vec::new();
     let mut line_owners: Vec<usize> = Vec::new();
     for (slot_idx, img) in imgs.iter().enumerate() {
-        for line_crop in extract_multiline_text_crops(img) {
+        for line_crop in select_bonus_line_crops(img) {
             all_lines.push(line_crop);
             line_owners.push(slot_idx);
         }

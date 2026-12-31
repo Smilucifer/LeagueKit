@@ -126,16 +126,16 @@ struct GlobalPaddleState {
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 static GLOBAL_PADDLE: OnceLock<RwLock<GlobalPaddleState>> = OnceLock::new();
 
-struct BgOrtThreadManager;
+struct OcrOrtThreadManager;
 
-impl ThreadManager for BgOrtThreadManager {
+impl ThreadManager for OcrOrtThreadManager {
     type Thread = std::thread::JoinHandle<()>;
 
     fn create(&self, work: impl FnOnce() + Send + 'static) -> ort::Result<Self::Thread> {
         std::thread::Builder::new()
             .name("lk-ort-worker".to_string())
             .spawn(move || {
-                let _prio_guard = super::BgThreadPriorityGuard::enter();
+                let _prio_guard = super::OcrThreadPriorityGuard::enter();
                 work();
             })
             .map_err(|e| ort::Error::new(format!("创建 ORT 后台线程失败: {e}")))
@@ -147,18 +147,24 @@ impl ThreadManager for BgOrtThreadManager {
     }
 }
 
+fn ort_intra_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 4))
+        .unwrap_or(4)
+}
+
 fn ort_environment() -> Result<Environment, String> {
     ORT_ENV
         .get_or_init(|| {
             let pool = GlobalThreadPoolOptions::default()
-                .with_intra_threads(2)
+                .with_intra_threads(ort_intra_threads())
                 .map_err(|e| format!("设定 ORT 全局 intra 线程数失败: {e}"))?
                 .with_inter_threads(1)
                 .map_err(|e| format!("设定 ORT 全局 inter 线程数失败: {e}"))?
-                .with_spin_control(false)
-                .map_err(|e| format!("关闭 ORT 全局自旋失败: {e}"))?
-                .with_thread_manager(BgOrtThreadManager)
-                .map_err(|e| format!("注册 ORT 低优先级线程管理器失败: {e}"))?;
+                .with_spin_control(true)
+                .map_err(|e| format!("设定 ORT 全局自旋失败: {e}"))?
+                .with_thread_manager(OcrOrtThreadManager)
+                .map_err(|e| format!("注册 ORT 推理线程管理器失败: {e}"))?;
             ort::init()
                 .with_name("leaguekit-ocr")
                 .with_global_thread_pool(pool)
@@ -383,8 +389,8 @@ impl PaddleRecEngine {
             .map_err(|e| format!("设定 ORT 优化级别失败: {e}"))?
             .with_parallel_execution(false)
             .map_err(|e| format!("设定 ORT 串行执行失败: {e}"))?
-            .with_intra_op_spinning(false)
-            .map_err(|e| format!("关闭 ORT intra 自旋失败: {e}"))?
+            .with_intra_op_spinning(true)
+            .map_err(|e| format!("开启 ORT intra 自旋失败: {e}"))?
             .with_inter_op_spinning(false)
             .map_err(|e| format!("关闭 ORT inter 自旋失败: {e}"))?
             .with_memory_pattern(false)
@@ -802,6 +808,64 @@ mod tests {
             let res4 = eng_v4.recognize_bgra(&blank, REC_TITLE_MAX_W);
             assert!(res4.is_ok(), "PP-OCRv4 inference should succeed: {res4:?}");
         }
+    }
+
+    #[test]
+    #[ignore = "local ORT latency benchmark; run with -- --ignored --nocapture"]
+    fn paddle_inference_latency_bench() {
+        use std::time::Instant;
+        let models_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("models");
+        let v5_m = models_dir.join(MODEL_V5_FILENAME);
+        let v5_d = models_dir.join(DICT_V5_FILENAME);
+        let eng_v5 = PaddleRecEngine::load_from_paths(&v5_m, &v5_d, SPEC_V5.tag).expect("load v5");
+        let _prio = crate::ocr::OcrThreadPriorityGuard::enter();
+
+        let mk_img = |w: usize, h: usize| -> BgraImage {
+            let mut data = vec![20u8; w * h * 4];
+            for y in (h / 4)..(h * 3 / 4) {
+                for x in (w / 8)..(w * 7 / 8) {
+                    if (x + y) % 5 == 0 {
+                        let i = (y * w + x) * 4;
+                        data[i] = 235;
+                        data[i + 1] = 235;
+                        data[i + 2] = 235;
+                        data[i + 3] = 255;
+                    }
+                }
+            }
+            BgraImage { width: w, height: h, data }
+        };
+
+        let title_3 = vec![mk_img(220, 32), mk_img(220, 32), mk_img(220, 32)];
+        let title_1 = vec![mk_img(120, 32)];
+        let bonus_1 = vec![mk_img(360, 28)];
+
+        // Warmup
+        for _ in 0..2 {
+            let _ = eng_v5.recognize_bgra_batch(&title_3, REC_TITLE_MAX_W).unwrap();
+            let _ = eng_v5.recognize_bgra_batch(&title_1, REC_TITLE_MAX_W).unwrap();
+            let _ = eng_v5.recognize_bgra_batch(&bonus_1, REC_BONUS_MAX_W).unwrap();
+        }
+
+        let bench = |name: &str, imgs: &[BgraImage], max_w: usize, iters: usize| {
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let _ = eng_v5.recognize_bgra_batch(imgs, max_w).unwrap();
+                samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            samples.sort_by(f64::total_cmp);
+            let p50 = samples[iters / 2];
+            let p95 = samples[(iters * 95).div_ceil(100) - 1];
+            let avg = samples.iter().sum::<f64>() / iters as f64;
+            println!("[BENCH] {name}: avg={avg:.1}ms p50={p50:.1}ms p95={p95:.1}ms");
+        };
+
+        bench("v5_title_3x320", &title_3, REC_TITLE_MAX_W, 10);
+        bench("v5_title_1x192", &title_1, REC_TITLE_MAX_W, 10);
+        bench("v5_bonus_1x512", &bonus_1, REC_BONUS_MAX_W, 10);
     }
 
     #[test]

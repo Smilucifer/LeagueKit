@@ -26,7 +26,7 @@ pub mod watcher;
 
 pub use crate::tactics;
 pub use bonus::compute_augment_gold_value;
-pub use capture::BgThreadPriorityGuard;
+pub use capture::{BgThreadPriorityGuard, OcrThreadPriorityGuard};
 pub use geometry::{augment_crop_rects, augment_crop_rects_4, augment_icon_crop_rects};
 pub use input::{
     detect_card_body_click_detail, detect_card_click_event, detect_cursor_card_slot_n,
@@ -38,7 +38,7 @@ pub use matcher::{
 };
 pub use pipeline::{
     merge_champ_select_cards, run_champ_select_cards_ocr_with_fp, run_native_augment_ocr_ex,
-    EmptyFrameMode,
+    run_native_augment_ocr_incremental, EmptyFrameMode, SlotReuseHint,
 };
 #[cfg(test)]
 pub use preprocess::extract_adaptive_title_crop;

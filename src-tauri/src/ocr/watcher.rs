@@ -53,6 +53,7 @@ impl AugmentWatchTracker {
     pub fn pause_for_scoreboard(&mut self, already_clicked: bool) {
         self.interrupt_scans();
         self.unreadable_frames = 0;
+        self.rerolled = [None; 4];
         if !already_clicked {
             // Input is obscured. Require a new visible frame before attributing
             // a pick, since a reroll may happen while Tab is held.
@@ -66,6 +67,11 @@ impl AugmentWatchTracker {
                 self.rerolled[index] = Some((old, 0));
             }
         }
+    }
+
+    pub fn has_pending_reroll(&self) -> bool {
+        let active = self.confirmed.len().min(4);
+        self.rerolled[..active].iter().any(Option::is_some)
     }
 
     /// Reject frames captured while the old card is still flipping out.
@@ -177,6 +183,7 @@ impl AugmentWatchTracker {
             self.consecutive_misses = 0;
             let layout_changed = self.last_ids.len() != n;
             if layout_changed {
+                self.rerolled = [None; 4];
                 self.confirmed.clone_from(&ids);
                 self.last_ids = ids;
                 return AugmentWatchAction::EmitAndKeepWatching;

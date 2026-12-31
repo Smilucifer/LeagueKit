@@ -107,6 +107,73 @@ pub(super) fn capture_bgra_rect_raw(_rect: ScreenRect) -> Result<BgraImage, Stri
     Err("GDI 截屏仅支持 Windows 平台".to_string())
 }
 
+/// Temporarily lower the current worker thread priority to `BELOW_NORMAL` **without** enabling
+/// Windows 11 EcoQoS, so short interactive OCR bursts never preempt the LoL game thread while
+/// still being eligible for full-clock P-Core execution on hybrid CPUs (e.g. i7-12700K).
+#[cfg(windows)]
+pub struct OcrThreadPriorityGuard {
+    prev_priority: i32,
+    changed: bool,
+}
+
+#[cfg(windows)]
+impl OcrThreadPriorityGuard {
+    pub fn enter() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadInformation, SetThreadPriority,
+            ThreadPowerThrottling, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+        unsafe {
+            let thread = GetCurrentThread();
+            let prev = GetThreadPriority(thread);
+            let changed =
+                if prev != THREAD_PRIORITY_ERROR_RETURN && prev > THREAD_PRIORITY_BELOW_NORMAL {
+                    SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL) != 0
+                } else {
+                    false
+                };
+            let state = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: 0,
+                StateMask: 0,
+            };
+            let _ = SetThreadInformation(
+                thread,
+                ThreadPowerThrottling,
+                (&state as *const THREAD_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            );
+            Self {
+                prev_priority: prev,
+                changed,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OcrThreadPriorityGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        if self.changed {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), self.prev_priority);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct OcrThreadPriorityGuard;
+#[cfg(not(windows))]
+impl OcrThreadPriorityGuard {
+    pub fn enter() -> Self {
+        Self
+    }
+}
+
 /// Temporarily lower the current worker thread priority to `BELOW_NORMAL` AND enable Windows 11
 /// EcoQoS (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`) so background OCR / ONNX / SQLite work is
 /// scheduled onto E-Cores (on hybrid CPUs like i7-12700K) and never preempts the LoL game thread.
@@ -160,15 +227,14 @@ impl Drop for BgThreadPriorityGuard {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
-            THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            THREAD_POWER_THROTTLING_STATE,
+            THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_STATE,
         };
         unsafe {
             let thread = GetCurrentThread();
             if self.eco_qos_set {
                 let state = THREAD_POWER_THROTTLING_STATE {
                     Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-                    ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                    ControlMask: 0,
                     StateMask: 0,
                 };
                 let _ = SetThreadInformation(

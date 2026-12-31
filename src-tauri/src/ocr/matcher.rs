@@ -330,11 +330,21 @@ pub(super) struct AugmentMatch<'a> {
     pub score: f64,
     // An icon can break a tie only in favor of a plausible alternative.
     alternatives: Vec<u32>,
+    skip_icon: bool,
 }
 
 impl<'a> AugmentMatch<'a> {
+    pub(super) fn confirmed(item: &'a AugmentCatalogItem, score: f64) -> Self {
+        Self {
+            item,
+            score,
+            alternatives: Vec::new(),
+            skip_icon: true,
+        }
+    }
+
     pub fn needs_icon(&self) -> bool {
-        self.score < 0.85 || !self.alternatives.is_empty()
+        !self.skip_icon && (self.score < 0.85 || !self.alternatives.is_empty())
     }
 
     pub fn text_before_icon_merge(&self, icon: Option<(u32, f64)>) -> Option<(&'a AugmentCatalogItem, f64)> {
@@ -503,6 +513,7 @@ pub(super) fn rank_augment_text<'a>(
         item,
         score: (score * 1000.0).round() / 1000.0,
         alternatives,
+        skip_icon: false,
     })
 }
 

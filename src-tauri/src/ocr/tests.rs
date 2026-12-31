@@ -1343,3 +1343,369 @@ use std::time::Instant;
             .any(|px| px[2] >= 240 && px[1] >= 200 && px[0] <= 60);
         assert!(has_gold, "bottom bonus gold line must never be truncated");
     }
+
+    #[test]
+    fn select_bonus_line_crops_keeps_bottom_and_colored_lines_bounded() {
+        let w = 320usize;
+        let h = 380usize;
+        let mut data = vec![12u8; w * h * 4];
+        for px in data.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let paint_rect = |buf: &mut [u8], width: usize, y0: usize, y1: usize, x0: usize, x1: usize, bgr: [u8; 3]| {
+            for y in y0..=y1 {
+                for x in x0..x1 {
+                    let i = (y * width + x) * 4;
+                    buf[i] = bgr[0];
+                    buf[i + 1] = bgr[1];
+                    buf[i + 2] = bgr[2];
+                }
+            }
+        };
+        // 11 lines: indices 1 (cyan), 2 (green), 3 (orange) are earlier colored lines;
+        // index 10 (gold) is the bottom reward line. TRAILING_KEEP=5, MAX_SELECTED=7 keeps
+        // latest 2 earlier colored lines (2 & 3) + bottom 5 lines (6..=10) in ascending order.
+        for idx in 0..11 {
+            let y0 = 20 + idx * 32;
+            let color = match idx {
+                1 => [240, 220, 40],  // cyan earlier colored line (should be evicted)
+                2 => [80, 235, 90],   // green earlier colored line (kept)
+                3 => [40, 150, 245],  // orange earlier colored line (kept)
+                10 => [40, 210, 250], // gold reward at bottom (kept)
+                _ => [230, 230, 230], // white body copy
+            };
+            paint_rect(&mut data, w, y0, y0 + 10, 24, 290, color);
+        }
+        let img = BgraImage { width: w, height: h, data };
+        let selected = super::pipeline::select_bonus_line_crops(&img);
+        assert_eq!(selected.len(), 7, "should keep latest 2 earlier colored lines + bottom 5 lines");
+        let has_cyan = |crop: &BgraImage| {
+            crop.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] >= 220 && px[1] >= 200 && px[2] <= 60)
+        };
+        let has_green = |crop: &BgraImage| {
+            crop.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[1] >= 220 && px[0] <= 100 && px[2] <= 110)
+        };
+        let has_orange = |crop: &BgraImage| {
+            crop.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[2] >= 230 && (130..=170).contains(&px[1]) && px[0] <= 60)
+        };
+        let has_gold = |crop: &BgraImage| {
+            crop.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[2] >= 240 && px[1] >= 200 && px[0] <= 60)
+        };
+        assert!(!selected.iter().any(has_cyan), "oldest earlier colored line (index 1) must be dropped");
+        assert!(has_green(&selected[0]), "line 2 (green) must be first in ascending order");
+        assert!(has_orange(&selected[1]), "line 3 (orange) must be second in ascending order");
+        assert!(has_gold(selected.last().unwrap()), "bottom gold bonus line must be preserved last");
+
+        // lines.len() <= 5 passthrough: 4 white lines -> all 4 returned unchanged
+        let sh = 180usize;
+        let mut short_data = vec![12u8; w * sh * 4];
+        for px in short_data.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for idx in 0..4 {
+            let y0 = 20 + idx * 32;
+            paint_rect(&mut short_data, w, y0, y0 + 10, 24, 290, [230, 230, 230]);
+        }
+        let short_img = BgraImage { width: w, height: sh, data: short_data };
+        assert_eq!(
+            super::pipeline::select_bonus_line_crops(&short_img).len(),
+            4,
+            "lines.len() <= 5 must pass through all lines"
+        );
+
+        // Horizontal border bleed exclusion: colored pixels strictly within outer 3% left/right
+        // edge of an earlier white line must NOT promote it above the 5 trailing lines.
+        let mut bleed_data = vec![12u8; w * h * 4];
+        for px in bleed_data.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        for idx in 0..11 {
+            let y0 = 20 + idx * 32;
+            if idx == 1 {
+                paint_rect(&mut bleed_data, w, y0, y0 + 10, 18, 302, [230, 230, 230]);
+                // Outer 2% of the 296px cropped line (x_in_crop 2..6 and 290..294)
+                paint_rect(&mut bleed_data, w, y0, y0 + 10, 14, 18, [40, 210, 250]);
+                paint_rect(&mut bleed_data, w, y0, y0 + 10, 302, 306, [40, 210, 250]);
+            } else {
+                paint_rect(&mut bleed_data, w, y0, y0 + 10, 24, 290, [230, 230, 230]);
+            }
+        }
+        let bleed_img = BgraImage { width: w, height: h, data: bleed_data };
+        assert_eq!(extract_multiline_text_crops(&bleed_img).len(), 11);
+        assert_eq!(
+            super::pipeline::select_bonus_line_crops(&bleed_img).len(),
+            5,
+            "outer-edge colored border bleed must not promote an earlier white line"
+        );
+    }
+
+    #[test]
+    fn incremental_slot_planner_targets_only_rerolled_or_changed_slots() {
+        let cat = sample_catalog();
+        let mk_card = |seed: u8| -> BgraImage {
+            let (w, h) = (160, 40);
+            let mut data = vec![18u8; w * h * 4];
+            for y in 10..30 {
+                for x in 20..140 {
+                    let i = (y * w + x) * 4;
+                    let bright = if ((x + y + seed as usize * 7) % 9) < 3 {
+                        235
+                    } else {
+                        24
+                    };
+                    data[i] = bright;
+                    data[i + 1] = bright;
+                    data[i + 2] = bright;
+                    data[i + 3] = 255;
+                }
+            }
+            BgraImage { width: w, height: h, data }
+        };
+        let blank_card = || BgraImage {
+            width: 160,
+            height: 40,
+            data: vec![12u8; 160 * 40 * 4],
+        };
+
+        let before = vec![mk_card(1), mk_card(2), mk_card(3)];
+        let prev_fp = StripFingerprint::from_crops(&before);
+
+        // Case 1: explicit reroll on slot 1 (confirmed[1] = None) while slots 0 and 2 are unchanged
+        let hint_reroll = super::SlotReuseHint {
+            prev_fp,
+            card_count: 3,
+            confirmed: vec![
+                Some((1004, "珠光护手".into(), 0.99)),
+                None,
+                Some((1022, "歌利亚巨人".into(), 0.98)),
+            ],
+        };
+        let after_reroll = vec![mk_card(1), mk_card(9), mk_card(3)];
+        let fp_after_reroll = StripFingerprint::from_crops(&after_reroll);
+        let (reused, dirty) =
+            super::pipeline::plan_incremental_slots(&hint_reroll, fp_after_reroll, &cat)
+                .expect("should reuse 2 unchanged slots and only OCR slot 1");
+        assert_eq!(dirty, vec![1]);
+        assert_eq!(reused[0], Some((1004, "珠光护手".into(), 0.99)));
+        assert_eq!(reused[1], None);
+        assert_eq!(reused[2], Some((1022, "歌利亚巨人".into(), 0.98)));
+
+        // Case 2: undetected visual change on slot 2 -> fingerprint catches it automatically
+        let hint_all = super::SlotReuseHint {
+            prev_fp,
+            card_count: 3,
+            confirmed: vec![
+                Some((1004, "珠光护手".into(), 0.99)),
+                Some((2001, "逃跑计划".into(), 0.97)),
+                Some((1022, "歌利亚巨人".into(), 0.98)),
+            ],
+        };
+        let after_slot2 = vec![mk_card(1), mk_card(2), blank_card()];
+        let fp_slot2 = StripFingerprint::from_crops(&after_slot2);
+        let (reused2, dirty2) = super::pipeline::plan_incremental_slots(&hint_all, fp_slot2, &cat)
+            .expect("should detect changed slot 2 via fingerprint");
+        assert_eq!(dirty2, vec![2]);
+        assert_eq!(reused2[0], Some((1004, "珠光护手".into(), 0.99)));
+        assert_eq!(reused2[1], Some((2001, "逃跑计划".into(), 0.97)));
+        assert_eq!(reused2[2], None);
+
+        // Case 3: all slots unchanged -> returns None so forced 3s verification runs full OCR
+        assert!(super::pipeline::plan_incremental_slots(&hint_all, prev_fp, &cat).is_none());
+
+        // Case 4: modal dismissed (all blank) -> returns None so FastEmptyMiss handles dismissal
+        let dismissed = vec![blank_card(), blank_card(), blank_card()];
+        let fp_dismissed = StripFingerprint::from_crops(&dismissed);
+        assert!(super::pipeline::plan_incremental_slots(&hint_all, fp_dismissed, &cat).is_none());
+
+        // Case 5: low-confidence (0.62) slot is NOT reused even with identical pixels
+        let hint_low_conf = super::SlotReuseHint {
+            prev_fp,
+            card_count: 3,
+            confirmed: vec![
+                Some((1004, "珠光护手".into(), 0.99)),
+                Some((2001, "逃跑计划".into(), 0.62)),
+                Some((1022, "歌利亚巨人".into(), 0.98)),
+            ],
+        };
+        let (reused_low, dirty_low) =
+            super::pipeline::plan_incremental_slots(&hint_low_conf, prev_fp, &cat)
+                .expect("low-confidence slot must be forced dirty while 2 valid slots reuse");
+        assert_eq!(dirty_low, vec![1]);
+        assert_eq!(reused_low[0], Some((1004, "珠光护手".into(), 0.99)));
+        assert_eq!(reused_low[1], None);
+        assert_eq!(reused_low[2], Some((1022, "歌利亚巨人".into(), 0.98)));
+
+        // Case 6: NaN confidence slot is NOT reused (forced dirty)
+        let hint_nan = super::SlotReuseHint {
+            prev_fp,
+            card_count: 3,
+            confirmed: vec![
+                Some((1004, "珠光护手".into(), f64::NAN)),
+                Some((2001, "逃跑计划".into(), 0.97)),
+                Some((1022, "歌利亚巨人".into(), 0.98)),
+            ],
+        };
+        let (reused_nan, dirty_nan) =
+            super::pipeline::plan_incremental_slots(&hint_nan, prev_fp, &cat)
+                .expect("NaN-confidence slot must be forced dirty while 2 valid slots reuse");
+        assert_eq!(dirty_nan, vec![0]);
+        assert_eq!(reused_nan[0], None);
+        assert_eq!(reused_nan[1], Some((2001, "逃跑计划".into(), 0.97)));
+        assert_eq!(reused_nan[2], Some((1022, "歌利亚巨人".into(), 0.98)));
+
+        // Case 7: reused_count == 1 returns None
+        let hint_one_reused = super::SlotReuseHint {
+            prev_fp,
+            card_count: 3,
+            confirmed: vec![Some((1004, "珠光护手".into(), 0.99)), None, None],
+        };
+        assert!(
+            super::pipeline::plan_incremental_slots(&hint_one_reused, prev_fp, &cat).is_none(),
+            "reused_count == 1 must fall back to full OCR"
+        );
+
+        // Case 8: 4-card layout reuses 3 unchanged slots and targets only 1 dirty slot
+        let before4 = vec![mk_card(1), mk_card(2), mk_card(3), mk_card(4)];
+        let prev_fp4 = StripFingerprint::from_crops(&before4);
+        let after4 = vec![mk_card(1), mk_card(2), blank_card(), mk_card(4)];
+        let fp_after4 = StripFingerprint::from_crops(&after4);
+        let hint4 = super::SlotReuseHint {
+            prev_fp: prev_fp4,
+            card_count: 4,
+            confirmed: vec![
+                Some((1004, "珠光护手".into(), 0.99)),
+                Some((2001, "逃跑计划".into(), 0.97)),
+                Some((2002, "注魔".into(), 0.96)),
+                Some((1022, "歌利亚巨人".into(), 0.98)),
+            ],
+        };
+        let (reused4, dirty4) =
+            super::pipeline::plan_incremental_slots(&hint4, fp_after4, &cat)
+                .expect("4-card layout should reuse 3 unchanged slots and OCR only slot 2");
+        assert_eq!(dirty4, vec![2]);
+        assert_eq!(reused4[0], Some((1004, "珠光护手".into(), 0.99)));
+        assert_eq!(reused4[1], Some((2001, "逃跑计划".into(), 0.97)));
+        assert_eq!(reused4[2], None);
+        assert_eq!(reused4[3], Some((1022, "歌利亚巨人".into(), 0.98)));
+    }
+
+    #[test]
+    fn incremental_contracts_preserve_fingerprint_confidence_and_clear_rerolls() {
+        let cat = sample_catalog();
+        let mk_card = |seed: u8, bias: u8| -> BgraImage {
+            let (w, h) = (160, 40);
+            let mut data = vec![18u8.saturating_add(bias); w * h * 4];
+            for y in 10..30 {
+                for x in 20..140 {
+                    let i = (y * w + x) * 4;
+                    let bright = if ((x + y + seed as usize * 7) % 9) < 3 {
+                        235u8.saturating_add(bias)
+                    } else {
+                        24u8.saturating_add(bias)
+                    };
+                    data[i] = bright;
+                    data[i + 1] = bright;
+                    data[i + 2] = bright;
+                    data[i + 3] = 255;
+                }
+            }
+            BgraImage { width: w, height: h, data }
+        };
+        let blank_card = BgraImage {
+            width: 160,
+            height: 40,
+            data: vec![12u8; 160 * 40 * 4],
+        };
+
+        // 1. StripFingerprint::with_updated_slots updates only dirty slots and keeps reused slots
+        //    identical to prev_fp (preventing shimmer drift accumulation).
+        let prev_fp = StripFingerprint::from_crops(&[mk_card(1, 0), mk_card(2, 0), mk_card(3, 0)]);
+        let fresh_fp = StripFingerprint::from_crops(&[
+            mk_card(1, 3),
+            blank_card.clone(),
+            mk_card(3, 3),
+        ]);
+        let expected_merged =
+            StripFingerprint::from_crops(&[mk_card(1, 0), blank_card, mk_card(3, 0)]);
+        let merged = prev_fp.with_updated_slots(&fresh_fp, &[1]);
+        assert_eq!(merged, expected_merged);
+        assert_ne!(merged, prev_fp);
+        assert_ne!(merged, fresh_fp);
+
+        // 2. AugmentMatch::confirmed preserves original score (no .max(0.85)) with needs_icon() == false
+        let item = cat.get(&1004).unwrap();
+        let confirmed_low = super::matcher::AugmentMatch::confirmed(item, 0.72);
+        assert_eq!(confirmed_low.item.id, 1004);
+        assert!(
+            (confirmed_low.score - 0.72).abs() < 1e-9,
+            "confirmed() must preserve original score 0.72 without clamping to 0.85"
+        );
+        assert!(
+            !confirmed_low.needs_icon(),
+            "confirmed() must return needs_icon() == false"
+        );
+
+        // 3. AugmentWatchTracker::has_pending_reroll() clears on pause_for_scoreboard and 4->3 transition
+        let mk_slot = |idx: usize, id: Option<u32>| {
+            let mut slot = super::matcher::empty_ocr_slots(&[String::new()]).remove(0);
+            slot.slot_index = idx;
+            slot.matched = id.is_some();
+            slot.match_confidence = if id.is_some() { 1.0 } else { 0.0 };
+            slot.augment_id = id;
+            slot
+        };
+        let four_cards = vec![
+            mk_slot(0, Some(1004)),
+            mk_slot(1, Some(1022)),
+            mk_slot(2, Some(2001)),
+            mk_slot(3, Some(2002)),
+        ];
+        let three_cards = vec![
+            mk_slot(0, Some(1004)),
+            mk_slot(1, Some(1022)),
+            mk_slot(2, Some(2001)),
+        ];
+        let mut tracker = AugmentWatchTracker::default();
+        tracker.step(&four_cards);
+        tracker.reroll(3);
+        assert!(tracker.has_pending_reroll());
+        tracker.pause_for_scoreboard(false);
+        assert!(
+            !tracker.has_pending_reroll(),
+            "pause_for_scoreboard(false) must clear pending rerolls"
+        );
+
+        tracker.step(&four_cards);
+        tracker.reroll(3);
+        assert!(tracker.has_pending_reroll());
+        tracker.pause_for_scoreboard(true);
+        assert!(
+            !tracker.has_pending_reroll(),
+            "pause_for_scoreboard(true) must clear pending rerolls"
+        );
+
+        tracker.step(&four_cards);
+        tracker.reroll(3);
+        assert!(tracker.has_pending_reroll());
+        tracker.step(&three_cards);
+        assert!(
+            !tracker.has_pending_reroll(),
+            "4->3 layout transition must clear pending rerolls"
+        );
+    }

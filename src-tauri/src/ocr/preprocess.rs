@@ -518,6 +518,23 @@ impl StripFingerprint {
             && similar(&self.glyph_band[glyph.clone()], &other.glyph_band[glyph], 5, 2)
     }
 
+    pub(crate) fn with_updated_slots(&self, fresh: &Self, updated_slots: &[usize]) -> Self {
+        if self.card_count != fresh.card_count {
+            return *fresh;
+        }
+        let mut merged = *self;
+        let limit = (self.card_count as usize).min(4);
+        for &slot in updated_slots {
+            if slot < limit {
+                let coarse = slot * 32..(slot + 1) * 32;
+                let glyph = slot * GLYPH_CELLS..(slot + 1) * GLYPH_CELLS;
+                merged.cells[coarse.clone()].copy_from_slice(&fresh.cells[coarse]);
+                merged.glyph_band[glyph.clone()].copy_from_slice(&fresh.glyph_band[glyph]);
+            }
+        }
+        merged
+    }
+
     pub fn to_u64_sig(&self) -> u64 {
         let mut hash: u64 = 0xcbf29ce484222325 ^ (self.card_count as u64);
         let n = (self.card_count as usize).min(4) * 32;
