@@ -361,7 +361,7 @@ mod platform {
     const ID_POLL_TIMER: usize = 0x51A0;
     const WM_APP_CMD: u32 = WM_APP + 0x42;
     const DEDUP_WINDOW: Duration = Duration::from_millis(250);
-    const WORKER_TIMEOUT: Duration = Duration::from_millis(800);
+    const WORKER_TIMEOUT: Duration = Duration::from_millis(2000);
 
     enum WorkerCmd {
         Rebind {
@@ -517,9 +517,17 @@ mod platform {
         }
     }
 
-    pub struct HotkeyManager {
+    #[derive(Default)]
+    struct WorkerControl {
+        /// Non-zero once the worker thread has created its Win32 message queue.
         thread_id: u32,
-        cmd_queue: Arc<Mutex<Vec<WorkerCmd>>>,
+        /// True only if thread spawning failed or the worker loop has exited.
+        dead: bool,
+        queue: Vec<WorkerCmd>,
+    }
+
+    pub struct HotkeyManager {
+        control: Arc<Mutex<WorkerControl>>,
         last_status: watch::Sender<HotkeyBindStatus>,
     }
 
@@ -550,63 +558,145 @@ mod platform {
         })
     }
 
+    struct WorkerLoopState<'a> {
+        st_clone: &'a watch::Sender<HotkeyBindStatus>,
+        bound_ocr: &'a mut Option<(u32, u32)>,
+        bound_side: &'a mut Option<(u32, u32)>,
+        target_ocr: &'a mut Option<(u32, u32)>,
+        target_side: &'a mut Option<(u32, u32)>,
+        prev_ocr_down: &'a mut bool,
+        prev_side_down: &'a mut bool,
+        raw_input_active: bool,
+        applied_rebind: &'a mut bool,
+        should_exit: &'a mut bool,
+    }
+
+    unsafe fn process_worker_cmds(cmds: Vec<WorkerCmd>, state: &mut WorkerLoopState<'_>) {
+        for cmd in cmds {
+            match cmd {
+                WorkerCmd::Rebind { ocr, side, deadline, reply } => {
+                    if !begin_rebind(state.st_clone, deadline, &ocr, &side) {
+                        continue;
+                    }
+                    *state.target_side = parse_bindable_hotkey_combo(&side);
+                    *state.target_ocr = parse_bindable_hotkey_combo(&ocr);
+                    if state.target_ocr.is_some() && *state.target_ocr == *state.target_side {
+                        *state.target_ocr = None;
+                    }
+                    *state.prev_ocr_down = false;
+                    *state.prev_side_down = false;
+                    let st = apply_bindings(
+                        &ocr,
+                        &side,
+                        state.bound_ocr,
+                        state.bound_side,
+                        state.raw_input_active,
+                    );
+                    state.st_clone.send_modify(|status| status.replace_bindings(st));
+                    let confirmed = state.st_clone.borrow().clone();
+                    let _ = reply.send(confirmed);
+                    *state.applied_rebind = true;
+                }
+                WorkerCmd::Shutdown => {
+                    *state.should_exit = true;
+                    break;
+                }
+            }
+        }
+    }
+
     impl HotkeyManager {
         pub fn start(
             initial_ocr: String,
             initial_side: String,
             action_tx: mpsc::UnboundedSender<HotkeyAction>,
         ) -> Self {
-            let cmd_queue: Arc<Mutex<Vec<WorkerCmd>>> = Arc::new(Mutex::new(Vec::new()));
+            let control: Arc<Mutex<WorkerControl>> = Arc::new(Mutex::new(WorkerControl::default()));
             let last_status = watch::Sender::new(pending_status(&initial_ocr, &initial_side));
-            let (tid_tx, tid_rx) = std_mpsc::sync_channel::<u32>(0);
 
-            let q_clone = Arc::clone(&cmd_queue);
+            let ctrl_clone = Arc::clone(&control);
             let st_clone = last_status.clone();
             let ocr_init = initial_ocr;
             let side_init = initial_side;
 
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("leaguekit-hotkeys".to_string())
                 .spawn(move || unsafe {
-                    // Lower priority to BELOW_NORMAL so LoL's render thread is never preempted by key polling
-                    let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
-                        windows_sys::Win32::System::Threading::GetCurrentThread(),
-                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-                    );
+                    // Create the Win32 thread message queue at normal priority first so cold-start
+                    // contention cannot starve initialization; lower priority once bindings are ready.
                     let mut dummy: MSG = std::mem::zeroed();
                     PeekMessageW(&mut dummy, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                    // The queue can accept commands now. The main window must
-                    // not wait for the initial native registration either.
-                    if tid_tx.send(GetCurrentThreadId()).is_err() {
-                        return;
-                    }
+                    let self_tid = GetCurrentThreadId();
 
                     let (sink_hwnd, sink_cls, raw_input_active) = create_raw_input_sink_window();
                     let mut bound_ocr: Option<(u32, u32)> = None;
                     let mut bound_side: Option<(u32, u32)> = None;
-                    let mut target_ocr: Option<(u32, u32)> = parse_bindable_hotkey_combo(&ocr_init);
-                    let mut target_side: Option<(u32, u32)> = parse_bindable_hotkey_combo(&side_init);
-                    if target_ocr.is_some() && target_ocr == target_side {
-                        target_ocr = None;
-                    }
+                    let mut target_ocr: Option<(u32, u32)> = None;
+                    let mut target_side: Option<(u32, u32)> = None;
                     let mut prev_ocr_down = false;
                     let mut prev_side_down = false;
                     let mut dedup = ActionDedup::default();
 
-                    let init_status = apply_bindings(
-                        &ocr_init,
-                        &side_init,
-                        &mut bound_ocr,
-                        &mut bound_side,
-                        raw_input_active,
+                    // Publish our thread_id atomically with draining any early commands queued
+                    // before the worker finished initializing its Win32 message queue.
+                    let early_cmds = match ctrl_clone.lock() {
+                        Ok(mut guard) => {
+                            guard.thread_id = self_tid;
+                            std::mem::take(&mut guard.queue)
+                        }
+                        Err(_) => Vec::new(),
+                    };
+
+                    let mut applied_rebind = false;
+                    let mut should_exit = false;
+                    process_worker_cmds(
+                        early_cmds,
+                        &mut WorkerLoopState {
+                            st_clone: &st_clone,
+                            bound_ocr: &mut bound_ocr,
+                            bound_side: &mut bound_side,
+                            target_ocr: &mut target_ocr,
+                            target_side: &mut target_side,
+                            prev_ocr_down: &mut prev_ocr_down,
+                            prev_side_down: &mut prev_side_down,
+                            raw_input_active,
+                            applied_rebind: &mut applied_rebind,
+                            should_exit: &mut should_exit,
+                        },
                     );
-                    st_clone.send_modify(|status| status.replace_bindings(init_status));
+
+                    if !should_exit && !applied_rebind {
+                        target_ocr = parse_bindable_hotkey_combo(&ocr_init);
+                        target_side = parse_bindable_hotkey_combo(&side_init);
+                        if target_ocr.is_some() && target_ocr == target_side {
+                            target_ocr = None;
+                        }
+                        let init_status = apply_bindings(
+                            &ocr_init,
+                            &side_init,
+                            &mut bound_ocr,
+                            &mut bound_side,
+                            raw_input_active,
+                        );
+                        st_clone.send_modify(|status| status.replace_bindings(init_status));
+                    }
+
+                    // Lower priority to BELOW_NORMAL after initial registration so LoL's render
+                    // thread is never preempted by key polling during gameplay.
+                    let _ = windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    );
 
                     // Engine 3: 70ms WM_TIMER + GetAsyncKeyState rising-edge detector (immune to DirectInput / ACE filtering)
-                    let poll_timer_id = SetTimer(sink_hwnd, ID_POLL_TIMER, 70, None);
+                    let poll_timer_id = if should_exit {
+                        0
+                    } else {
+                        SetTimer(sink_hwnd, ID_POLL_TIMER, 70, None)
+                    };
 
                     let mut msg: MSG = std::mem::zeroed();
-                    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    while !should_exit && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                         if msg.message == WM_HOTKEY {
                             let now = Instant::now();
                             let act = match msg.wParam as i32 {
@@ -706,41 +796,26 @@ mod platform {
                             prev_side_down = side_down;
                         } else if msg.message == WM_APP_CMD {
                             let pending: Vec<WorkerCmd> = {
-                                match q_clone.lock() {
-                                    Ok(mut guard) => std::mem::take(&mut *guard),
+                                match ctrl_clone.lock() {
+                                    Ok(mut guard) => std::mem::take(&mut guard.queue),
                                     Err(_) => Vec::new(),
                                 }
                             };
-                            let mut should_exit = false;
-                            for cmd in pending {
-                                match cmd {
-                                    WorkerCmd::Rebind { ocr, side, deadline, reply } => {
-                                        if !begin_rebind(&st_clone, deadline, &ocr, &side) {
-                                            continue;
-                                        }
-                                        target_side = parse_bindable_hotkey_combo(&side);
-                                        target_ocr = parse_bindable_hotkey_combo(&ocr);
-                                        if target_ocr.is_some() && target_ocr == target_side {
-                                            target_ocr = None;
-                                        }
-                                        prev_ocr_down = false;
-                                        prev_side_down = false;
-                                        let st = apply_bindings(
-                                            &ocr,
-                                            &side,
-                                            &mut bound_ocr,
-                                            &mut bound_side,
-                                            raw_input_active,
-                                        );
-                                        st_clone.send_modify(|status| status.replace_bindings(st));
-                                        let confirmed = st_clone.borrow().clone();
-                                        let _ = reply.send(confirmed);
-                                    }
-                                    WorkerCmd::Shutdown => {
-                                        should_exit = true;
-                                    }
-                                }
-                            }
+                            process_worker_cmds(
+                                pending,
+                                &mut WorkerLoopState {
+                                    st_clone: &st_clone,
+                                    bound_ocr: &mut bound_ocr,
+                                    bound_side: &mut bound_side,
+                                    target_ocr: &mut target_ocr,
+                                    target_side: &mut target_side,
+                                    prev_ocr_down: &mut prev_ocr_down,
+                                    prev_side_down: &mut prev_side_down,
+                                    raw_input_active,
+                                    applied_rebind: &mut applied_rebind,
+                                    should_exit: &mut should_exit,
+                                },
+                            );
                             if should_exit {
                                 break;
                             }
@@ -749,6 +824,10 @@ mod platform {
                         }
                     }
 
+                    if let Ok(mut guard) = ctrl_clone.lock() {
+                        guard.dead = true;
+                        guard.thread_id = 0;
+                    }
                     if poll_timer_id != 0 {
                         KillTimer(sink_hwnd, poll_timer_id);
                     }
@@ -764,8 +843,11 @@ mod platform {
                     }
                 });
 
-            let thread_id = tid_rx.recv_timeout(WORKER_TIMEOUT).unwrap_or(0);
-            if thread_id == 0 {
+            if let Err(err) = spawned {
+                tracing::error!("Failed to spawn hotkey worker thread: {err}");
+                if let Ok(mut guard) = control.lock() {
+                    guard.dead = true;
+                }
                 last_status.send_modify(|status| {
                     status.pending = false;
                     if !status.side_combo.is_empty() {
@@ -777,42 +859,49 @@ mod platform {
                 });
             }
             Self {
-                thread_id,
-                cmd_queue,
+                control,
                 last_status,
             }
         }
 
-        fn push_cmd(&self, cmd: WorkerCmd) {
-            if self.thread_id == 0 {
-                return;
+        fn push_cmd(&self, cmd: WorkerCmd) -> bool {
+            let tid = match self.control.lock() {
+                Ok(mut guard) => {
+                    if guard.dead {
+                        return false;
+                    }
+                    guard.queue.push(cmd);
+                    guard.thread_id
+                }
+                Err(_) => return false,
+            };
+            if tid != 0 {
+                unsafe {
+                    PostThreadMessageW(tid, WM_APP_CMD, 0, 0);
+                }
             }
-            if let Ok(mut guard) = self.cmd_queue.lock() {
-                guard.push(cmd);
-            }
-            unsafe {
-                PostThreadMessageW(self.thread_id, WM_APP_CMD, 0, 0);
-            }
+            true
         }
 
         pub fn rebind(&self, ocr_combo: &str, side_combo: &str) -> HotkeyBindStatus {
             let current = self.status();
-            if self.thread_id == 0
-                || (current.ocr_combo == ocr_combo
-                    && current.side_combo == side_combo
-                    && (current.pending
-                        || ((ocr_combo.is_empty() || current.ocr_bound)
-                            && (side_combo.is_empty() || current.side_bound))))
+            if current.ocr_combo == ocr_combo
+                && current.side_combo == side_combo
+                && (current.pending
+                    || ((ocr_combo.is_empty() || current.ocr_bound)
+                        && (side_combo.is_empty() || current.side_bound)))
             {
                 return current;
             }
             let (tx, rx) = std_mpsc::sync_channel(1);
-            self.push_cmd(WorkerCmd::Rebind {
+            if !self.push_cmd(WorkerCmd::Rebind {
                 ocr: ocr_combo.to_string(),
                 side: side_combo.to_string(),
                 deadline: Instant::now() + WORKER_TIMEOUT,
                 reply: tx,
-            });
+            }) {
+                return current;
+            }
             self.wait_for_rebind(rx, WORKER_TIMEOUT)
         }
 
@@ -920,8 +1009,11 @@ mod platform {
         #[test]
         fn timeout_reads_pending_without_waiting_for_win32_and_late_result_is_published() {
             let manager = HotkeyManager {
-                thread_id: unsafe { GetCurrentThreadId() },
-                cmd_queue: Default::default(),
+                control: Arc::new(Mutex::new(WorkerControl {
+                    thread_id: unsafe { GetCurrentThreadId() },
+                    dead: false,
+                    queue: Vec::new(),
+                })),
                 last_status: watch::Sender::new(HotkeyBindStatus::default()),
             };
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -933,7 +1025,7 @@ mod platform {
             assert!(waiting.pending && !waiting.side_bound);
             assert_eq!(*updates.borrow_and_update(), waiting);
             assert_eq!(manager.rebind("", "F9"), waiting);
-            assert!(manager.cmd_queue.lock().unwrap().is_empty());
+            assert!(manager.control.lock().unwrap().queue.is_empty());
             manager.last_status.send_modify(|current| {
                 current.replace_bindings(HotkeyBindStatus {
                     side_combo: "F9".into(),
@@ -953,6 +1045,43 @@ mod platform {
             let state = watch::Sender::new(pending_status("", "F9"));
             assert!(!begin_rebind(&state, Instant::now(), "", "F10"));
             assert_eq!(*state.borrow(), pending_status("", "F9"));
+        }
+
+        #[test]
+        fn commands_queued_before_worker_ready_are_preserved_until_tid_published() {
+            let manager = HotkeyManager {
+                control: Arc::new(Mutex::new(WorkerControl::default())),
+                last_status: watch::Sender::new(pending_status("", "F6")),
+            };
+            let (tx, _rx) = std_mpsc::sync_channel(1);
+            assert!(manager.push_cmd(WorkerCmd::Rebind {
+                ocr: String::new(),
+                side: "F10".into(),
+                deadline: Instant::now() + WORKER_TIMEOUT,
+                reply: tx,
+            }));
+            let guard = manager.control.lock().unwrap();
+            assert_eq!(guard.thread_id, 0);
+            assert_eq!(guard.queue.len(), 1);
+            assert!(!guard.dead);
+        }
+
+        #[test]
+        fn real_worker_starts_nonblocking_and_handles_immediate_rebind_without_error_31() {
+            let (action_tx, _action_rx) = mpsc::unbounded_channel();
+            let manager = HotkeyManager::start(String::new(), "Ctrl+Alt+F12".into(), action_tx);
+            // Immediate rebind right after start (potentially before worker publishes thread_id)
+            let rebound = manager.rebind("", "Ctrl+Alt+F11");
+            assert_ne!(rebound.side_error, ERROR_GEN_FAILURE);
+            assert_eq!(rebound.side_combo, "Ctrl+Alt+F11");
+            assert!(!rebound.pending);
+
+            let cleared = manager.rebind("", "");
+            assert_eq!(cleared.side_combo, "");
+            assert_eq!(cleared.side_error, 0);
+            assert!(!cleared.pending);
+
+            manager.shutdown();
         }
     }
 }
